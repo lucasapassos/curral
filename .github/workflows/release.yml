@@ -1,8 +1,9 @@
 name: release
 
-# Push a tag like v0.1.0 to publish: tests, linux amd64/arm64 binaries,
-# a multi-arch image on Docker Hub and a GitHub release with notes from
-# CHANGELOG.md.
+# Push a tag like v0.1.0 to build binaries, publish a multi-arch Docker
+# image and create a GitHub release. Dispatch from the default branch to
+# recover a missing GitHub release from an unchanged tag without repushing
+# Docker images.
 #
 # Needs the secret DOCKERHUB_TOKEN (a Docker Hub access token with Read &
 # Write) in the "release" environment, which only v* tags can deploy to, and,
@@ -11,58 +12,90 @@ name: release
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing version tag to publish on GitHub (Docker is not republished)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 env:
   DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME || 'lucasapassos' }}
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
   IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME || 'lucasapassos' }}/curral
 
 jobs:
   test:
+    if: github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
-    environment: release
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     steps:
+      - name: validate release tag
+        if: github.event_name != 'pull_request'
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "::error::Expected an existing version tag (for example v0.9.0)"
+            exit 1
+          }
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
+      - id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: check Docker Hub credentials
-        env:
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: test -n "$DOCKERHUB_TOKEN" || { echo "::error::secret DOCKERHUB_TOKEN is not set in the release environment"; exit 1; }
       - run: go vet -tags duckdb_arrow ./... && go test -count=1 -tags duckdb_arrow ./...
 
   binaries:
     needs: test
     strategy:
+      fail-fast: false
       matrix:
         include:
           # 22.04 (glibc 2.35) so the binaries also run on older distributions.
-          - { runner: ubuntu-22.04, os: linux, arch: amd64, ext: "", archive: tar.gz }
-          - { runner: ubuntu-22.04-arm, os: linux, arch: arm64, ext: "", archive: tar.gz }
-          - { runner: macos-14, os: darwin, arch: arm64, ext: "", archive: tar.gz }
-          - { runner: windows-latest, os: windows, arch: amd64, ext: ".exe", archive: zip }
+          - { runner: ubuntu-22.04, os: linux, arch: amd64, ext: "", archive: tar.gz, extensions: "httpfs avro iceberg" }
+          - { runner: ubuntu-22.04-arm, os: linux, arch: arm64, ext: "", archive: tar.gz, extensions: "httpfs avro iceberg" }
+          - { runner: macos-15, os: darwin, arch: arm64, ext: "", archive: tar.gz, extensions: "httpfs avro iceberg" }
+          # The DuckDB extension registry does not provide Avro or Iceberg
+          # for windows_amd64_mingw. Do not substitute MSVC extensions.
+          - { runner: windows-2025, os: windows, arch: amd64, ext: ".exe", archive: zip, extensions: "httpfs" }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.test.outputs.commit }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: build
         shell: bash
         run: |
-          name=curral_${GITHUB_REF_NAME}_${{ matrix.os }}_${{ matrix.arch }}
+          version="$RELEASE_TAG"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then version=ci; fi
+          commit=$(git rev-parse HEAD)
+          name=curral_${version}_${{ matrix.os }}_${{ matrix.arch }}
           bin=dist/$name/curral${{ matrix.ext }}
-          mkdir -p dist/$name
+          mkdir -p "dist/$name"
           CGO_ENABLED=1 go build -trimpath -tags duckdb_arrow \
-            -ldflags "-s -w -X main.version=${GITHUB_REF_NAME} -X main.commit=${GITHUB_SHA}" \
+            -ldflags "-s -w -X main.version=$version -X main.commit=$commit" \
             -o "$bin" ./cmd/curral
-          "$bin" version
-          "$bin" install-extensions --extension-dir dist/$name/extensions httpfs avro iceberg
-          cp README.md CHANGELOG.md LICENSE dist/$name/
-          cp -r examples dist/$name/
+          "$bin" version | tee dist/version.txt
+          grep -F "curral $version (commit $commit," dist/version.txt
+          grep -F "arrow true)" dist/version.txt
+          "$bin" install-extensions --extension-dir "dist/$name/extensions" ${{ matrix.extensions }}
+          cp README.md CHANGELOG.md LICENSE "dist/$name/"
+          cp -r examples "dist/$name/"
+          printf '%s\n' "Bundled DuckDB extensions: ${{ matrix.extensions }}." > "dist/$name/EXTENSIONS.txt"
+          if [ "${{ matrix.os }}" = windows ]; then
+            printf '%s\n' 'Avro and Iceberg are unavailable for this Windows (MinGW) DuckDB build. Use Linux/macOS or Docker for those formats.' >> "dist/$name/EXTENSIONS.txt"
+          fi
           if [ "${{ matrix.archive }}" = "zip" ]; then
             (cd dist && 7z a -tzip "$name.zip" "$name")
           else
@@ -72,8 +105,10 @@ jobs:
         with:
           name: bin-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*.${{ matrix.archive }}
+          if-no-files-found: error
 
   image:
+    if: github.event_name == 'push'
     needs: test
     environment: release
     strategy:
@@ -139,12 +174,26 @@ jobs:
           docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME"
 
   release:
-    needs: [binaries, manifest]
+    needs: [test, binaries, manifest]
+    if: >-
+      ${{ !cancelled() && needs.binaries.result == 'success' &&
+          ((github.event_name == 'push' && needs.manifest.result == 'success') ||
+           (github.event_name == 'workflow_dispatch' && needs.manifest.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: verify source revision
+        env:
+          EXPECTED_COMMIT: ${{ needs.test.outputs.commit }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT" || {
+            echo "::error::Tag changed after testing; refusing to publish"
+            exit 1
+          }
       - uses: actions/download-artifact@v8
         with:
           pattern: bin-*
@@ -153,13 +202,24 @@ jobs:
       - name: notes from CHANGELOG
         run: |
           # The section for this version: from its "## [vX.Y.Z]" heading to the next "## ".
-          awk -v v="## [${GITHUB_REF_NAME}]" 'index($0, v) == 1 {on=1; next} on && /^## / {exit} on' CHANGELOG.md > notes.md
-          test -s notes.md || { echo "CHANGELOG.md has no section for ${GITHUB_REF_NAME}"; exit 1; }
-          printf '\n**Image:** `%s:%s` (linux/amd64, linux/arm64)\n' "$IMAGE" "$GITHUB_REF_NAME" >> notes.md
+          awk -v v="## [${RELEASE_TAG}]" 'index($0, v) == 1 {on=1; next} on && /^## / {exit} on' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section for ${RELEASE_TAG}"; exit 1; }
+          printf '\n**Bundled DuckDB extensions:** Linux and macOS include `httpfs`, `avro`, and `iceberg`. Windows (MinGW) includes only `httpfs`; use Linux/macOS or Docker for Avro and Iceberg.\n' >> notes.md
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            printf '\n**Image:** `%s:%s` (linux/amd64, linux/arm64)\n' "$IMAGE" "$RELEASE_TAG" >> notes.md
+          fi
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS && cd ..
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
-            --title "curral $GITHUB_REF_NAME" --notes-file notes.md
+          cd dist
+          files=(
+            "curral_${RELEASE_TAG}_linux_amd64.tar.gz"
+            "curral_${RELEASE_TAG}_linux_arm64.tar.gz"
+            "curral_${RELEASE_TAG}_darwin_arm64.tar.gz"
+            "curral_${RELEASE_TAG}_windows_amd64.zip"
+          )
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release create "$RELEASE_TAG" "${files[@]}" SHA256SUMS \
+            --verify-tag --title "curral $RELEASE_TAG" --notes-file ../notes.md
