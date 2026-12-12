@@ -7,7 +7,7 @@ require (
 	github.com/duckdb/duckdb-go-bindings v0.20001.0
 	github.com/duckdb/duckdb-go/v2 v2.20001.0
 	github.com/lestrrat-go/httprc/v3 v3.0.6
-	github.com/lestrrat-go/jwx/v3 v3.4.0
+	github.com/lestrrat-go/jwx/v3 v3.5.1
 	github.com/open-policy-agent/opa v1.23.0
 	github.com/prometheus/client_golang v1.25.0
 	golang.org/x/crypto v0.60.0
