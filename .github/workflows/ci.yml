@@ -26,6 +26,17 @@ jobs:
       - name: vet
         run: go vet ./... && go vet -tags duckdb_arrow ./...
 
+      # The built-in chat agent is compiled in only with -tags agent; the
+      # default build must link none of it (TestDefaultBuildHasNoAgent in
+      # the test step checks the same from Go).
+      - name: default build has no agent
+        run: |
+          for tags in "" duckdb_arrow; do
+            if go list -tags "$tags" -deps ./cmd/curral | grep -E '/internal/agent|github.com/coder/websocket'; then
+              echo "::error::the default build (tags '$tags') links the agent"; exit 1
+            fi
+          done
+
       # The R2 integration tests skip themselves without R2_* variables.
       # Release builds use -tags duckdb_arrow (Arrow IPC output).
       - name: test
@@ -35,7 +46,50 @@ jobs:
         run: go test -count=1 ./internal/server ./internal/engine
 
       - name: build
-        run: go build -tags duckdb_arrow -o bin/curral ./cmd/curral && ./bin/curral version
+        run: |
+          go build -tags duckdb_arrow -o bin/curral ./cmd/curral
+          ./bin/curral version | tee version.txt
+          grep -F "agent false)" version.txt
+          # --agent is refused with a message saying how to get the agent.
+          if ./bin/curral serve --agent agent.yaml 2> refusal.txt; then exit 1; fi
+          grep -F "does not include the built-in chat agent" refusal.txt
+
+  # The same code built with the agent (-tags agent, as in the -agent image).
+  # Only the packages the tag changes are tested again: those with files of
+  # their own for either variant, and those that import them (tests
+  # included). Every other package compiles to the same code with or without
+  # the tag, and the test job has run it already.
+  test-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: vet
+        run: go vet -tags agent ./... && go vet -tags "duckdb_arrow agent" ./...
+
+      - name: test
+        run: |
+          f='{{.ImportPath}} {{.GoFiles}} {{.CgoFiles}} {{.TestGoFiles}} {{.XTestGoFiles}}'
+          go list -tags duckdb_arrow -f "$f" ./... > off.txt
+          go list -tags "duckdb_arrow agent" -f "$f" ./... > on.txt
+          changed=$({ diff off.txt on.txt || true; } | sed -n 's/^> \([^ ]*\) .*/\1/p' | tr '\n' ' ')
+          pkgs=$(go list -tags "duckdb_arrow agent" \
+              -f '{{.ImportPath}} {{join .Deps " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./... |
+            awk -v c="$changed" 'BEGIN { n = split(c, a, " "); for (i = 1; i <= n; i++) m[a[i]] = 1 }
+              { for (i = 1; i <= NF; i++) if ($i in m) { print $1; next } }')
+          echo "packages the agent tag changes:"; echo "$pkgs"
+          test -n "$pkgs"
+          go test -race -count=1 -tags "duckdb_arrow agent" $pkgs
+
+      - name: build
+        run: |
+          go build -tags "duckdb_arrow agent" -o bin/curral ./cmd/curral
+          ./bin/curral version | tee version.txt
+          grep -F "agent true)" version.txt
 
   python-client:
     runs-on: ubuntu-latest
@@ -77,9 +131,30 @@ jobs:
       - name: test python client
         run: uv run --no-project --with pyarrow --with pytest pytest -q clients/python
 
+  chart-extension:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent/extension
+    steps:
+      - uses: actions/checkout@v7
+
+      # The same Node as the agent image (NODE_VERSION in the Dockerfile).
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.24.0
+          cache: npm
+          cache-dependency-path: agent/extension/package-lock.json
+
+      - name: install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: test
+        run: npm test
+
   docker:
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, test-agent]
     steps:
       - uses: actions/checkout@v7
 
@@ -99,4 +174,37 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: smoke test
-        run: docker run --rm curral:ci version
+        run: |
+          docker run --rm curral:ci version | tee version.txt
+          grep -F "agent false)" version.txt
+          if docker run --rm curral:ci serve --agent /etc/curral/agent.yaml 2> refusal.txt; then exit 1; fi
+          grep -F "does not include the built-in chat agent" refusal.txt
+
+      - name: build agent image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: agent
+          push: false
+          load: true
+          tags: curral:ci-agent
+          build-args: |
+            VERSION=ci
+            COMMIT=${{ github.sha }}
+          # Reuses the default image's cache (the shared build stage) and
+          # keeps its own scope so the two exports do not overwrite each other.
+          cache-from: |
+            type=gha
+            type=gha,scope=agent
+          cache-to: type=gha,mode=max,scope=agent
+
+      - name: smoke test agent image
+        run: |
+          docker run --rm curral:ci-agent version | tee version.txt
+          grep -F "agent true)" version.txt
+          docker run --rm --entrypoint pi curral:ci-agent --version
+          # Pi's RPC mode starts and answers without any install script run.
+          echo '{"id":"1","type":"get_state"}' \
+            | timeout 60 docker run --rm -i --entrypoint pi curral:ci-agent --mode rpc --no-session \
+            | grep -q '"command":"get_state","success":true'
+          docker run --rm --entrypoint test curral:ci-agent -f /opt/curral/agent/extension/index.ts

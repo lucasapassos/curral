@@ -12,6 +12,7 @@ The endpoints curral exposes, their request and response formats, and the bundle
 | `GET /v1/databases` | yes | attached databases |
 | `GET /v1/docs`, `GET /v1/docs/{id}` | yes | semantic documents (with `--docs-dir`) |
 | `POST /v1/docs`, `PUT`/`PATCH`/`DELETE /v1/docs/{id}` | yes | write semantic documents, as the policy allows |
+| `POST /mcp` | yes | Model Context Protocol (Streamable HTTP), with `--mcp`; its tools map to the endpoints above. See [AI agents](agents.md#native-mcp-server-curral-mcp-and-post-mcp) |
 | `GET /healthz` | no | liveness |
 | `GET /` | no | index: version, where the skill and its scripts are, the endpoints, the authentication schemes |
 | `GET /skill`, `GET /skill/{file}` | no | the agent skill's documentation (`skills/curral`) served from the binary; the scripts too with `--serve-skill all`, over TLS or to loopback. See [AI agents](agents.md) |
@@ -173,6 +174,9 @@ people) to read before writing queries. Each one is a JSON file,
   by the policy; see [Authorization](authorization.md#semantic-documents).
   A delegating key writes only when marked `docs_write`, and then as the
   identity it names; see [delegation](delegation.md#semantic-documents).
+  The [built-in chat agent](agent.md#semantic-documents) never writes: its
+  writes are checked, answered `202` with `"status": "pending_approval"`
+  and applied only when a person approves them, as that person.
 - **Names:** with `--docs-validate-names strict`, a write resolves each
   entry of `context.tables` and `context.schemas` to one catalog object
   (by its qualified name, or by its last parts when only one object fits)
@@ -196,8 +200,11 @@ people) to read before writing queries. Each one is a JSON file,
   or the split.
 - **Size:** request bodies are capped by `--max-body`.
 - **Audit:** writes produce `doc_create`, `doc_update` and `doc_delete` events
-  with the document id in `doc`; like queries, they are refused (503) while
-  the audit log is unavailable.
+  with the document id in `doc`, and the chat agent's proposals
+  `doc_propose_create`, `doc_propose_update` and `doc_propose_delete` (and,
+  when someone presses Reject, `doc_check_*` and `doc_reject_*`; see
+  [Built-in chat agent](agent.md#audit)); like queries, they are refused
+  (503) while the audit log is unavailable.
 - **Files:** written atomically and pretty-printed, so they can be versioned or
   edited by hand; `SIGHUP` reloads the directory.
 

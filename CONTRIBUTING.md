@@ -22,7 +22,25 @@ go test -race -tags duckdb_arrow ./...
 ```
 
 The `duckdb_arrow` tag enables Arrow IPC output; CI also runs the server and
-engine tests without it. The Cloudflare R2 integration tests skip themselves
+engine tests without it.
+
+The built-in chat agent (`--agent`) is compiled in only with the `agent` tag;
+the default build must not link any of it, which `TestDefaultBuildHasNoAgent`
+and CI check. Build and test the agent variant with:
+
+```sh
+go build -tags "duckdb_arrow agent" -o bin/curral ./cmd/curral
+go test -race -tags "duckdb_arrow agent" ./...
+```
+
+Agent code lives in files with `//go:build agent` (all of `internal/agent`
+and `internal/agentapi`, and an `agent.go` in `cmd/curral`,
+`internal/server` and `internal/auth`); each of those three packages has an
+`agent_off.go` with the `!agent` stubs the shared code calls instead. Tests
+of agent behavior carry the tag too; `CURRAL_E2E_AGENT=stub go test -tags
+"duckdb_arrow agent" -run TestAgentE2E -v -timeout 30m ./cmd/curral` runs
+the real Pi against a scripted local model (Pi on `PATH`: see
+[docs/agent.md](docs/agent.md#requirements)). The Cloudflare R2 integration tests skip themselves
 unless the `R2_*` variables are set (see `examples/r2.env.example`).
 `TestJevEval` checks the question `/v1/docs/search` asks of TypeSafe's Jev
 against the labeled cases in `internal/rerank/testdata/eval.json`, through

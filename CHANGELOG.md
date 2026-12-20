@@ -5,6 +5,69 @@ notes are taken from its section here.
 
 ## [Unreleased]
 
+### Added
+- **Built-in chat agent (`--agent <file>`, `CURRAL_AGENT`)**, a build-time
+  option: compiled in only with `-tags agent` (the `-agent` image). The
+  default binary, image and release downloads contain none of its code and
+  refuse `--agent` at startup with a message saying how to get it; `curral
+  version` reports `agent true` or `agent false`. People ask
+  questions in Slack (Socket Mode) or Telegram (long polling) and a Pi agent
+  (`pi --mode rpc`, one process per conversation) answers with SQL. Each
+  channel user id is mapped to a subject in the agent file, which gets its
+  roles from the users file's `identities:`; unmapped people are refused.
+  Requests run on a loopback-only listener with a per-conversation token, as
+  the person, delegated by the actor `agent`, read-only, under the same
+  policy, row filters, masks, limits and audit; `input.identity.direct`
+  lets the policy keep sensitive tables to direct chats. The chat tokens'
+  variables are removed from curral's environment after startup and never
+  reach Pi, the conversation token and credentials (the values of the
+  credential variables, and key-like text such as `sk-proj-****abcd`) are
+  redacted from logged Pi output and provider errors, which people in the
+  chat never see, and Slack link and media unfurls are off on every message
+  curral posts, a chart's caption included. Pi runs in `/`, so the
+  working directory it puts in the system prompt reveals no server path. Only
+  the configured provider's credential variables reach Pi (anything else,
+  other providers' keys and `AWS_*` included, must be listed in `env`), with
+  a warning at startup, on reload and in `curral check` when none is found;
+  a passed proxy gets the loopback addresses added to `NO_PROXY`. The
+  person's words reach the model after a fixed `The person wrote:` line, so
+  they never run as Pi commands; Pi's output lines (8 MiB), answers
+  (64 KiB) and stdin writes (10 s) are bounded. A conversation's history is
+  tied to its subject, so remapping a person starts afresh. Audit events
+  carry the audit-only `caller.chat_user_id`, never shown to the policy.
+  `session_retention` deletes conversations idle past it from
+  `session_dir`. The file reloads on `SIGHUP` (tokens, `pi_bin` and
+  `session_dir` need a restart); `curral check --agent` validates it and
+  finds Pi. See [docs/agent.md](docs/agent.md).
+- **Approved documentation from the chat**: with `docs_write: true`, the
+  agent's semantic document writes become proposals (`202`,
+  `doc_propose_*` audit events) shown with Approve and Reject buttons; an
+  approval applies the change as the person who approved it, under
+  `--policy-docs-query`. A proposal shows the change in full: the whole
+  document for a create, a line diff over every written field for an
+  update, with invisible characters shown as escapes such as `\u{202E}`;
+  one too large to review in the chat is refused (`413`), as is a sixth
+  waiting in a conversation (`429`). Any mapped person may approve; only
+  the proposer, or someone the docs decision would allow to make the change
+  (checked without writing, audited as `doc_check_*`), may reject, and each
+  rejection is audited as `doc_reject_*`. The write's audit event names the
+  proposal, who proposed it and the approver's chat user id.
+- **Charts in the chat**: an optional Pi extension (`agent/extension`,
+  `chart_extension`) draws a declarative Observable Plot specification from
+  a query run as the person, and curral posts the PNG to the conversation
+  (`agent_chart` audit event).
+- **MCP tools `curral_save_doc` and `curral_delete_doc`**: create, replace or
+  delete semantic documents (with an optional `if_match`), under the docs
+  decision, over `POST /mcp` and `curral mcp`.
+- **`-agent` Docker image** (`vX.Y.Z-agent`, `latest-agent`;
+  `docker build --target agent`): curral built with `-tags agent` plus
+  Node 24, Pi 1.10.0 and the chart extension. Pi is pinned in
+  `agent/pi/package.json` with its whole dependency tree locked in
+  `agent/pi/package-lock.json`, installed at `/opt/curral/agent/pi` with
+  `pi` on `PATH` (`/usr/local/bin/pi`); Dependabot opens weekly pull
+  requests for Pi and the chart extension. The default image is unchanged
+  and does not contain the agent.
+
 ## [v0.9.0] - 2026-11-26
 
 Multi-tenant isolation hardening, native MCP support, multi-issuer OIDC,

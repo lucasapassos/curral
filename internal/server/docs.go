@@ -475,10 +475,15 @@ func (s *Server) getDoc(w http.ResponseWriter, r *http.Request, p *auth.Principa
 // docWriter handles POST, PUT, PATCH (RFC 7396 merge patch) and DELETE.
 // PUT, PATCH and DELETE honor If-Match. Writes are audited and, like
 // queries, refused while the audit log cannot record them.
+//
+// The built-in chat agent turns some writes into proposals or checks
+// through ag (docAgent, in agent.go); without the agent build tag every
+// method of it is an empty stub the compiler removes.
 func (s *Server) docWriter(action string) handler {
 	return func(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 		start := time.Now()
-		ev := s.newEvent(r, "doc_"+action, p)
+		ag := s.docAgent(r, p, action)
+		ev := s.newEvent(r, ag.event(action), p)
 		ev.Doc = r.PathValue("id")
 		ev.PolicySHA256 = s.Policy().SHA256
 		var reservation *audit.Reservation
@@ -498,6 +503,10 @@ func (s *Server) docWriter(action string) handler {
 			}
 		}
 
+		if status, msg := ag.refused(); status != 0 {
+			finish(status, "deny", "agent", msg)
+			return
+		}
 		if r.Method != http.MethodPost && !docs.ValidID(ev.Doc) {
 			finish(http.StatusNotFound, "error", "request", docs.ErrNotFound.Error())
 			return
@@ -583,6 +592,9 @@ func (s *Server) docWriter(action string) handler {
 					return err
 				}
 			}
+			if err := ag.beforePolicy(r.Context(), ev, old, next); err != nil {
+				return err
+			}
 			input := map[string]any{"action": action, "user": p.Name, "roles": p.Roles}
 			policyIdentity(input, p)
 			if old != nil {
@@ -598,6 +610,9 @@ func (s *Server) docWriter(action string) handler {
 			}
 			if !ok {
 				return errDocDenied
+			}
+			if err := ag.afterPolicy(); err != nil {
+				return err
 			}
 			if next != nil {
 				if err := s.validateDocSQLs(r.Context(), s.DocsValidateSQL, ev, next); err != nil {
@@ -629,6 +644,9 @@ func (s *Server) docWriter(action string) handler {
 			err = s.Docs.Delete(ev.Doc, ifMatch, check)
 		}
 
+		if ag.handled(w, r, ev, err, finish) {
+			return
+		}
 		var invalid *docs.ValidationError
 		var invalidSQL *docSQLError
 		switch {

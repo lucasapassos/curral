@@ -21,6 +21,9 @@ import (
 
 // Principal is an authenticated user or service.
 type Principal struct {
+	// agentFields holds what only the built-in chat agent sets: empty, and
+	// so of no size, in a build without the agent tag (agent_off.go).
+	agentFields
 	Name   string
 	Roles  []string
 	Method string // basic, api_key, jwt

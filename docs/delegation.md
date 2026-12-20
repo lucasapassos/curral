@@ -198,6 +198,18 @@ structured `identity` (or `caller` for shared keys), the policy hash and the
 request ID. A refused identity is recorded as `delegation_denied`. Parameter
 values are never logged; SQL redaction and fail-closed audit keep working.
 
+## The built-in chat agent
+
+The [built-in chat agent](agent.md) uses the same mechanism without an API
+key: curral itself is the actor (`input.actor.name == "agent"`,
+`auth_method` `agent`, no attributes), the subject comes from the operator's
+agent file rather than from a request header, and the execution context is
+`{"subject": ..., "kind": "user", "channel": "slack" | "telegram", "direct": true | false}`,
+where `direct` tells a direct chat from a shared channel or group. Its
+requests are read-only, get only the roles `identities:` maps to the subject,
+and cannot carry an `X-Curral-Execution-Context` of their own. A rule that
+must not apply to the agent's requests should check the actor.
+
 ## Trust model
 
 The delegating service is a trust boundary: whoever holds its key can assert

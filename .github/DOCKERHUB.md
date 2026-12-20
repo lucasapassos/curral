@@ -40,8 +40,21 @@ local tests.
 |---|---|
 | `latest` | the most recent release |
 | `vX.Y.Z` | a specific release ([changelog](https://github.com/lucasapassos/curral/blob/main/CHANGELOG.md)) |
+| `latest-agent`, `vX.Y.Z-agent` | the same release built with the built-in chat agent (`curral serve --agent`), plus Node, Pi and the chart extension |
 
 Images are multi-arch: `linux/amd64` and `linux/arm64`.
+
+The chat agent is compiled only into the `-agent` images: `latest` and
+`vX.Y.Z` do not contain it and refuse `--agent` at startup, saying so.
+
+The `-agent` images are built from `node:<version>-trixie-slim` rather than
+distroless, run as the `node` user, and add Pi at `/opt/curral/agent/pi`
+(the version locked in the repository's `agent/pi/package-lock.json`) with
+`pi` on `PATH`, the chart
+extension at `/opt/curral/agent/extension/index.ts` and a writable
+`/var/lib/curral/agent` for the agent's `session_dir`. The agent stays off
+until a file is named with `--agent` or `CURRAL_AGENT`. See the
+[built-in chat agent](https://github.com/lucasapassos/curral/blob/main/docs/agent.md).
 
 ## About the image
 
@@ -106,6 +119,7 @@ docker build --build-arg EXTENSIONS="httpfs avro iceberg postgres" -t curral .
 - [API](https://github.com/lucasapassos/curral/blob/main/docs/api.md): `/v1/query`, `/v1/schema`, formats, dry-run
 - [Authentication](https://github.com/lucasapassos/curral/blob/main/docs/authentication.md): users, API keys, OIDC, TLS
 - [Authorization](https://github.com/lucasapassos/curral/blob/main/docs/authorization.md): Rego policies, limits, row-level security, masking
+- [Built-in chat agent](https://github.com/lucasapassos/curral/blob/main/docs/agent.md): Slack and Telegram, identity mapping, the `-agent` image
 - [Security](https://github.com/lucasapassos/curral/blob/main/docs/security.md) and [operations](https://github.com/lucasapassos/curral/blob/main/docs/operations.md)
 - [Production deployment behind Caddy](https://github.com/lucasapassos/curral/blob/main/deploy/README.md)
 

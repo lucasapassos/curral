@@ -34,8 +34,13 @@ api_keys:
 # Roles for OIDC users (e.g. Google, whose tokens carry no roles), matched on
 # --oidc-user-claim: an exact value or a whole e-mail domain. Added to any
 # roles the token itself carries. Unmatched users get no roles from here.
+# The same entries give roles to delegated identities and to the subjects the
+# built-in chat agent maps people to (examples/agent.yaml): uncomment them to
+# try the agent example.
 # identities:
 #   - match: ana@gmail.com
 #     roles: [analyst]
 #   - match: "*@example.com"
 #     roles: [analyst]
+#   - match: bob@example.com   # also approves the agent's document proposals
+#     roles: [poet]

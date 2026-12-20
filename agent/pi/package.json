@@ -1,0 +1,10 @@
+{
+  "name": "curral-agent-pi",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Locked install of the Pi coding-agent harness for curral's agent container image",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0"
+  }
+}

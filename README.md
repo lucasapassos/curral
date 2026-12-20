@@ -50,6 +50,12 @@ curral is the missing layer in between:
   hands out its own agent skill at `GET /skill`, Arrow output streams
   straight into pandas, polars or DuckDB, and an optional Flight SQL port
   lets DBeaver, DataGrip and ADBC clients connect under the same rules.
+- **A chat agent built in.** With `--agent`, people ask questions in Slack
+  or Telegram and an agent answers with SQL and charts, running every query
+  as the person who asked, read-only, under their policy, row filters and
+  masks; documentation it proposes is saved only when a person approves it.
+  It is a build-time option: the `-agent` image, or `go build -tags agent`;
+  the default binary and image do not contain it.
 
 ## Quickstart
 
@@ -214,6 +220,7 @@ and automatic HTTPS.
 | [Authentication](docs/authentication.md) | users, API keys, OIDC (Keycloak, Auth0, Entra, Google), TLS, brute-force protection |
 | [Authorization](docs/authorization.md) | policy input, per-role limits, fairness, row-level security and masking |
 | [AI agents](docs/agents.md) | the agent skill, zero-install from the server, installing it in Claude Code, Codex, Hermes, OpenClaw and omp, making a server agent-friendly |
+| [Built-in chat agent](docs/agent.md) | Slack and Telegram setup, identity mapping, approving documentation, charts, the `-agent` image |
 | [Security](docs/security.md) | built-in guarantees, audit log, how inspection is verified, known limitations |
 | [Operations](docs/operations.md) | metrics, alerts, performance, releasing |
 | [Deployment](deploy/README.md) | Docker Compose behind Caddy on a single server |

@@ -200,6 +200,9 @@ func (b *stdioBridge) callRemote(ctx context.Context, spec *toolHTTPRequest) too
 	if len(spec.Body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	for k, v := range spec.Headers {
+		req.Header.Set(k, v)
+	}
 	b.applyAuth(req)
 
 	resp, err := b.client.Do(req)

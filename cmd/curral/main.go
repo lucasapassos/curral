@@ -175,6 +175,7 @@ type serveFlags struct {
 	lockout           time.Duration
 	logLevel          string
 	logFormat         string
+	agent             string
 }
 
 func parseFlags(args []string) (*serveFlags, error) {
@@ -241,11 +242,16 @@ func parseFlags(args []string) (*serveFlags, error) {
 	fs.DurationVar(&f.lockout, "auth-lockout", 15*time.Minute, "how long a lockout lasts")
 	fs.StringVar(&f.logLevel, "log-level", "info", "debug, info, warn or error")
 	fs.StringVar(&f.logFormat, "log-format", "text", "text or json")
+	fs.StringVar(&f.agent, "agent", "", "agent file: a built-in chat agent (Slack, Telegram) answering people with their own identity, through Pi processes on a loopback listener; empty disables. Reloaded on SIGHUP"+agentFlagNote)
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
 	if err := applyEnv(fs); err != nil {
+		return nil, err
+	}
+	// Before the required flags: a build without the agent says so first.
+	if err := agentBuilt(f.agent); err != nil {
 		return nil, err
 	}
 	var missing []string
@@ -390,6 +396,16 @@ func runServe(args []string, checkOnly bool) error {
 	if err != nil {
 		return err
 	}
+	// The agent file may reference the same variables as the catalog: it is
+	// read while they are still set, and before the engine opens, so a broken
+	// file fails fast. Its own are removed once the agent has started
+	// (unsetAgentEnv).
+	var agentCfg *agentConfig
+	if f.agent != "" {
+		if agentCfg, err = loadAgentFile(f.agent); err != nil {
+			return err
+		}
+	}
 	eng, err := engine.Open(ctx, cat, engine.Options{
 		MaxConcurrency: f.maxConcurrency,
 		QueueTimeout:   f.queueTimeout,
@@ -486,6 +502,13 @@ func runServe(args []string, checkOnly bool) error {
 			if failed > 0 {
 				return fmt.Errorf("%d of %d policy test(s) failed", failed, len(results))
 			}
+		}
+		if f.agent != "" {
+			summary, err := checkAgentWith(agentCfg, checkSrv, f.docsDir, os.Stderr)
+			if err != nil {
+				return err
+			}
+			fmt.Println(summary)
 		}
 		fmt.Printf("ok: %d database(s) [%s], %d user(s), %d api key(s), %d identit(ies), %d table(s) with row filters, policy %s\n",
 			len(dbs), strings.Join(dbs, ", "), len(users.Users), len(users.APIKeys), len(users.Identities), rowRules.Len(), f.policyQuery)
@@ -613,6 +636,18 @@ func runServe(args []string, checkOnly bool) error {
 		mtr.SetPolicySource(func() string { return srv.Policy().SHA256 })
 	}
 
+	var agentRT *agentRuntime
+	if f.agent != "" {
+		if agentRT, err = startAgent(f.agent, agentCfg, srv, f.docsDir, log); err != nil {
+			return err
+		}
+		// The channels hold the chat tokens now.
+		unsetAgentEnv(agentCfg)
+		// Covers the early returns below; after a normal shutdown it is a
+		// no-op. Runs before eng.Close.
+		defer func() { <-stopAgent(context.Background(), agentRT, 5*time.Second) }()
+	}
+
 	var certs *server.CertLoader
 	if f.tlsCert != "" {
 		if certs, err = server.NewCertLoader(f.tlsCert, f.tlsKey); err != nil {
@@ -651,10 +686,18 @@ func runServe(args []string, checkOnly bool) error {
 			}
 			if err != nil {
 				srv.Reload(nil, nil, err) // users, policy and row filters all stay as they were
+			} else {
+				srv.SetRowFilters(newRules)
+				srv.Reload(auth.New(users, f.authCacheTTL), newPol, nil)
+			}
+			// After the users file, so unknown subjects are judged against
+			// the new identities.
+			if agentRT != nil {
+				agentRT.reload()
+			}
+			if err != nil {
 				continue
 			}
-			srv.SetRowFilters(newRules)
-			srv.Reload(auth.New(users, f.authCacheTTL), newPol, nil)
 			if srv.Docs != nil {
 				if err := srv.Docs.Reload(); err != nil {
 					log.Error("semantic documents reload failed; keeping the current ones", "err", err)
@@ -684,7 +727,7 @@ func runServe(args []string, checkOnly bool) error {
 		}
 	}()
 
-	errc := make(chan error, 2)
+	errc := make(chan error, 3)
 	var flightSrv *grpc.Server
 	if f.flightListen != "" {
 		var tlsConf *tls.Config
@@ -703,6 +746,10 @@ func runServe(args []string, checkOnly bool) error {
 			log.Warn("serving plaintext Flight SQL: credentials travel unencrypted (--tls-cert/--tls-key)")
 		}
 		log.Info("flight sql listening", "addr", f.flightListen, "tls", certs != nil)
+	}
+
+	if agentRT != nil {
+		agentRT.serve(errc)
 	}
 
 	httpSrv := &http.Server{
@@ -725,13 +772,16 @@ func runServe(args []string, checkOnly bool) error {
 		if flightSrv != nil {
 			flightSrv.Stop()
 		}
+		<-stopAgent(context.Background(), agentRT, 5*time.Second)
 	case <-ctx.Done():
 		log.Info("shutting down")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		flightDone := stopGRPC(shutCtx, flightSrv)
+		agentDone := stopAgent(shutCtx, agentRT, 0)
 		err = httpSrv.Shutdown(shutCtx)
 		<-flightDone
+		<-agentDone
 	}
 	if metricsSrv != nil {
 		metricsSrv.Close()
@@ -825,7 +875,7 @@ func runVersion() error {
 	if err := db.QueryRow("SELECT version()").Scan(&duck); err != nil {
 		return err
 	}
-	fmt.Printf("curral %s (commit %s, %s, DuckDB %s, arrow %v)\n", version, commit, runtime.Version(), duck, engine.ArrowAvailable)
+	fmt.Printf("curral %s (commit %s, %s, DuckDB %s, arrow %v, agent %v)\n", version, commit, runtime.Version(), duck, engine.ArrowAvailable, agentAvailable)
 	return nil
 }
 

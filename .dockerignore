@@ -4,3 +4,4 @@ bin/
 data/
 *.duckdb
 *.duckdb.wal
+**/node_modules
