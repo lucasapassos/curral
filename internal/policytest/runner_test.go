@@ -56,14 +56,25 @@ cases:
     sql: SELECT FROM
     expect:
       decision: error
+  - name: poet creates doc
+    user: p1
+    roles: [poet]
+    docs:
+      action: create
+      doc:
+        title: Orders Guide
+        tables: [sales.main.orders]
+    expect:
+      decision: allow
+      decided_by: policy
 `)
 
 	s, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if len(s.Cases) != 3 {
-		t.Fatalf("got %d cases, want 3", len(s.Cases))
+	if len(s.Cases) != 4 {
+		t.Fatalf("got %d cases, want 4", len(s.Cases))
 	}
 	c0 := s.Cases[0]
 	if c0.Name != "analyst reads orders" || c0.User != "alice" || c0.Database != "sales" || c0.MaxRows != 100 {
@@ -74,6 +85,9 @@ cases:
 	}
 	if c0.Expect.Timeout != "30s" {
 		t.Fatalf("unexpected expect.timeout: %q", c0.Expect.Timeout)
+	}
+	if s.Cases[3].Docs == nil || s.Cases[3].Docs.Action != "create" {
+		t.Fatalf("unexpected docs case: %+v", s.Cases[3].Docs)
 	}
 }
 
@@ -97,7 +111,48 @@ cases:
     expect:
       decision: allow
 `,
-			wantErr: "sql is required",
+			wantErr: "exactly one of sql or docs",
+		},
+		{
+			name: "both sql and docs",
+			yaml: `
+cases:
+  - name: both
+    user: alice
+    sql: SELECT 1
+    docs:
+      action: create
+    expect:
+      decision: allow
+`,
+			wantErr: "exactly one of sql or docs",
+		},
+		{
+			name: "invalid docs action",
+			yaml: `
+cases:
+  - name: bad action
+    user: alice
+    docs:
+      action: read
+    expect:
+      decision: allow
+`,
+			wantErr: "docs.action",
+		},
+		{
+			name: "docs rejects SQL-only expect field",
+			yaml: `
+cases:
+  - name: sql expect on docs
+    user: alice
+    docs:
+      action: create
+    expect:
+      decision: allow
+      row_filters: [sales.main.orders]
+`,
+			wantErr: "SQL-only fields",
 		},
 		{
 			name: "invalid decision",
@@ -178,9 +233,12 @@ func TestBuildPrincipal(t *testing.T) {
 			ActorAttrs: map[string]string{"tenant": "acme", "env": "prod"},
 			Roles:      []string{"analyst"},
 			Identity: map[string]any{
-				"subject": "bob@acme.com",
-				"kind":    "user",
-				"region":  "us-east",
+				"subject":       "bob@acme.com",
+				"kind":          "user",
+				"agent":         "sql-bot",
+				"run_id":        "run-1",
+				"parent_run_id": "run-0",
+				"region":        "us-east",
 			},
 		}
 		p, err := BuildPrincipal(c)
@@ -193,7 +251,8 @@ func TestBuildPrincipal(t *testing.T) {
 		if p.Actor != "bi-gateway" || p.Attributes["tenant"] != "acme" {
 			t.Fatalf("unexpected actor metadata: actor=%q attrs=%v", p.Actor, p.Attributes)
 		}
-		if p.Identity == nil || p.Identity.Subject != "bob@acme.com" || p.Identity.Kind != "user" {
+		if p.Identity == nil || p.Identity.Subject != "bob@acme.com" || p.Identity.Kind != "user" ||
+			p.Identity.Agent != "sql-bot" || p.Identity.RunID != "run-1" || p.Identity.ParentRunID != "run-0" {
 			t.Fatalf("unexpected identity: %+v", p.Identity)
 		}
 		if p.Identity.Fields["region"] != "us-east" {
@@ -383,5 +442,50 @@ func TestRunAssertions(t *testing.T) {
 	// Case 7: invalid identity.
 	if results[7].Passed || len(results[7].Failures) != 1 || !strings.Contains(results[7].Failures[0], "subject") {
 		t.Fatalf("unexpected result for invalid identity: %+v", results[7])
+	}
+}
+
+func TestRunWithDocs(t *testing.T) {
+	docsEval := func(_ context.Context, p *auth.Principal, dc DocsCase) (string, string, string, error) {
+		if p.Identity != nil && !p.DocsWrite {
+			return "deny", "delegation", "delegating key lacks docs_write", nil
+		}
+		if slices.Contains(p.Roles, "poet") && dc.Action == "create" {
+			return "allow", "policy", "", nil
+		}
+		return "deny", "policy", "", nil
+	}
+	suite := &Suite{
+		Cases: []Case{
+			{
+				Name:   "direct poet allowed",
+				User:   "p",
+				Roles:  []string{"poet"},
+				Docs:   &DocsCase{Action: "create", Doc: &DocView{Title: "t"}},
+				Expect: Expect{Decision: "allow", DecidedBy: "policy"},
+			},
+			{
+				Name:     "delegated without docs_write denied",
+				Actor:    "portal",
+				Roles:    []string{"poet"},
+				Identity: map[string]any{"subject": "portal:user:1"},
+				Docs:     &DocsCase{Action: "create", DocsWrite: false},
+				Expect:   Expect{Decision: "deny", DecidedBy: "delegation"},
+			},
+			{
+				Name:     "delegated with docs_write allowed",
+				Actor:    "portal",
+				Roles:    []string{"poet"},
+				Identity: map[string]any{"subject": "portal:user:1"},
+				Docs:     &DocsCase{Action: "create", DocsWrite: true},
+				Expect:   Expect{Decision: "allow", DecidedBy: "policy"},
+			},
+		},
+	}
+	results := RunWithDocs(context.Background(), nil, docsEval, suite)
+	for _, r := range results {
+		if !r.Passed {
+			t.Errorf("case %q failed: %v", r.Name, r.Failures)
+		}
 	}
 }

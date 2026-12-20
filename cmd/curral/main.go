@@ -139,6 +139,7 @@ type serveFlags struct {
 	rowFiltersMissing string
 	maxConcurrency    int
 	perUserConc       int64
+	perActorConc      int64
 	queueTimeout      time.Duration
 	queryTimeout      time.Duration
 	maxRows           int64
@@ -206,6 +207,7 @@ func parseFlags(args []string) (*serveFlags, error) {
 	fs.StringVar(&f.limitsQuery, "policy-limits-query", "", "optional Rego rule with per-request limits {timeout, max_rows}, e.g. data.curral.limits")
 	fs.IntVar(&f.maxConcurrency, "max-concurrency", 8, "queries executing at the same time")
 	fs.Int64Var(&f.perUserConc, "max-concurrency-per-user", 0, "queries one user may run at once when the policy sets no max_concurrency (0 = no limit)")
+	fs.Int64Var(&f.perActorConc, "max-concurrency-per-actor", 0, "concurrent queries one delegating API key (actor) may run at once across all its identities (0 = no limit)")
 	fs.DurationVar(&f.queueTimeout, "queue-timeout", 5*time.Second, "how long a query waits for a free slot before 503")
 	fs.DurationVar(&f.queryTimeout, "query-timeout", 60*time.Second, "maximum query duration (0 = none)")
 	fs.Int64Var(&f.maxRows, "max-rows", 0, "maximum rows returned per query (0 = unlimited)")
@@ -300,6 +302,12 @@ func parseFlags(args []string) (*serveFlags, error) {
 	if f.shortlist < 1 {
 		return nil, fmt.Errorf("--search-shortlist must be at least 1")
 	}
+	if f.perUserConc < 0 {
+		return nil, fmt.Errorf("--max-concurrency-per-user must be >= 0")
+	}
+	if f.perActorConc < 0 {
+		return nil, fmt.Errorf("--max-concurrency-per-actor must be >= 0")
+	}
 	switch f.rowFiltersMissing {
 	case "strict", "warn":
 	default:
@@ -387,7 +395,7 @@ func runServe(args []string, checkOnly bool) error {
 	}
 	loadPolicy := func(ctx context.Context) (*policy.Policy, error) {
 		q := policy.Queries{Allow: f.policyQuery, Limits: f.limitsQuery, Masks: f.masksQuery, Filters: f.filtersQuery}
-		if f.docsDir != "" {
+		if f.docsDir != "" || (checkOnly && f.policyTests != "") {
 			q.Docs = f.docsQuery
 		}
 		return policy.LoadQueries(ctx, f.policies, q)
@@ -486,7 +494,29 @@ func runServe(args []string, checkOnly bool) error {
 				}
 				return res, status, nil
 			}
-			results := policytest.Run(ctx, eval, suite)
+			docsEval := func(ctx context.Context, p *auth.Principal, dc policytest.DocsCase) (string, string, string, error) {
+				toMap := func(v *policytest.DocView) map[string]any {
+					if v == nil {
+						return nil
+					}
+					tables := v.Tables
+					if tables == nil {
+						tables = []string{}
+					}
+					schemas := v.Schemas
+					if schemas == nil {
+						schemas = []string{}
+					}
+					return map[string]any{
+						"title":   v.Title,
+						"author":  v.Author,
+						"tables":  tables,
+						"schemas": schemas,
+					}
+				}
+				return checkSrv.DryRunDocsForPrincipal(ctx, p, dc.Action, dc.DocID, dc.Author, toMap(dc.Doc), toMap(dc.Current))
+			}
+			results := policytest.RunWithDocs(ctx, eval, docsEval, suite)
 			failed := 0
 			for _, r := range results {
 				if r.Passed {
@@ -714,6 +744,7 @@ func runServe(args []string, checkOnly bool) error {
 	}
 	srv.TrustedProxies = proxies
 	srv.MaxConcurrencyPerUser = f.perUserConc
+	srv.MaxConcurrencyPerActor = f.perActorConc
 	limiterCfg := func(n int) auth.LimiterConfig {
 		return auth.LimiterConfig{MaxFailures: n, Window: f.failWindow, Lockout: f.lockout}
 	}

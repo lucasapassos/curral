@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
@@ -19,7 +18,12 @@ import (
 // ProtocolVersion is the MCP specification version implemented by this package.
 const ProtocolVersion = "2025-03-26"
 
-const defaultMaxBody int64 = 1 << 20 // 1 MiB
+const (
+	defaultMaxBody      int64 = 1 << 20  // 1 MiB
+	defaultMaxRespBytes int64 = 32 << 20 // 32 MiB
+)
+
+var errRespTooLarge = errors.New("response exceeds MCP size limit")
 
 const (
 	errCodeParse          = -32700
@@ -41,9 +45,10 @@ var validDocID = regexp.MustCompile(`^[a-z0-9]{8,64}$`)
 
 // Options configures the Streamable HTTP MCP handler.
 type Options struct {
-	Version     string
-	DocsEnabled bool
-	MaxBody     int64 // default 1 MiB
+	Version      string
+	DocsEnabled  bool
+	MaxBody      int64 // default 1 MiB
+	MaxRespBytes int64 // default 32 MiB
 }
 
 // rpcRequest is a JSON-RPC 2.0 request or notification.
@@ -118,6 +123,10 @@ func NewHandler(api http.Handler, opts Options) http.Handler {
 	if maxBody <= 0 {
 		maxBody = defaultMaxBody
 	}
+	maxResp := opts.MaxRespBytes
+	if maxResp <= 0 {
+		maxResp = defaultMaxRespBytes
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -169,7 +178,7 @@ func NewHandler(api http.Handler, opts Options) http.Handler {
 		}
 
 		resp := dispatchRPC(req, opts.Version, func() bool { return opts.DocsEnabled }, func(spec *toolHTTPRequest) toolResult {
-			return invokeInProcess(api, w, r, spec)
+			return invokeInProcess(api, w, r, spec, maxResp)
 		})
 		writeRPC(w, resp)
 	})
@@ -265,7 +274,43 @@ func dispatchRPC(
 	}
 }
 
-func invokeInProcess(api http.Handler, outerW http.ResponseWriter, outerR *http.Request, spec *toolHTTPRequest) toolResult {
+type limitedResponseRecorder struct {
+	header   http.Header
+	code     int
+	buf      bytes.Buffer
+	limit    int64
+	exceeded bool
+}
+
+func (r *limitedResponseRecorder) Header() http.Header { return r.header }
+
+func (r *limitedResponseRecorder) WriteHeader(status int) {
+	if r.code == 0 {
+		r.code = status
+	}
+}
+
+func (r *limitedResponseRecorder) Write(p []byte) (int, error) {
+	if r.code == 0 {
+		r.code = http.StatusOK
+	}
+	if int64(r.buf.Len())+int64(len(p)) > r.limit {
+		r.exceeded = true
+		return 0, errRespTooLarge
+	}
+	return r.buf.Write(p)
+}
+
+func (r *limitedResponseRecorder) Flush() {}
+
+func (r *limitedResponseRecorder) statusCode() int {
+	if r.code == 0 {
+		return http.StatusOK
+	}
+	return r.code
+}
+
+func invokeInProcess(api http.Handler, outerW http.ResponseWriter, outerR *http.Request, spec *toolHTTPRequest, maxResp int64) toolResult {
 	var bodyReader io.Reader
 	if len(spec.Body) > 0 {
 		bodyReader = bytes.NewReader(spec.Body)
@@ -294,7 +339,7 @@ func invokeInProcess(api http.Handler, outerW http.ResponseWriter, outerR *http.
 	}
 	subReq.RemoteAddr = outerR.RemoteAddr
 
-	rec := httptest.NewRecorder()
+	rec := &limitedResponseRecorder{header: make(http.Header), limit: maxResp}
 	aborted := false
 	func() {
 		defer func() {
@@ -309,13 +354,13 @@ func invokeInProcess(api http.Handler, outerW http.ResponseWriter, outerR *http.
 		api.ServeHTTP(rec, subReq)
 	}()
 
-	if subj := rec.Header().Get(headerEffectiveSubject); subj != "" {
+	if subj := rec.header.Get(headerEffectiveSubject); subj != "" {
 		outerW.Header().Set(headerEffectiveSubject, subj)
 	}
-	res := rec.Result()
-	defer res.Body.Close()
-	respBody, _ := io.ReadAll(res.Body)
-	return formatToolResponse(res.StatusCode, res.Header, res.Trailer, rec.Header(), respBody, aborted)
+	if rec.exceeded {
+		return errorToolResult(fmt.Sprintf("response exceeds %d-byte MCP limit; add LIMIT, max_rows, or aggregate in SQL", maxResp))
+	}
+	return formatToolResponse(rec.statusCode(), rec.header, nil, rec.header, rec.buf.Bytes(), aborted)
 }
 
 func toolDefinitions(docsEnabled bool) []toolDefinition {

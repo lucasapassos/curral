@@ -74,6 +74,11 @@ one user from taking every slot, there are two ways to set a per-user quota:
 - **In the policy**, with `max_concurrency` in the limits rule.
 - **As a default**, with `--max-concurrency-per-user`, which applies when the
   policy sets nothing.
+- **Per delegating actor / API key**, with `--max-concurrency-per-actor` (a
+  default across all delegated identities of one key) and `max_concurrency` on
+  each `api_keys:` entry in the users file. Both are enforced before entering
+  the global DuckDB queue; for non-delegated keys, a policy rule cannot raise
+  the limit above the key's `max_concurrency`.
 
 ```rego
 limits := {"max_concurrency": 2} if "analyst" in input.roles                   # per user

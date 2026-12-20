@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -85,5 +86,19 @@ func TestRunQuery(t *testing.T) {
 	}
 	if auth != "Bearer curral_FILE" {
 		t.Fatalf("auth from file = %q", auth)
+	}
+}
+
+func TestEncodeContextFlag(t *testing.T) {
+	rawJSON := `{"subject":"alice","agent":"bot"}`
+	want := base64.RawURLEncoding.EncodeToString([]byte(rawJSON))
+	if got := encodeContextFlag("  " + rawJSON + "  "); got != want {
+		t.Fatalf("json encode: got %q, want %q", got, want)
+	}
+	if got := encodeContextFlag("  " + want + " "); got != want {
+		t.Fatalf("passthrough b64: got %q, want %q", got, want)
+	}
+	if got := encodeContextFlag(""); got != "" {
+		t.Fatalf("empty: got %q", got)
 	}
 }

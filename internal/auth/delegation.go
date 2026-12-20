@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -14,8 +15,11 @@ import (
 // for one request. Beyond a subject and an optional kind its shape is the
 // service's own: Curral keeps it as given and lets the policy judge it.
 type ExecutionContext struct {
-	Subject string
-	Kind    string
+	Subject     string
+	Kind        string
+	Agent       string
+	RunID       string
+	ParentRunID string
 	// Fields is the whole decoded object, subject and kind included. It is
 	// what the policy sees as input.identity.
 	Fields map[string]any
@@ -67,11 +71,42 @@ func DecodeExecutionContext(raw string) (*ExecutionContext, error) {
 	if !validName(subject) {
 		return nil, ErrExecutionIdentity
 	}
-	kind, isString := fields["kind"].(string)
-	if _, ok := fields["kind"]; ok && (!isString || !validName(kind)) {
+	kind, ok := optionalName(fields, "kind")
+	if !ok {
 		return nil, ErrExecutionIdentity
 	}
-	return &ExecutionContext{Subject: subject, Kind: kind, Fields: fields}, nil
+	agent, ok := optionalName(fields, "agent")
+	if !ok {
+		return nil, ErrExecutionIdentity
+	}
+	runID, ok := optionalName(fields, "run_id")
+	if !ok {
+		return nil, ErrExecutionIdentity
+	}
+	parentRunID, ok := optionalName(fields, "parent_run_id")
+	if !ok {
+		return nil, ErrExecutionIdentity
+	}
+	return &ExecutionContext{
+		Subject:     subject,
+		Kind:        kind,
+		Agent:       agent,
+		RunID:       runID,
+		ParentRunID: parentRunID,
+		Fields:      fields,
+	}, nil
+}
+
+func optionalName(fields map[string]any, key string) (string, bool) {
+	raw, ok := fields[key]
+	if !ok {
+		return "", true
+	}
+	s, isString := raw.(string)
+	if !isString || !validName(s) {
+		return "", false
+	}
+	return s, true
 }
 
 func validName(s string) bool {
@@ -105,6 +140,24 @@ func (a *Authenticator) Delegate(actor *Principal, c *ExecutionContext) (*Princi
 	if actor.Method != MethodAPIKey || !actor.Delegation {
 		return nil, ErrExecutionIdentity
 	}
-	return a.MapIdentity(&Principal{Name: c.Subject, Method: actor.Method, Actor: actor.Name,
-		Attributes: actor.Attributes, Identity: c}), nil
+	eff := a.MapIdentity(&Principal{
+		Name:                c.Subject,
+		Method:              actor.Method,
+		Actor:               actor.Name,
+		Attributes:          actor.Attributes,
+		DocsWrite:           actor.DocsWrite,
+		AllowedRoles:        slices.Clone(actor.AllowedRoles),
+		ActorMaxConcurrency: actor.ActorMaxConcurrency,
+		Identity:            c,
+	})
+	if len(actor.AllowedRoles) > 0 {
+		var capped []string
+		for _, r := range eff.Roles {
+			if slices.Contains(actor.AllowedRoles, r) {
+				capped = append(capped, r)
+			}
+		}
+		eff.Roles = capped
+	}
+	return eff, nil
 }

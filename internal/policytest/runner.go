@@ -23,7 +23,7 @@ type Suite struct {
 	Cases []Case `yaml:"cases"`
 }
 
-// Case describes a single dry-run policy assertion.
+// Case describes a single dry-run policy assertion (either SQL or docs_allow).
 type Case struct {
 	Name       string            `yaml:"name"`
 	User       string            `yaml:"user"`             // direct user name (optional when Actor+Identity given)
@@ -33,8 +33,27 @@ type Case struct {
 	Identity   map[string]any    `yaml:"identity"`         // delegated execution context (requires subject)
 	Database   string            `yaml:"database"`
 	SQL        string            `yaml:"sql"`
+	Docs       *DocsCase         `yaml:"docs,omitempty"`
 	MaxRows    int64             `yaml:"max_rows"`
 	Expect     Expect            `yaml:"expect"`
+}
+
+// DocsCase describes a single dry-run assertion against docs_allow.
+type DocsCase struct {
+	Action    string   `yaml:"action"` // "create", "update", or "delete"
+	DocID     string   `yaml:"doc_id"`
+	Author    string   `yaml:"author"`
+	DocsWrite bool     `yaml:"docs_write"` // whether a delegating key has docs_write enabled
+	Doc       *DocView `yaml:"doc"`
+	Current   *DocView `yaml:"current"`
+}
+
+// DocView mirrors the fields of a semantic document visible to docs_allow.
+type DocView struct {
+	Title   string   `yaml:"title"`
+	Author  string   `yaml:"author"`
+	Tables  []string `yaml:"tables"`
+	Schemas []string `yaml:"schemas"`
 }
 
 // Expect holds the expected outcome of a dry-run evaluation.
@@ -64,6 +83,9 @@ type DryRunResult struct {
 // Evaluator runs a single dry-run query for principal p and returns the
 // dry-run result and HTTP status code.
 type Evaluator func(ctx context.Context, p *auth.Principal, sql, database string, maxRows int64) (DryRunResult, int, error)
+
+// DocsEvaluator runs a single dry-run docs_allow evaluation for principal p.
+type DocsEvaluator func(ctx context.Context, p *auth.Principal, dc DocsCase) (decision, decidedBy, reason string, err error)
 
 // Result is the outcome of running one Case.
 type Result struct {
@@ -98,8 +120,26 @@ func (s *Suite) validate() error {
 	}
 	for i, c := range s.Cases {
 		label := caseName(c, i)
-		if strings.TrimSpace(c.SQL) == "" {
-			return fmt.Errorf("%s: sql is required", label)
+		hasSQL := strings.TrimSpace(c.SQL) != ""
+		hasDocs := c.Docs != nil
+		if hasSQL == hasDocs {
+			return fmt.Errorf("%s: must specify exactly one of sql or docs", label)
+		}
+		if hasDocs {
+			switch c.Docs.Action {
+			case "create", "update", "delete":
+			default:
+				return fmt.Errorf("%s: docs.action must be create, update, or delete (got %q)", label, c.Docs.Action)
+			}
+			switch c.Expect.Decision {
+			case "allow", "deny":
+			default:
+				return fmt.Errorf("%s: expect.decision for docs case must be allow or deny (got %q)", label, c.Expect.Decision)
+			}
+			if c.Database != "" || c.MaxRows != 0 || c.Expect.RowFilters != nil || c.Expect.MaskedColumns != nil || c.Expect.MaxRows != nil || c.Expect.Timeout != "" {
+				return fmt.Errorf("%s: SQL-only fields (database, max_rows, row_filters, masked_columns, timeout) cannot be used with docs", label)
+			}
+			continue
 		}
 		switch c.Expect.Decision {
 		case "allow", "deny", "error":
@@ -133,50 +173,105 @@ func BuildPrincipal(c Case) (*auth.Principal, error) {
 	if !ok || !isStr || strings.TrimSpace(subject) == "" {
 		return nil, errors.New("identity requires a non-empty string subject")
 	}
-	var kind string
-	if rawKind, hasKind := c.Identity["kind"]; hasKind {
-		k, ok := rawKind.(string)
-		if !ok || strings.TrimSpace(k) == "" {
-			return nil, errors.New("identity.kind must be a non-empty string")
-		}
-		kind = k
+	kind, err := optionalIdentityString(c.Identity, "kind")
+	if err != nil {
+		return nil, err
+	}
+	agent, err := optionalIdentityString(c.Identity, "agent")
+	if err != nil {
+		return nil, err
+	}
+	runID, err := optionalIdentityString(c.Identity, "run_id")
+	if err != nil {
+		return nil, err
+	}
+	parentRunID, err := optionalIdentityString(c.Identity, "parent_run_id")
+	if err != nil {
+		return nil, err
 	}
 	return &auth.Principal{
 		Name:       subject,
 		Roles:      slices.Clone(c.Roles),
 		Method:     auth.MethodAPIKey,
 		Delegation: true,
+		DocsWrite:  c.Docs != nil && c.Docs.DocsWrite,
 		Actor:      c.Actor,
 		Attributes: maps.Clone(c.ActorAttrs),
 		Identity: &auth.ExecutionContext{
-			Subject: subject,
-			Kind:    kind,
-			Fields:  maps.Clone(c.Identity),
+			Subject:     subject,
+			Kind:        kind,
+			Agent:       agent,
+			RunID:       runID,
+			ParentRunID: parentRunID,
+			Fields:      maps.Clone(c.Identity),
 		},
 	}, nil
 }
 
-// Run executes every case in s using eval and returns one Result per case.
+func optionalIdentityString(fields map[string]any, key string) (string, error) {
+	raw, ok := fields[key]
+	if !ok {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok || strings.TrimSpace(s) == "" {
+		return "", fmt.Errorf("identity.%s must be a non-empty string", key)
+	}
+	return s, nil
+}
+
+// Run executes every SQL case in s using eval and returns one Result per case.
 func Run(ctx context.Context, eval Evaluator, s *Suite) []Result {
+	return RunWithDocs(ctx, eval, nil, s)
+}
+
+// RunWithDocs executes every case in s using eval for SQL cases and docsEval
+// for semantic document write cases.
+func RunWithDocs(ctx context.Context, eval Evaluator, docsEval DocsEvaluator, s *Suite) []Result {
 	if s == nil {
 		return nil
 	}
 	results := make([]Result, len(s.Cases))
 	for i, c := range s.Cases {
-		results[i] = runCase(ctx, eval, c, i)
+		results[i] = runCase(ctx, eval, docsEval, c, i)
 	}
 	return results
 }
 
-func runCase(ctx context.Context, eval Evaluator, c Case, idx int) Result {
+func runCase(ctx context.Context, eval Evaluator, docsEval DocsEvaluator, c Case, idx int) Result {
 	res := Result{Name: caseName(c, idx)}
-	if eval == nil {
-		res.Failures = []string{"evaluator is nil"}
-		return res
-	}
 	p, err := BuildPrincipal(c)
 	if err != nil {
 		res.Failures = []string{fmt.Sprintf("principal: %v", err)}
+		return res
+	}
+	if c.Docs != nil {
+		if docsEval == nil {
+			res.Failures = []string{"docs evaluator is nil"}
+			return res
+		}
+		decision, decidedBy, reason, err := docsEval(ctx, p, *c.Docs)
+		if err != nil {
+			res.Failures = []string{fmt.Sprintf("evaluation error: %v", err)}
+			return res
+		}
+		var failures []string
+		if c.Expect.Decision != "" && decision != c.Expect.Decision {
+			msg := fmt.Sprintf("decision: got %q, want %q", decision, c.Expect.Decision)
+			if reason != "" {
+				msg += fmt.Sprintf(" (reason: %s)", reason)
+			}
+			failures = append(failures, msg)
+		}
+		if c.Expect.DecidedBy != "" && decidedBy != c.Expect.DecidedBy {
+			failures = append(failures, fmt.Sprintf("decided_by: got %q, want %q", decidedBy, c.Expect.DecidedBy))
+		}
+		res.Failures = failures
+		res.Passed = len(failures) == 0
+		return res
+	}
+	if eval == nil {
+		res.Failures = []string{"evaluator is nil"}
 		return res
 	}
 	got, status, err := eval(ctx, p, c.SQL, c.Database, c.MaxRows)

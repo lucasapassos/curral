@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -258,11 +259,18 @@ func runSimpleGET(name, endpoint string, args []string, allowedFilters []string)
 	caFile := fs.String("ca", envOr("CURRAL_CA", cfg["CURRAL_CA"]), "PEM file with the CA that signed the server certificate")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate verification (testing only)")
 	timeout := fs.Duration("timeout", 0, "client-side timeout (0 = none)")
+	execCtx := fs.String("execution-context", os.Getenv("CURRAL_EXECUTION_CONTEXT"), "delegated execution context as raw JSON or unpadded base64url (env CURRAL_EXECUTION_CONTEXT)")
+	callerCtx := fs.String("caller-context", os.Getenv("CURRAL_CALLER_CONTEXT"), "audit-only caller context as raw JSON or unpadded base64url (env CURRAL_CALLER_CONTEXT)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
+	}
+	encodedExec := encodeContextFlag(*execCtx)
+	encodedCaller := encodeContextFlag(*callerCtx)
+	if encodedExec != "" && encodedCaller != "" {
+		return errors.New("--execution-context and --caller-context are mutually exclusive")
 	}
 	q := url.Values{}
 	for _, kv := range fs.Args() {
@@ -332,11 +340,18 @@ func runMCP(args []string) error {
 	caFile := fs.String("ca", envOr("CURRAL_CA", cfg["CURRAL_CA"]), "PEM file with the CA that signed the server certificate")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate verification (testing only)")
 	timeout := fs.Duration("timeout", 0, "client-side timeout (0 = none)")
+	execCtx := fs.String("execution-context", os.Getenv("CURRAL_EXECUTION_CONTEXT"), "delegated execution context as raw JSON or unpadded base64url (env CURRAL_EXECUTION_CONTEXT)")
+	callerCtx := fs.String("caller-context", os.Getenv("CURRAL_CALLER_CONTEXT"), "audit-only caller context as raw JSON or unpadded base64url (env CURRAL_CALLER_CONTEXT)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
+	}
+	encodedExec := encodeContextFlag(*execCtx)
+	encodedCaller := encodeContextFlag(*callerCtx)
+	if encodedExec != "" && encodedCaller != "" {
+		return errors.New("--execution-context and --caller-context are mutually exclusive")
 	}
 	token := strings.TrimSpace(os.Getenv("CURRAL_TOKEN"))
 	if token == "" && *user == "" {
@@ -352,15 +367,27 @@ func runMCP(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return mcp.RunStdio(ctx, os.Stdin, os.Stdout, mcp.ClientConfig{
-		URL:      *srvURL,
-		Token:    token,
-		User:     *user,
-		Password: pass,
-		CAFile:   *caFile,
-		Insecure: *insecure,
-		Timeout:  *timeout,
-		Version:  version,
+		URL:              *srvURL,
+		Token:            token,
+		User:             *user,
+		Password:         pass,
+		CAFile:           *caFile,
+		Insecure:         *insecure,
+		Timeout:          *timeout,
+		Version:          version,
+		ExecutionContext: encodedExec,
+		CallerContext:    encodedCaller,
 	})
+}
+
+// encodeContextFlag accepts either raw JSON (starting with '{') or an
+// already-encoded unpadded base64url context string.
+func encodeContextFlag(v string) string {
+	v = strings.TrimSpace(v)
+	if strings.HasPrefix(v, "{") {
+		return base64.RawURLEncoding.EncodeToString([]byte(v))
+	}
+	return v
 }
 
 func promptPassword(user string) (string, error) {
