@@ -19,14 +19,16 @@ import (
 // ClientConfig configures the stdio MCP bridge that proxies tool calls to a
 // remote curral HTTP server.
 type ClientConfig struct {
-	URL      string
-	Token    string
-	User     string
-	Password string
-	CAFile   string
-	Insecure bool
-	Timeout  time.Duration
-	Version  string
+	URL              string
+	Token            string
+	User             string
+	Password         string
+	CAFile           string
+	Insecure         bool
+	Timeout          time.Duration
+	Version          string
+	ExecutionContext string
+	CallerContext    string
 }
 
 const (
@@ -41,6 +43,9 @@ func RunStdio(ctx context.Context, r io.Reader, w io.Writer, cfg ClientConfig) e
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
 	if baseURL == "" {
 		return errors.New("mcp stdio: server URL is required")
+	}
+	if strings.TrimSpace(cfg.ExecutionContext) != "" && strings.TrimSpace(cfg.CallerContext) != "" {
+		return errors.New("mcp stdio: execution context and caller context are mutually exclusive")
 	}
 	client, err := newHTTPClient(cfg.CAFile, cfg.Insecure, cfg.Timeout)
 	if err != nil {
@@ -204,6 +209,14 @@ func (b *stdioBridge) callRemote(ctx context.Context, spec *toolHTTPRequest) too
 		req.Header.Set(k, v)
 	}
 	b.applyAuth(req)
+	if spec.Path != "/v1/capabilities" {
+		if ec := strings.TrimSpace(b.cfg.ExecutionContext); ec != "" {
+			req.Header.Set(headerExecutionContext, ec)
+		}
+		if cc := strings.TrimSpace(b.cfg.CallerContext); cc != "" {
+			req.Header.Set(headerCallerContext, cc)
+		}
+	}
 
 	resp, err := b.client.Do(req)
 	if err != nil {

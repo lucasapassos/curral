@@ -28,6 +28,9 @@ type Event struct {
 	Actor             string              `json:"actor,omitempty"`
 	Identity          any                 `json:"identity,omitempty"`
 	Caller            any                 `json:"caller,omitempty"`
+	Agent             string              `json:"agent,omitempty"`
+	RunID             string              `json:"run_id,omitempty"`
+	ParentRunID       string              `json:"parent_run_id,omitempty"`
 	User              string              `json:"user"`
 	AuthMethod        string              `json:"auth_method,omitempty"` // basic, api_key, jwt
 	Roles             []string            `json:"roles,omitempty"`

@@ -52,6 +52,7 @@ list: `CURRAL_POLICY=policy.rego,roles.json`.
 | `--max-concurrency` | 8 | queries executing at the same time |
 | `--queue-timeout` | 5s | wait for a free slot; after that the response is 503 |
 | `--max-concurrency-per-user` | 0 (no limit) | concurrent queries per user when the policy sets no `max_concurrency` |
+| `--max-concurrency-per-actor` | 0 (no limit) | concurrent queries per delegating API key (actor) across all its effective identities |
 | `--query-timeout` | 60s | maximum duration; after that the response is 504 |
 | `--max-rows` | 0 | row limit per response (0 = no limit) |
 | `--threads`, `--memory-limit`, `--temp-dir`, `--max-temp-size` | | DuckDB resources |

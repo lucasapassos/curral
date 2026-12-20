@@ -583,3 +583,88 @@ func TestMCPDocWriteTools(t *testing.T) {
 		t.Fatal("document not deleted")
 	}
 }
+
+func TestMCPResponseLimit(t *testing.T) {
+	env := newTestEnv(t, false)
+	h := mcp.NewHandler(env.srv.Handler(), mcp.Options{
+		Version:      "test-1.0",
+		DocsEnabled:  false,
+		MaxRespBytes: 256,
+	})
+	_, resp := postMCP(t, h, "analyst", nil, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"curral_query","arguments":{"sql":"SELECT range AS id, 'payload-padding-value' AS s FROM range(50)"}}}`)
+	res := decodeToolResult(t, resp)
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "response exceeds 256-byte MCP limit") {
+		t.Fatalf("expected response size error, got: %+v", res)
+	}
+}
+
+func TestRunStdioDelegation(t *testing.T) {
+	env := newTestEnv(t, true)
+	key, hash, err := auth.NewAPIKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := "portal:user:42"
+	env.srv.SetAuth(auth.New(&config.Users{
+		APIKeys: []config.APIKey{{
+			Name:       "portal",
+			KeyHash:    hash,
+			Roles:      []string{"admin"},
+			Delegation: true,
+		}},
+		Identities: []config.Identity{{
+			Match: subject,
+			Roles: []string{"analyst"},
+		}},
+	}, time.Minute))
+	ts := httptest.NewServer(env.srv.Handler())
+	defer ts.Close()
+
+	// Reject mutually exclusive contexts.
+	if err := mcp.RunStdio(context.Background(), strings.NewReader(""), io.Discard, mcp.ClientConfig{
+		URL:              ts.URL,
+		Token:            key,
+		ExecutionContext: "a",
+		CallerContext:    "b",
+	}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected mutual exclusion error, got: %v", err)
+	}
+
+	ctxJSON, _ := json.Marshal(map[string]any{"subject": subject, "kind": "user"})
+	execCtx := base64.RawURLEncoding.EncodeToString(ctxJSON)
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"curral_query","arguments":{"sql":"SELECT id FROM orders ORDER BY id"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"curral_query","arguments":{"sql":"SELECT * FROM salaries"}}}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := mcp.RunStdio(context.Background(), strings.NewReader(input), &out, mcp.ClientConfig{
+		URL:              ts.URL,
+		Token:            key,
+		ExecutionContext: execCtx,
+	}); err != nil {
+		t.Fatalf("RunStdio delegation: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d: %s", len(lines), out.String())
+	}
+	var rList, rOK, rDeny rpcEnvelope
+	_ = json.Unmarshal([]byte(lines[0]), &rList)
+	_ = json.Unmarshal([]byte(lines[1]), &rOK)
+	_ = json.Unmarshal([]byte(lines[2]), &rDeny)
+	var listRes struct {
+		Tools []struct{ Name string } `json:"tools"`
+	}
+	_ = json.Unmarshal(rList.Result, &listRes)
+	if len(listRes.Tools) != 8 {
+		t.Fatalf("expected 8 tools (capabilities check must not carry execution context), got %d", len(listRes.Tools))
+	}
+	if okRes := decodeToolResult(t, rOK); okRes.IsError {
+		t.Fatalf("delegated orders query failed: %+v", okRes)
+	}
+	if denyRes := decodeToolResult(t, rDeny); !denyRes.IsError || !strings.Contains(denyRes.Content[0].Text, "HTTP 403") {
+		t.Fatalf("delegated salaries query must be denied: %+v", denyRes)
+	}
+}

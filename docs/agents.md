@@ -37,11 +37,15 @@ Windsurf, or agents without shell access), curral supports MCP in two modes:
 - **Stdio bridge (`curral mcp`):** runs locally in the agent host, reads
   `CURRAL_URL` and credentials from the environment or `~/.config/curral/credentials`,
   and forwards tool calls over HTTP without exposing secrets in the
-  conversation.
+  conversation. Optional `--execution-context` / `--caller-context` flags (or
+  `CURRAL_EXECUTION_CONTEXT` / `CURRAL_CALLER_CONTEXT`, accepting raw JSON or
+  unpadded base64url) attach delegation or audit-only caller headers to tool
+  calls without sending them to `/v1/capabilities`.
 - **Streamable HTTP (`--mcp` -> `POST /mcp`):** served directly by `curral serve`
   under the same authentication, brute-force lockouts, execution delegation
   (`X-Curral-Execution-Context`), OPA policy, row filters, column masks and
-  fail-closed audit log as `/v1/*`.
+  fail-closed audit log as `/v1/*`. Buffered in-process API responses are
+  capped at 32 MiB (`mcp.Options.MaxRespBytes`), matching the stdio bridge.
 
 Both expose the same tools, each mapped to an HTTP endpoint:
 
