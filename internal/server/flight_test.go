@@ -150,19 +150,24 @@ func TestFlightQueries(t *testing.T) {
 
 func TestFlightSessionCatalog(t *testing.T) {
 	addr, _ := startFlight(t)
-	cl, err := flightsql.NewClient(addr, nil, []flight.ClientMiddleware{flight.NewClientCookieMiddleware()},
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cl.Close() })
-	ctx := flightLogin(t, cl, "analyst")
+	cl := flightClient(t, addr)
+	login := flightLogin(t, cl, "analyst")
+	// The test keeps the cookie itself, as a client's cookie jar would. The
+	// Arrow Go cookie middleware loses it on some calls: when a stream ends,
+	// its context is cancelled, and the middleware then sometimes drops the
+	// response headers instead of reading them.
+	ctx := login
 	set := func(catalog string) *flight.SetSessionOptionsResult {
 		t.Helper()
 		opts, _ := flight.NewSessionOptionValues(map[string]any{"catalog": catalog})
-		res, err := cl.SetSessionOptions(ctx, &flight.SetSessionOptionsRequest{SessionOptions: opts})
+		var header metadata.MD
+		res, err := cl.SetSessionOptions(ctx, &flight.SetSessionOptionsRequest{SessionOptions: opts}, grpc.Header(&header))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if set := header.Get("set-cookie"); len(set) > 0 {
+			pair, _, _ := strings.Cut(set[0], ";")
+			ctx = metadata.AppendToOutgoingContext(login, "cookie", pair)
 		}
 		return res
 	}
