@@ -1,0 +1,77 @@
+# Built-in chat agent: curral serve ... --agent examples/agent.yaml
+# See docs/agent.md. Reloaded on SIGHUP; tokens, pi_bin and session_dir need
+# a restart. Needs curral built with the agent (the -agent image, or
+# go build -tags agent): the default binary and image refuse --agent.
+#
+# Token values may reference the environment: ${VAR} or ${VAR:-default}. A
+# missing variable without a default is an error. Only the tokens are
+# expanded. Relative paths are resolved against this file's directory.
+
+# Pi model, "provider/id". The provider is `provider` when set, else the part
+# of model before "/". curral passes that provider's credential variables
+# alone to each Pi process (here ANTHROPIC_API_KEY, from curral's
+# environment); other providers' keys and AWS_* stay out unless listed in env.
+# curral warns at startup, on reload and in curral check when it cannot tell
+# the provider, does not know its variables, or finds none of its keys set.
+model: anthropic/claude-sonnet-4-5
+# provider: anthropic
+
+# The Pi executable: a path or a name looked up in PATH (default pi).
+# pi_bin: pi
+
+# Conversations, kept between messages and restarts (required). Here
+# ./data/agent next to the example databases; in the -agent Docker image use
+# /var/lib/curral/agent.
+session_dir: ../data/agent
+
+# idle_timeout: 30m     # stop a conversation's process after this long without a message
+# turn_timeout: 10m     # abort an answer that takes longer
+# max_sessions: 8       # conversations with a live process at once
+
+# Delete a conversation's stored history (and older set-aside histories under
+# discarded/) once it has been idle this long; 0, the default, keeps them
+# forever. At least 1h.
+# session_retention: 720h   # 30 days
+
+# Let the agent propose semantic document changes (needs --docs-dir). Nothing
+# is saved until a mapped person presses Approve; the write then runs as that
+# person under docs_allow (policy.rego: admin and poet).
+docs_write: true
+
+# Appended to the built-in system prompt: what the agent should know about
+# this server's data and its people.
+# prompt_file: agent-prompt.md
+
+# The chart tool (agent/extension, installed with npm ci --omit=dev
+# --ignore-scripts). In the -agent image: /opt/curral/agent/extension/index.ts.
+# Without it the agent runs without charts.
+# chart_extension: ../agent/extension/index.ts
+
+# Extra environment variables for the Pi processes. curral already passes the
+# configured provider's variables, PATH, TZ, LANG, LC_ALL, HTTP_PROXY,
+# HTTPS_PROXY, NO_PROXY (either case), SSL_CERT_FILE, SSL_CERT_DIR and
+# NODE_EXTRA_CA_CERTS; anything else, ALL_PROXY or a custom provider's key
+# included, must be listed here. With a proxy, curral adds 127.0.0.1,
+# localhost and ::1 to NO_PROXY. HOME, PATH, CURRAL_*, PI_* and the variables
+# of the chat tokens below are refused.
+# env: [ALL_PROXY]
+
+# At least one of slack and telegram is required; remove the section of a
+# service you do not use.
+#
+# Slack app with Socket Mode (docs/agent.md#slack-setup). Each Slack user id
+# maps to a curral subject, which gets its roles from the identities of the
+# users file (examples/users.yaml). Anyone not listed is refused.
+slack:
+  app_token: ${SLACK_APP_TOKEN}     # xapp-..., connections:write
+  bot_token: ${SLACK_BOT_TOKEN}     # xoxb-...
+  users:
+    U0123ABCD: ana@example.com
+    U0456EFGH: bob@example.com
+
+# Telegram bot from @BotFather (docs/agent.md#telegram-setup). User ids are
+# numbers; quote them.
+telegram:
+  bot_token: ${TELEGRAM_BOT_TOKEN}
+  users:
+    "123456789": ana@example.com

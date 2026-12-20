@@ -97,6 +97,10 @@ type Server struct {
 	SearchFloor     float64 // minimum to return when none matches (0 = any)
 	SearchShortlist int     // best BM25 candidates handed to Judge: 20
 
+	// agentState is the built-in chat agent's (agent.go): empty, and so of
+	// no size, in a build without the agent tag.
+	agentState
+
 	// Swapped atomically on reload; in-flight requests keep the version
 	// they started with.
 	authn      atomic.Pointer[auth.Authenticator]
@@ -212,6 +216,19 @@ var errAudit = errors.New("audit log unavailable: query refused")
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	s.apiRoutes(mux)
+	if s.ServeSkill != SkillOff {
+		s.skillRoutes(mux)
+	}
+	if s.MCPEnabled {
+		s.mcpRoute(mux)
+	}
+	return withRequestID(withCompression(mux))
+}
+
+// apiRoutes are the authenticated API, served by both the public listener
+// and the agent's internal one.
+func (s *Server) apiRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/capabilities", s.authedOn(surfaceIntro, s.capabilities))
 	mux.HandleFunc("POST /v1/query", s.authed(s.query))
 	mux.HandleFunc("GET /v1/databases", s.authed(s.databases))
@@ -220,18 +237,16 @@ func (s *Server) Handler() http.Handler {
 	if s.Docs != nil {
 		s.docRoutes(mux)
 	}
-	if s.ServeSkill != SkillOff {
-		s.skillRoutes(mux)
-	}
-	if s.MCPEnabled {
-		mcpHandler := mcp.NewHandler(withRequestID(mux), mcp.Options{
-			Version:     s.Version,
-			DocsEnabled: s.Docs != nil,
-			MaxBody:     s.MaxBody,
-		})
-		mux.HandleFunc("POST /mcp", s.requireLogin(mcpHandler))
-	}
-	return withRequestID(withCompression(mux))
+}
+
+// mcpRoute serves POST /mcp, dispatching tool calls in process to mux.
+func (s *Server) mcpRoute(mux *http.ServeMux) {
+	mcpHandler := mcp.NewHandler(withRequestID(mux), mcp.Options{
+		Version:     s.Version,
+		DocsEnabled: s.Docs != nil,
+		MaxBody:     s.MaxBody,
+	})
+	mux.HandleFunc("POST /mcp", s.requireLogin(mcpHandler))
 }
 
 // requireLogin authenticates the caller (checking brute-force lockouts) before
@@ -328,6 +343,9 @@ const errLockedOut = "too many failed authentication attempts; try again later"
 // towards lockouts and audited. sessions, when set, also accepts its bearer
 // tokens.
 func (s *Server) login(c caller, header string, sessions *auth.Sessions) (p *auth.Principal, blockedFor time.Duration, blocked bool) {
+	if p, ok := s.agentLogin(c, header); ok {
+		return p, 0, false
+	}
 	claimed, _, _ := parseBasic(header)
 	if left, scope, ok := s.blocked(c.addr, claimed); ok {
 		s.Metrics.AuthBlocked(scope)
@@ -427,6 +445,9 @@ func (s *Server) trusted(a netip.Addr) bool {
 func (s *Server) authenticate(h string, sessions *auth.Sessions) (p *auth.Principal, method, user, reason string) {
 	scheme, cred, _ := strings.Cut(h, " ")
 	cred = strings.TrimSpace(cred)
+	if method, reason, ok := agentTokenElsewhere(scheme, cred); ok {
+		return nil, method, "", reason
+	}
 	switch {
 	case h == "":
 		return nil, "none", "", "no credentials"
@@ -483,13 +504,17 @@ func parseBasic(h string) (user, pass string, ok bool) {
 
 // caller is where a request came from, for logs, lockouts and audit.
 type caller struct {
+	// agentCaller is empty without the agent build tag. First, since a
+	// zero-size last field would be padded.
+	agentCaller
 	requestID    string
 	addr         string // client address, resolved through trusted proxies
 	forwardedFor string // X-Forwarded-For as received
 }
 
 func (s *Server) httpCaller(r *http.Request) caller {
-	return caller{requestID: requestID(r), addr: s.clientIP(r), forwardedFor: r.Header.Get("X-Forwarded-For")}
+	return caller{requestID: requestID(r), addr: s.clientIP(r), forwardedFor: r.Header.Get("X-Forwarded-For"),
+		agentCaller: agentCallerOf(r)}
 }
 
 func (s *Server) newEvent(r *http.Request, kind string, p *auth.Principal) *audit.Event {
@@ -517,6 +542,7 @@ func (s *Server) event(c caller, kind string, p *auth.Principal) *audit.Event {
 		if p.Caller != nil {
 			ev.Caller = p.Caller.Fields
 		}
+		agentEvent(ev, p)
 	}
 	return ev
 }

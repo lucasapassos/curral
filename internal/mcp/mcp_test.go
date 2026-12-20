@@ -221,7 +221,7 @@ func TestMCPProtocolLifecycleAndTools(t *testing.T) {
 		t.Fatalf("ping: code=%d result=%s err=%+v", rec.Code, resp.Result, resp.Error)
 	}
 
-	// tools/list (with docs enabled -> 6 tools).
+	// tools/list (with docs enabled -> 8 tools).
 	rec, resp = postMCP(t, env.handler, "analyst", nil, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
 	if rec.Code != http.StatusOK || resp.Error != nil {
 		t.Fatalf("tools/list: code=%d err=%+v", rec.Code, resp.Error)
@@ -234,8 +234,8 @@ func TestMCPProtocolLifecycleAndTools(t *testing.T) {
 	if err := json.Unmarshal(resp.Result, &listRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(listRes.Tools) != 6 {
-		t.Fatalf("expected 6 tools with docs enabled, got %d: %+v", len(listRes.Tools), listRes.Tools)
+	if len(listRes.Tools) != 8 {
+		t.Fatalf("expected 8 tools with docs enabled, got %d: %+v", len(listRes.Tools), listRes.Tools)
 	}
 
 	// curral_capabilities
@@ -433,7 +433,7 @@ func TestRunStdioEndToEnd(t *testing.T) {
 		t.Fatalf("line 1 (ping): %s", lines[1])
 	}
 
-	// Check tools/list auto-detected docs.enabled=true -> 6 tools.
+	// Check tools/list auto-detected docs.enabled=true -> 8 tools.
 	var r3 rpcEnvelope
 	if err := json.Unmarshal([]byte(lines[2]), &r3); err != nil {
 		t.Fatalf("line 2: %v", err)
@@ -442,8 +442,8 @@ func TestRunStdioEndToEnd(t *testing.T) {
 		Tools []struct{ Name string } `json:"tools"`
 	}
 	_ = json.Unmarshal(r3.Result, &listRes)
-	if len(listRes.Tools) != 6 {
-		t.Fatalf("expected 6 tools via stdio capability probe, got %d: %s", len(listRes.Tools), lines[2])
+	if len(listRes.Tools) != 8 {
+		t.Fatalf("expected 8 tools via stdio capability probe, got %d: %s", len(listRes.Tools), lines[2])
 	}
 
 	// Check curral_query result.
@@ -500,5 +500,86 @@ func TestRunStdioDocsDisabled(t *testing.T) {
 	// Ensure EOF on empty reader returns nil cleanly.
 	if err := mcp.RunStdio(context.Background(), io.LimitReader(strings.NewReader(""), 0), io.Discard, mcp.ClientConfig{URL: ts.URL}); err != nil {
 		t.Fatalf("empty stdio returned error: %v", err)
+	}
+}
+
+// curral_save_doc and curral_delete_doc map to POST, PUT and DELETE
+// /v1/docs, so the docs policy decides exactly as over HTTP; if_match is
+// forwarded as If-Match, in process and through the stdio bridge.
+func TestMCPDocWriteTools(t *testing.T) {
+	env := newTestEnv(t, true)
+	pol, err := policy.LoadQueries(context.Background(), []string{"../../examples/policy.rego", "../../examples/roles.json"},
+		policy.Queries{Allow: "data.curral.allow", Docs: "data.curral.docs_allow"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.srv.SetPolicy(pol)
+	call := func(user, tool string, args map[string]any) toolCallResult {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": tool, "arguments": args}})
+		_, resp := postMCP(t, env.handler, user, nil, string(b))
+		return decodeToolResult(t, resp)
+	}
+	doc := map[string]any{
+		"header":  map[string]any{"title": "Monthly revenue"},
+		"context": map[string]any{"tables": []string{"sales.main.orders"}, "body": "Sum amount per month."},
+	}
+
+	if res := call("analyst", "curral_save_doc", map[string]any{"doc": doc}); !res.IsError || !strings.Contains(res.Content[0].Text, "HTTP 403") {
+		t.Fatalf("analyst may not write: %+v", res)
+	}
+	res := call("poet", "curral_save_doc", map[string]any{"doc": doc})
+	var created docs.Doc
+	if res.IsError || json.Unmarshal([]byte(res.Content[0].Text), &created) != nil || created.Header.Author != "poet" {
+		t.Fatalf("create: %+v", res)
+	}
+	doc["header"] = map[string]any{"title": "Monthly revenue (gross)"}
+	if res := call("poet", "curral_save_doc", map[string]any{"id": created.ID, "doc": doc, "if_match": `"stale"`}); !res.IsError || !strings.Contains(res.Content[0].Text, "HTTP 412") {
+		t.Fatalf("stale if_match: %+v", res)
+	}
+	if res := call("poet", "curral_save_doc", map[string]any{"id": created.ID, "doc": doc}); res.IsError || !strings.Contains(res.Content[0].Text, "(gross)") {
+		t.Fatalf("update: %+v", res)
+	}
+	for name, args := range map[string]map[string]any{
+		"no doc":       {"id": created.ID},
+		"doc a string": {"doc": "x"},
+		"bad id":       {"id": "../x", "doc": doc},
+		"bad if_match": {"doc": doc, "if_match": "a\nb"},
+		"unknown arg":  {"doc": doc, "other": 1},
+	} {
+		if res := call("poet", "curral_save_doc", args); !res.IsError {
+			t.Fatalf("%s accepted: %+v", name, res)
+		}
+	}
+	if res := call("analyst", "curral_delete_doc", map[string]any{"id": created.ID}); !res.IsError || !strings.Contains(res.Content[0].Text, "HTTP 403") {
+		t.Fatalf("analyst may not delete: %+v", res)
+	}
+
+	// Through the stdio bridge: a stale If-Match is refused, then the
+	// document is deleted.
+	ts := httptest.NewServer(env.srv.Handler())
+	defer ts.Close()
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"curral_delete_doc","arguments":{"id":"` + created.ID + `","if_match":"\"stale\""}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"curral_delete_doc","arguments":{"id":"` + created.ID + `"}}}` + "\n"
+	var out bytes.Buffer
+	if err := mcp.RunStdio(context.Background(), strings.NewReader(input), &out, mcp.ClientConfig{URL: ts.URL, User: "poet", Password: "poet-pw"}); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("stdio output: %s", out.String())
+	}
+	var r1, r2 rpcEnvelope
+	json.Unmarshal([]byte(lines[0]), &r1)
+	json.Unmarshal([]byte(lines[1]), &r2)
+	if res := decodeToolResult(t, r1); !res.IsError || !strings.Contains(res.Content[0].Text, "HTTP 412") {
+		t.Fatalf("stdio stale delete: %+v", res)
+	}
+	if res := decodeToolResult(t, r2); res.IsError || !strings.Contains(res.Content[0].Text, "HTTP 204") {
+		t.Fatalf("stdio delete: %+v", res)
+	}
+	if _, _, err := env.srv.Docs.Get(created.ID); err == nil {
+		t.Fatal("document not deleted")
 	}
 }

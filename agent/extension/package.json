@@ -1,0 +1,24 @@
+{
+  "name": "curral-chart-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension for curral's built-in agent: a chart tool that renders declarative Observable Plot specs to PNG",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@observablehq/plot": "0.6.19",
+    "@resvg/resvg-wasm": "2.6.2",
+    "linkedom": "0.18.15"
+  }
+}

@@ -76,6 +76,7 @@ list: `CURRAL_POLICY=policy.rego,roles.json`.
 | `--auth-ip-max-failures` | 10 | login failures per IP within the window before lockout (0 = off) |
 | `--auth-user-max-failures` | 30 | failures per user name within the window before lockout (0 = off) |
 | `--auth-failure-window` / `--auth-lockout` | 5m / 15m | counting window / lockout duration |
+| `--agent` | (off) | agent file: the [built-in chat agent](agent.md) answering people on Slack or Telegram with their own identity, through Pi processes on a loopback listener; reloaded on `SIGHUP` (tokens, `pi_bin` and `session_dir` need a restart). Only in a build with the agent (the `-agent` image, or `go build -tags agent`): the default binary and image refuse it at startup, saying so |
 
 ## Catalog
 
@@ -169,7 +170,8 @@ and the **policy** (`.rego` and data) and reopens the audit log.
 - **Catalog:** it is mounted and locked at startup, so changes to it require a restart.
 
 The `--row-filters` file, the `--docs-dir` documents and the TLS certificate
-also reload on `SIGHUP`.
+also reload on `SIGHUP`, and so does the `--agent` file, with the exceptions
+listed in [Built-in chat agent](agent.md#reload-and-restart).
 
 ## Docker
 
@@ -181,6 +183,13 @@ docker compose up --build        # uses .env (R2 credentials) and examples/
 - **The `httpfs`, `avro` and `iceberg` extensions** are installed at build time with the binary's own DuckDB, so the container boots **without internet access** and with pinned versions. Other extensions: `--build-arg EXTENSIONS="httpfs avro iceberg postgres"`.
 - **`docker-compose.yml`** runs with a read-only filesystem, `cap_drop: ALL` and a tmpfs for DuckDB's spill, and publishes the port only on `127.0.0.1`. It requires `R2_SCHEMA` and `R2_ALLOWED_PATH`, along with the `R2_CATALOG_URI`, `R2_WAREHOUSE` and `R2_TOKEN` credentials.
 - **Helper subcommands:** `curral version`, `curral healthcheck [url]` (used by `HEALTHCHECK`, since the image has no curl) and `curral install-extensions --extension-dir DIR names...`.
+
+The `-agent` image (`docker build --target agent .`, published as
+`vX.Y.Z-agent` and `latest-agent`) holds curral built with the chat agent
+(`-tags agent`) and adds Node, Pi and the chart extension for `--agent`; it
+is not distroless. The default image and the release binaries are built
+without the agent and refuse `--agent`. See
+[Built-in chat agent](agent.md#container-image).
 
 For a production deployment behind Caddy with automatic TLS, see
 [deploy/README.md](../deploy/README.md).

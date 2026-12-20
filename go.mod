@@ -4,6 +4,7 @@ go 1.27.1
 
 require (
 	github.com/apache/arrow-go/v18 v18.9.0
+	github.com/coder/websocket v1.8.17
 	github.com/duckdb/duckdb-go-bindings v0.20001.0
 	github.com/duckdb/duckdb-go/v2 v2.20001.0
 	github.com/lestrrat-go/httprc/v3 v3.0.6

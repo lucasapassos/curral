@@ -12,3 +12,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: npm
+    directory: /agent/pi
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /agent/extension
+    schedule:
+      interval: weekly

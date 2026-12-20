@@ -43,6 +43,12 @@ effective subject, `input.identity` the context the service sent and
 return `row_filters`, SQL predicates per table, in addition to masks; they are
 ANDed with the file-based filters. See [execution delegation](delegation.md).
 
+Requests of the [built-in chat agent](agent.md) arrive the same way: the
+person's subject in `input.user`, `input.actor.name == "agent"` and
+`input.identity` with `subject`, `kind: "user"`, `channel` (`slack` or
+`telegram`) and the boolean `direct` (true in a direct message or private
+chat, false in a shared channel or group). See [writing the policy for agent requests](agent.md#writing-the-policy-for-agent-requests).
+
 ## Per-role limits
 
 With `--policy-limits-query data.curral.limits`, once the policy allows the
@@ -114,7 +120,7 @@ Input:
 | `author` | who created the document; absent on create |
 | `doc` | `{title, author, tables, schemas}` as the document will be saved; absent on delete |
 | `current` | the same fields as the document is now; absent on create |
-| `identity`, `actor` | on a [delegated write](delegation.md#semantic-documents) only: the execution context and the delegating key |
+| `identity`, `actor` | on a [delegated write](delegation.md#semantic-documents) only: the execution context and the delegating key; on a proposal of the [chat agent](agent.md#semantic-documents) approved by a person, that person's context and the actor `agent` |
 
 So rules can, for example, let only the author delete
 (`input.author == input.user`) or limit a role to documents about some

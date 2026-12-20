@@ -25,6 +25,10 @@ PowerShell). With it, an agent:
 Everything the HTTP API offers is reachable through the skill, so no SDK is
 required.
 
+To give people an agent without them installing anything, curral can also
+run one itself and answer in Slack or Telegram, as each person: see
+[Built-in chat agent](agent.md).
+
 ## Native MCP server (`curral mcp` and `POST /mcp`)
 
 For clients that speak the Model Context Protocol (Claude Desktop, Cursor,
@@ -32,13 +36,33 @@ Windsurf, or agents without shell access), curral supports MCP in two modes:
 
 - **Stdio bridge (`curral mcp`):** runs locally in the agent host, reads
   `CURRAL_URL` and credentials from the environment or `~/.config/curral/credentials`,
-  and forwards tool calls (`curral_capabilities`, `curral_schema`,
-  `curral_search_docs`, `curral_get_doc`, `curral_dry_run`, `curral_query`)
-  over HTTP without exposing secrets in the conversation.
+  and forwards tool calls over HTTP without exposing secrets in the
+  conversation.
 - **Streamable HTTP (`--mcp` -> `POST /mcp`):** served directly by `curral serve`
   under the same authentication, brute-force lockouts, execution delegation
   (`X-Curral-Execution-Context`), OPA policy, row filters, column masks and
   fail-closed audit log as `/v1/*`.
+
+Both expose the same tools, each mapped to an HTTP endpoint:
+
+| Tool | Endpoint |
+|---|---|
+| `curral_capabilities` | `GET /v1/capabilities` |
+| `curral_schema` | `GET /v1/schema` |
+| `curral_dry_run`, `curral_query` | `POST /v1/query` |
+| `curral_search_docs` | `POST /v1/docs/search` (with `--docs-dir`) |
+| `curral_get_doc` | `GET /v1/docs/{id}` (with `--docs-dir`) |
+| `curral_save_doc` | `POST /v1/docs` without `id`, `PUT /v1/docs/{id}` with one (with `--docs-dir`) |
+| `curral_delete_doc` | `DELETE /v1/docs/{id}` (with `--docs-dir`) |
+
+`curral_save_doc` takes `doc` (the writer's fields: `header` with `title`,
+`description`, `used_for`; `context` with `schemas`, `tables`, `body`,
+`sqls`), an optional `id` and an optional `if_match` (the `ETag`, sent as
+`If-Match`); `curral_delete_doc` takes `id` and an optional `if_match`. The
+docs decision (`--policy-docs-query`) decides as for the HTTP API, and a
+delegating key writes only with `docs_write`. In the
+[built-in chat agent](agent.md) the same tools never write: the change is
+proposed to the person, who approves or rejects it.
 
 ## Zero install: the server hands out the skill
 

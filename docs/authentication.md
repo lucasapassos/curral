@@ -26,7 +26,13 @@ Three methods, chosen by the `Authorization` header:
   - **Keys:** the JWKS is refreshed in the background.
   - **Validation:** signature, `iss`, `aud`, `exp` and `nbf`. Unsigned tokens (`alg: none`) or tokens signed by another key are rejected.
   - **Roles:** the claim may be a list or a space-separated string (e.g. `scope`).
-- **Tracking:** the audit log records `auth_method` (`basic`, `api_key`, `jwt`). `curral_auth_failures_total{method}` splits failures by method, and the operational log carries the reason. The client always just gets 401.
+- **Built-in chat agent**: with `--agent`, conversation tokens
+  (`Bearer curral-agent....`) are accepted only on the agent's loopback
+  listener, which accepts nothing else; the public listener refuses them.
+  They are recorded as `agent`. A build without the agent (the default
+  binary and image) has no such tokens: one is refused as an invalid JWT.
+  See [Built-in chat agent](agent.md).
+- **Tracking:** the audit log records `auth_method` (`basic`, `api_key`, `jwt`, `agent`). `curral_auth_failures_total{method}` splits failures by method, and the operational log carries the reason. The client always just gets 401.
 - **Flight SQL:** the same three methods, in the gRPC `authorization` header. A password login (the Flight handshake) returns a session token for the calls that follow, valid for 12 hours and recorded as `basic`; a restart, a password change or the user's removal voids it. Session tokens are refused over HTTP. See [API](api.md#flight-sql-dbeaver-datagrip-jdbc-adbc).
 
 ```sh

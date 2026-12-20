@@ -105,9 +105,10 @@ type toolResult struct {
 
 // toolHTTPRequest describes the curral REST API call corresponding to an MCP tool call.
 type toolHTTPRequest struct {
-	Method string
-	Path   string
-	Body   []byte
+	Method  string
+	Path    string
+	Body    []byte
+	Headers map[string]string // extra request headers, e.g. If-Match
 }
 
 // NewHandler returns an http.Handler implementing the MCP Streamable HTTP
@@ -276,6 +277,9 @@ func invokeInProcess(api http.Handler, outerW http.ResponseWriter, outerR *http.
 	if len(spec.Body) > 0 {
 		subReq.Header.Set("Content-Type", "application/json")
 	}
+	for k, v := range spec.Headers {
+		subReq.Header.Set(k, v)
+	}
 	if auth := outerR.Header.Get("Authorization"); auth != "" {
 		subReq.Header.Set("Authorization", auth)
 	}
@@ -327,7 +331,7 @@ func toolDefinitions(docsEnabled bool) []toolDefinition {
 		},
 		{
 			Name:        "curral_schema",
-			Description: "List databases, tables, views, and columns that the caller is authorized to read.",
+			Description: "List databases, tables, views, and columns that the caller is authorized to read. Call it without arguments to see everything. An empty result with a filter means the filter matched nothing, not that there are no tables.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -371,6 +375,35 @@ func toolDefinitions(docsEnabled bool) []toolDefinition {
 				},
 			},
 			toolDefinition{
+				Name: "curral_save_doc",
+				Description: "Create a semantic document (without id) or replace one (with id). The docs policy decides who may write; " +
+					"in a chat agent session nothing is saved: the change is proposed to the person, who approves or rejects it.",
+				InputSchema: map[string]any{
+					"type":     "object",
+					"required": []string{"doc"},
+					"properties": map[string]any{
+						"id":       docIDSchema("Document to replace; omit to create a new one."),
+						"doc":      docSchema(),
+						"if_match": map[string]any{"type": "string", "description": "ETag of the version being replaced (sent as If-Match); the write fails if the document changed."},
+					},
+					"additionalProperties": false,
+				},
+			},
+			toolDefinition{
+				Name: "curral_delete_doc",
+				Description: "Delete a semantic document. The docs policy decides who may delete; " +
+					"in a chat agent session nothing is deleted: the deletion is proposed to the person, who approves or rejects it.",
+				InputSchema: map[string]any{
+					"type":     "object",
+					"required": []string{"id"},
+					"properties": map[string]any{
+						"id":       docIDSchema("Document identifier."),
+						"if_match": map[string]any{"type": "string", "description": "ETag of the version being deleted (sent as If-Match)."},
+					},
+					"additionalProperties": false,
+				},
+			},
+			toolDefinition{
 				Name:        "curral_get_doc",
 				Description: "Retrieve a single semantic document by its ID.",
 				InputSchema: map[string]any{
@@ -386,6 +419,54 @@ func toolDefinitions(docsEnabled bool) []toolDefinition {
 		)
 	}
 	return tools
+}
+
+func docIDSchema(description string) map[string]any {
+	return map[string]any{"type": "string", "pattern": "^[a-z0-9]{8,64}$", "description": description}
+}
+
+// docSchema describes the writer's fields of a semantic document, as sent
+// to POST and PUT /v1/docs.
+func docSchema() map[string]any {
+	strs := func(description string) map[string]any {
+		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": description}
+	}
+	return map[string]any{
+		"type":     "object",
+		"required": []string{"header", "context"},
+		"properties": map[string]any{
+			"header": map[string]any{
+				"type":     "object",
+				"required": []string{"title"},
+				"properties": map[string]any{
+					"title":       map[string]any{"type": "string", "description": "Short title (at most 200 characters)."},
+					"description": map[string]any{"type": "string", "description": "One or two sentences on what the document covers."},
+					"used_for":    strs("Questions or tasks the document helps with."),
+				},
+			},
+			"context": map[string]any{
+				"type":     "object",
+				"required": []string{"body"},
+				"properties": map[string]any{
+					"schemas": strs("Schemas the document is about."),
+					"tables":  strs("Tables the document is about (database.schema.table)."),
+					"body":    map[string]any{"type": "string", "description": "What the data means: definitions, caveats, business rules."},
+					"sqls": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"sql"},
+							"properties": map[string]any{
+								"sql":         map[string]any{"type": "string"},
+								"description": map[string]any{"type": "string"},
+							},
+						},
+						"description": "Example SQL statements that answer common questions.",
+					},
+				},
+			},
+		},
+	}
 }
 
 func queryToolSchema() map[string]any {
@@ -528,6 +609,58 @@ func buildToolRequest(name string, rawArgs json.RawMessage, docsEnabled bool) (*
 		}
 		return &toolHTTPRequest{Method: http.MethodPost, Path: "/v1/docs/search", Body: b}, nil, nil
 
+	case "curral_save_doc":
+		if !docsEnabled {
+			return nil, &rpcError{Code: errCodeInvalidParams, Message: "unknown tool: " + name}, nil
+		}
+		var args struct {
+			ID      string          `json:"id"`
+			Doc     json.RawMessage `json:"doc"`
+			IfMatch string          `json:"if_match"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			res := errorToolResult("invalid arguments: " + err.Error())
+			return nil, nil, &res
+		}
+		if t := bytes.TrimSpace(args.Doc); len(t) == 0 || t[0] != '{' {
+			res := errorToolResult("doc is required and must be a JSON object")
+			return nil, nil, &res
+		}
+		spec := &toolHTTPRequest{Method: http.MethodPost, Path: "/v1/docs", Body: args.Doc}
+		if args.ID != "" {
+			if !validDocID.MatchString(args.ID) {
+				res := errorToolResult("invalid document id: must match ^[a-z0-9]{8,64}$")
+				return nil, nil, &res
+			}
+			spec.Method, spec.Path = http.MethodPut, "/v1/docs/"+args.ID
+		}
+		if res := ifMatchHeader(spec, args.IfMatch); res != nil {
+			return nil, nil, res
+		}
+		return spec, nil, nil
+
+	case "curral_delete_doc":
+		if !docsEnabled {
+			return nil, &rpcError{Code: errCodeInvalidParams, Message: "unknown tool: " + name}, nil
+		}
+		var args struct {
+			ID      string `json:"id"`
+			IfMatch string `json:"if_match"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			res := errorToolResult("invalid arguments: " + err.Error())
+			return nil, nil, &res
+		}
+		if !validDocID.MatchString(args.ID) {
+			res := errorToolResult("invalid document id: must match ^[a-z0-9]{8,64}$")
+			return nil, nil, &res
+		}
+		spec := &toolHTTPRequest{Method: http.MethodDelete, Path: "/v1/docs/" + args.ID}
+		if res := ifMatchHeader(spec, args.IfMatch); res != nil {
+			return nil, nil, res
+		}
+		return spec, nil, nil
+
 	case "curral_get_doc":
 		if !docsEnabled {
 			return nil, &rpcError{Code: errCodeInvalidParams, Message: "unknown tool: " + name}, nil
@@ -555,6 +688,21 @@ func buildToolRequest(name string, rawArgs json.RawMessage, docsEnabled bool) (*
 	}
 }
 
+// ifMatchHeader forwards a tool's if_match argument as If-Match. A value
+// that could not be a header is refused (nil: fine).
+func ifMatchHeader(spec *toolHTTPRequest, v string) *toolResult {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return nil
+	}
+	if len(v) > 256 || strings.ContainsFunc(v, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		res := errorToolResult("invalid if_match")
+		return &res
+	}
+	spec.Headers = map[string]string{"If-Match": v}
+	return nil
+}
+
 func errorToolResult(msg string) toolResult {
 	return toolResult{
 		Content: []toolContent{{Type: "text", Text: msg}},
@@ -563,7 +711,7 @@ func errorToolResult(msg string) toolResult {
 }
 
 func formatToolResponse(status int, headers, trailers, recHeaders http.Header, body []byte, aborted bool) toolResult {
-	if status != http.StatusOK {
+	if status < 200 || status > 299 {
 		msg := extractJSONError(body)
 		if msg == "" {
 			msg = strings.TrimSpace(string(body))
@@ -605,6 +753,10 @@ func formatToolResponse(status int, headers, trailers, recHeaders http.Header, b
 			Content: []toolContent{{Type: "text", Text: text}},
 			IsError: aborted || curralErr != "row limit reached",
 		}
+	}
+	if text == "" {
+		// 204 (a document deleted) and the like: say it worked.
+		text = fmt.Sprintf("done (HTTP %d %s)", status, http.StatusText(status))
 	}
 	return toolResult{
 		Content: []toolContent{{Type: "text", Text: text}},

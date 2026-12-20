@@ -52,6 +52,8 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet -tags duckdb_arrow ./... && go test -count=1 -tags duckdb_arrow ./...
+      # The -agent image's build (-tags agent).
+      - run: go vet -tags "duckdb_arrow agent" ./... && go test -count=1 -tags "duckdb_arrow agent" ./...
 
   binaries:
     needs: test
@@ -60,6 +62,9 @@ jobs:
       matrix:
         include:
           # 22.04 (glibc 2.35) so the binaries also run on older distributions.
+          # Binaries are built without the chat agent (no -tags agent): it
+          # needs Node and Pi beside it, which the -agent image provides; to
+          # run it elsewhere, build from source with -tags agent.
           - { runner: ubuntu-22.04, os: linux, arch: amd64, ext: "", archive: tar.gz, extensions: "httpfs avro iceberg" }
           - { runner: ubuntu-22.04-arm, os: linux, arch: arm64, ext: "", archive: tar.gz, extensions: "httpfs avro iceberg" }
           - { runner: macos-15, os: darwin, arch: arm64, ext: "", archive: tar.gz, extensions: "httpfs avro iceberg" }
@@ -88,7 +93,7 @@ jobs:
             -o "$bin" ./cmd/curral
           "$bin" version | tee dist/version.txt
           grep -F "curral $version (commit $commit," dist/version.txt
-          grep -F "arrow true)" dist/version.txt
+          grep -F "arrow true, agent false)" dist/version.txt
           "$bin" install-extensions --extension-dir "dist/$name/extensions" ${{ matrix.extensions }}
           cp README.md CHANGELOG.md LICENSE "dist/$name/"
           cp -r examples "dist/$name/"
@@ -113,9 +118,14 @@ jobs:
     environment: release
     strategy:
       matrix:
+        # variant "default" is the distroless image (the Dockerfile's last
+        # stage); "agent" is the --target agent image (Node, Pi and the chart
+        # extension), tagged with the -agent suffix.
         include:
-          - { runner: ubuntu-latest, platform: linux/amd64, arch: amd64 }
-          - { runner: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64 }
+          - { runner: ubuntu-latest, platform: linux/amd64, arch: amd64, variant: default, target: "" }
+          - { runner: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64, variant: default, target: "" }
+          - { runner: ubuntu-latest, platform: linux/amd64, arch: amd64, variant: agent, target: agent }
+          - { runner: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64, variant: agent, target: agent }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -130,6 +140,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          target: ${{ matrix.target }}
           platforms: ${{ matrix.platform }}
           build-args: |
             VERSION=${{ github.ref_name }}
@@ -139,8 +150,8 @@ jobs:
             org.opencontainers.image.version=${{ github.ref_name }}
             org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ matrix.variant }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}-${{ matrix.arch }}
       - run: |
           mkdir -p digests
           touch "digests/${DIGEST#sha256:}"
@@ -148,17 +159,22 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
       - uses: actions/upload-artifact@v7
         with:
-          name: digest-${{ matrix.arch }}
+          name: digest-${{ matrix.variant }}-${{ matrix.arch }}
           path: digests/*
 
   manifest:
     needs: image
     runs-on: ubuntu-latest
     environment: release
+    strategy:
+      matrix:
+        include:
+          - { variant: default, suffix: "" }
+          - { variant: agent, suffix: "-agent" }
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: digest-*
+          pattern: digest-${{ matrix.variant }}-*
           path: digests
           merge-multiple: true
       - uses: docker/setup-buildx-action@v4
@@ -166,12 +182,16 @@ jobs:
         with:
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # vX.Y.Z and latest for the default image; vX.Y.Z-agent and
+      # latest-agent for the agent image.
       - name: tag multi-arch image
         working-directory: digests
+        env:
+          SUFFIX: ${{ matrix.suffix }}
         run: |
-          docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" -t "$IMAGE:latest" \
+          docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME$SUFFIX" -t "$IMAGE:latest$SUFFIX" \
             $(printf "$IMAGE@sha256:%s " *)
-          docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME"
+          docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME$SUFFIX"
 
   release:
     needs: [test, binaries, manifest]
@@ -207,6 +227,7 @@ jobs:
           printf '\n**Bundled DuckDB extensions:** Linux and macOS include `httpfs`, `avro`, and `iceberg`. Windows (MinGW) includes only `httpfs`; use Linux/macOS or Docker for Avro and Iceberg.\n' >> notes.md
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             printf '\n**Image:** `%s:%s` (linux/amd64, linux/arm64)\n' "$IMAGE" "$RELEASE_TAG" >> notes.md
+            printf '\n**Agent image:** `%s:%s-agent` (Node, Pi and the chart extension for `curral serve --agent`; linux/amd64, linux/arm64)\n' "$IMAGE" "$RELEASE_TAG" >> notes.md
           fi
       - name: publish
         env:
