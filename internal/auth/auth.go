@@ -35,9 +35,15 @@ type Principal struct {
 	// DocsWrite (delegating keys only) allows delegated semantic document
 	// writes; the docs policy still decides for the effective identity.
 	DocsWrite bool
-	Actor     string
-	Identity  *ExecutionContext
-	Caller    *ExecutionContext
+	// AllowedRoles (delegating keys only) caps the roles an effective
+	// identity may receive (subject_roles ∩ allowed_roles).
+	AllowedRoles []string
+	// ActorMaxConcurrency is the API key's configured max_concurrency (for a
+	// delegating key, enforced across all its delegated identities).
+	ActorMaxConcurrency int64
+	Actor               string
+	Identity            *ExecutionContext
+	Caller              *ExecutionContext
 }
 
 // Authentication methods.
@@ -83,8 +89,13 @@ func New(users *config.Users, ttl time.Duration) *Authenticator {
 		var h [32]byte
 		hex.Decode(h[:], []byte(strings.ToLower(k.KeyHash)))
 		exp, _ := k.ExpiresAt()
+		var allowedRoles []string
+		if k.Delegation {
+			allowedRoles = slices.Clone(k.AllowedRoles)
+		}
 		a.keys[h] = apiKey{p: &Principal{Name: k.Name, Roles: k.Roles, Method: MethodAPIKey,
-			Delegation: k.Delegation, Attributes: k.Attributes, DocsWrite: k.Delegation && k.DocsWrite}, expires: exp}
+			Delegation: k.Delegation, Attributes: k.Attributes, DocsWrite: k.Delegation && k.DocsWrite,
+			AllowedRoles: allowedRoles, ActorMaxConcurrency: k.MaxConcurrency}, expires: exp}
 	}
 	// Unknown users still pay one bcrypt so timing does not reveal them.
 	a.dummy, _ = bcrypt.GenerateFromPassword([]byte("curral-dummy"), bcrypt.DefaultCost)

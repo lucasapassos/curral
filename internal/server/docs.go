@@ -680,6 +680,37 @@ func (s *Server) docWriter(action string) handler {
 	}
 }
 
+// DryRunDocsForPrincipal evaluates a single docs_allow policy decision for
+// principal p without modifying stored documents. Used by
+// `curral check --policy-tests`.
+func (s *Server) DryRunDocsForPrincipal(ctx context.Context, p *auth.Principal, action, docID, author string, doc, current map[string]any) (decision, decidedBy, reason string, err error) {
+	if p.Identity != nil && !p.DocsWrite {
+		return "deny", "delegation", "delegating key lacks docs_write", nil
+	}
+	input := map[string]any{"action": action, "user": p.Name, "roles": p.Roles}
+	policyIdentity(input, p)
+	if docID != "" {
+		input["doc_id"] = docID
+	}
+	if author != "" {
+		input["author"] = author
+	}
+	if current != nil {
+		input["current"] = current
+	}
+	if doc != nil {
+		input["doc"] = doc
+	}
+	ok, err := s.Policy().AllowDocs(ctx, input)
+	if err != nil {
+		return "error", "policy", "", err
+	}
+	if ok {
+		return "allow", "policy", "", nil
+	}
+	return "deny", "policy", "", nil
+}
+
 // docPolicyView is the part of a document the docs policy sees.
 func docPolicyView(d *docs.Doc) map[string]any {
 	return map[string]any{

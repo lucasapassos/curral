@@ -14,10 +14,15 @@ func encode(s string) string { return base64.RawURLEncoding.EncodeToString([]byt
 func TestDecodeExecutionContext(t *testing.T) {
 	deep := `{"subject":"s","a":` + strings.Repeat(`{"a":`, 9) + `1` + strings.Repeat(`}`, 9) + `}`
 	for raw, ok := range map[string]bool{
-		encode(`{"subject":"portal:user:42","kind":"user","tenant":{"id":"t1"},"n":12345678901234567890}`): true,
-		encode(`{"subject":"portal:page:7"}`): true,
-		"":                                    false,
-		"not base64!":                         false,
+		encode(`{"subject":"portal:user:42","kind":"user","agent":"sql-bot","run_id":"run-1","parent_run_id":"parent-0","tenant":{"id":"t1"},"n":12345678901234567890}`): true,
+		encode(`{"subject":"portal:page:7"}`):                                 true,
+		encode(`{"subject":"a","agent":123}`):                                 false,
+		encode(`{"subject":"a","agent":""}`):                                  false,
+		encode(`{"subject":"a","run_id":" padded"}`):                          false,
+		encode(`{"subject":"a","parent_run_id":"p\n1"}`):                      false,
+		encode(`{"subject":"a","run_id":"` + strings.Repeat("r", 257) + `"}`): false,
+		"":            false,
+		"not base64!": false,
 		base64.URLEncoding.EncodeToString([]byte(`{"subject":"ab"}`)):       false, // padded
 		encode(`{"kind":"user"}`):                                           false,
 		encode(`{"subject":""}`):                                            false,
@@ -47,6 +52,10 @@ func TestDecodeExecutionContext(t *testing.T) {
 	if b, _ := c.MarshalJSON(); string(b) != `{"n":12345678901234567890,"subject":"s"}` {
 		t.Fatalf("large numbers must survive: %s", b)
 	}
+	lin, err := DecodeExecutionContext(encode(`{"subject":"s","kind":"user","agent":"bot","run_id":"r1","parent_run_id":"p0"}`))
+	if err != nil || lin.Agent != "bot" || lin.RunID != "r1" || lin.ParentRunID != "p0" {
+		t.Fatalf("lineage fields: %+v %v", lin, err)
+	}
 }
 
 func TestDelegate(t *testing.T) {
@@ -68,5 +77,27 @@ func TestDelegate(t *testing.T) {
 		if _, err := a.Delegate(bad, c); err == nil {
 			t.Fatalf("%+v must not delegate", bad)
 		}
+	}
+
+	// AllowedRoles intersects with subject roles (never escalates).
+	a2 := New(&config.Users{
+		Identities: []config.Identity{
+			{Match: "alice", Roles: []string{"admin", "analyst"}},
+			{Match: "bob", Roles: []string{"admin"}},
+			{Match: "carol", Roles: []string{}},
+		},
+	}, 0)
+	narrowActor := &Principal{Name: "bot", Method: MethodAPIKey, Delegation: true, AllowedRoles: []string{"analyst", "poet"}, ActorMaxConcurrency: 2, DocsWrite: true}
+	pAlice, err := a2.Delegate(narrowActor, &ExecutionContext{Subject: "alice"})
+	if err != nil || strings.Join(pAlice.Roles, ",") != "analyst" || pAlice.ActorMaxConcurrency != 2 || !pAlice.DocsWrite {
+		t.Fatalf("intersection: %+v %v", pAlice, err)
+	}
+	pBob, err := a2.Delegate(narrowActor, &ExecutionContext{Subject: "bob"})
+	if err != nil || len(pBob.Roles) != 0 {
+		t.Fatalf("disjoint must be empty: %+v %v", pBob, err)
+	}
+	pCarol, err := a2.Delegate(narrowActor, &ExecutionContext{Subject: "carol"})
+	if err != nil || len(pCarol.Roles) != 0 {
+		t.Fatalf("empty subject roles must stay empty: %+v %v", pCarol, err)
 	}
 }

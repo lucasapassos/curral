@@ -63,4 +63,13 @@ func TestParseFlagsDocsScope(t *testing.T) {
 	if _, err := parseFlags(slices.Concat(base, []string{"--oidc-providers", "oidc.yaml", "--oidc-issuer", "https://accounts.google.com"})); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
 		t.Fatalf("oidc-providers + oidc-issuer: %v", err)
 	}
+	if f, err := parseFlags(slices.Concat(base, []string{"--max-concurrency-per-actor", "3"})); err != nil || f.perActorConc != 3 {
+		t.Fatalf("max-concurrency-per-actor: %+v %v", f, err)
+	}
+	if _, err := parseFlags(slices.Concat(base, []string{"--max-concurrency-per-actor", "-1"})); err == nil || !strings.Contains(err.Error(), "must be >= 0") {
+		t.Fatalf("negative max-concurrency-per-actor: %v", err)
+	}
+	if _, err := parseFlags(slices.Concat(base, []string{"--max-concurrency-per-user", "-1"})); err == nil || !strings.Contains(err.Error(), "must be >= 0") {
+		t.Fatalf("negative max-concurrency-per-user: %v", err)
+	}
 }

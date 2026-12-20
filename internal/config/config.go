@@ -134,6 +134,13 @@ type APIKey struct {
 	// documents on behalf of the identity it names, when the docs policy
 	// allows that identity. Without it, delegated requests never write.
 	DocsWrite bool `yaml:"docs_write"`
+	// AllowedRoles caps the effective roles of a delegating key: the
+	// identity receives only subject_roles ∩ allowed_roles. Empty means no
+	// ceiling (the policy still decides what the actor may assert).
+	AllowedRoles []string `yaml:"allowed_roles"`
+	// MaxConcurrency caps simultaneous requests using this API key (for a
+	// delegating key, across all its delegated identities; 0 = unlimited).
+	MaxConcurrency int64 `yaml:"max_concurrency"`
 }
 
 // ExpiresAt parses Expires; zero means no expiry.
@@ -353,6 +360,17 @@ func LoadUsers(path string) (*Users, error) {
 		}
 		if k.DocsWrite && !k.Delegation {
 			return nil, fmt.Errorf("%s: api key %q: docs_write needs delegation: true", path, k.Name)
+		}
+		if len(k.AllowedRoles) > 0 && !k.Delegation {
+			return nil, fmt.Errorf("%s: api key %q: allowed_roles needs delegation: true", path, k.Name)
+		}
+		for _, r := range k.AllowedRoles {
+			if strings.TrimSpace(r) == "" || strings.TrimSpace(r) != r {
+				return nil, fmt.Errorf("%s: api key %q: invalid allowed_role %q", path, k.Name, r)
+			}
+		}
+		if k.MaxConcurrency < 0 {
+			return nil, fmt.Errorf("%s: api key %q: max_concurrency must be >= 0", path, k.Name)
 		}
 		keys[k.Name] = true
 		if _, err := k.ExpiresAt(); err != nil {

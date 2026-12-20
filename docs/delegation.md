@@ -16,6 +16,9 @@ api_keys:
     key_sha256: <generated-sha256>
     roles: []            # never used for delegated requests
     delegation: true
+    allowed_roles:       # optional ceiling: effective = subject_roles ∩ allowed_roles
+      - analyst
+    max_concurrency: 4   # optional cap across all delegated identities (0 = unlimited)
     attributes:          # optional, free-form strings describing the service
       tenant: tenant-a
 ```
@@ -27,6 +30,14 @@ api_keys:
   allows writes. Semantic documents are read as the identity; writing them
   on its behalf needs `docs_write: true` on the key (see
   [below](#semantic-documents)).
+- `allowed_roles` caps the effective roles of a delegating key: after
+  `identities:` maps the subject's roles, Curral keeps only the intersection
+  with `allowed_roles`. It never grants roles the subject does not have, and
+  requires `delegation: true`. When set, it is exposed as
+  `input.actor.allowed_roles` and in `GET /v1/capabilities`.
+- `max_concurrency` caps simultaneous requests for the API key (for a
+  delegating key, across all its effective identities), enforced before
+  entering the global DuckDB queue. See [fairness](authorization.md#fairness-between-users).
 - `attributes` reach the policy as `input.actor.attributes` and the service
   as `GET /v1/capabilities`. Use them to scope what each key may assert, for
   instance a tenant. Keys must be identifiers; values are strings of at most
@@ -66,6 +77,9 @@ deep:
 - `subject` is required: a non-empty string of at most 256 bytes, without
   control characters or surrounding spaces. It becomes the effective user.
 - `kind` is optional: a short string the policy can switch on.
+- `agent`, `run_id` and `parent_run_id` are optional lineage strings (same
+  validation as `subject`/`kind`) lifted to top-level fields on audit events
+  and query logs.
 - Everything else is the service's own and reaches the policy as given.
 - `roles`, `groups` and `actor` are refused: a service cannot assert roles.
   The effective identity gets only the roles the `identities:` entries of
@@ -194,7 +208,8 @@ read-only when a caller context is present. The two headers are mutually
 exclusive, and each may appear once.
 
 Audit events carry the effective `user`, the delegating `actor`, the
-structured `identity` (or `caller` for shared keys), the policy hash and the
+structured `identity` (or `caller` for shared keys), optional top-level
+`agent`, `run_id` and `parent_run_id` lineage fields, the policy hash and the
 request ID. A refused identity is recorded as `delegation_denied`. Parameter
 values are never logged; SQL redaction and fail-closed audit keep working.
 

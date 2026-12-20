@@ -291,3 +291,190 @@ func TestDelegatedDocsWrite(t *testing.T) {
 		t.Fatalf("delegated delete: %d %s", status, body)
 	}
 }
+
+func TestDelegationAllowedRolesAndLineageAudit(t *testing.T) {
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	ts, aw := newServerWithAudit(t, auditPath)
+	s := lastServer
+	key, hash, _ := auth.NewAPIKey()
+	sharedKey, sharedHash, _ := auth.NewAPIKey()
+	s.SetAuth(auth.New(&config.Users{
+		APIKeys: []config.APIKey{
+			{Name: "narrow-agent", KeyHash: hash, Delegation: true, AllowedRoles: []string{"analyst"}},
+			{Name: "shared-bot", KeyHash: sharedHash, Roles: []string{"analyst"}},
+		},
+		Identities: []config.Identity{
+			{Match: "alice@corp", Roles: []string{"admin", "analyst"}},
+		},
+	}, time.Minute))
+
+	call := delegatedClient(t, ts, key)
+	// Capabilities exposes allowed_roles when configured.
+	status, _, body := call("GET", "/v1/capabilities", nil, "")
+	var capa map[string]any
+	_ = json.Unmarshal([]byte(body), &capa)
+	if status != 200 || len(capa["allowed_roles"].([]any)) != 1 || capa["allowed_roles"].([]any)[0] != "analyst" {
+		t.Fatalf("capabilities allowed_roles: %d %s", status, body)
+	}
+	asAlice := map[string]string{
+		executionContextHeader: contextHeader(map[string]any{
+			"subject":       "alice@corp",
+			"kind":          "user",
+			"agent":         "sql-assistant",
+			"run_id":        "run-42",
+			"parent_run_id": "run-01",
+		}),
+	}
+	if status, _, body := call("POST", "/v1/query", asAlice, `{"sql":"SELECT * FROM orders"}`); status != 200 {
+		t.Fatalf("orders should be allowed: %d %s", status, body)
+	}
+	if status, _, body := call("POST", "/v1/query", asAlice, `{"sql":"SELECT * FROM salaries"}`); status != 403 {
+		t.Fatalf("salaries must be denied by allowed_roles ceiling: %d %s", status, body)
+	}
+
+	// Verify input.actor.allowed_roles is visible to Rego.
+	prevPol := s.Policy()
+	pf := filepath.Join(t.TempDir(), "actor.rego")
+	os.WriteFile(pf, []byte(`package curral
+import rego.v1
+default allow := false
+allow if {
+	"analyst" in input.actor.allowed_roles
+	input.statement_type == "SELECT"
+}`), 0o600)
+	pol, err := policy.Load(context.Background(), "data.curral.allow", []string{pf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPolicy(pol)
+	if status, _, body := call("POST", "/v1/query", asAlice, `{"sql":"SELECT 1"}`); status != 200 {
+		t.Fatalf("policy should see input.actor.allowed_roles: %d %s", status, body)
+	}
+	s.SetPolicy(prevPol)
+
+	// Also verify lineage fields propagate on shared Caller-Context events.
+	sharedCall := delegatedClient(t, ts, sharedKey)
+	cc := map[string]string{
+		callerContextHeader: contextHeader(map[string]any{
+			"subject":       "bob@corp",
+			"agent":         "batch-agent",
+			"run_id":        "run-99",
+			"parent_run_id": "run-10",
+		}),
+	}
+	if status, _, body := sharedCall("POST", "/v1/query", cc, `{"sql":"SELECT 1"}`); status != 200 {
+		t.Fatalf("caller context query: %d %s", status, body)
+	}
+
+	aw.Close()
+	var gotDelegated, gotCaller bool
+	for _, ev := range readAudit(t, auditPath) {
+		if ev.Actor == "narrow-agent" && ev.Agent == "sql-assistant" && ev.RunID == "run-42" && ev.ParentRunID == "run-01" {
+			gotDelegated = true
+		}
+		if ev.User == "shared-bot" && ev.Agent == "batch-agent" && ev.RunID == "run-99" && ev.ParentRunID == "run-10" {
+			gotCaller = true
+		}
+	}
+	if !gotDelegated || !gotCaller {
+		t.Fatalf("missing lineage fields in audit log: delegated=%v caller=%v", gotDelegated, gotCaller)
+	}
+}
+
+func TestConcurrencyPerActor(t *testing.T) {
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	ts, aw := newServerWithAudit(t, auditPath)
+	s := lastServer
+	key, hash, _ := auth.NewAPIKey()
+	sharedKey, sharedHash, _ := auth.NewAPIKey()
+	users, err := config.LoadUsers("../../examples/users.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	users.APIKeys = append(users.APIKeys,
+		config.APIKey{Name: "agent-gw", KeyHash: hash, Delegation: true, MaxConcurrency: 1},
+		config.APIKey{Name: "shared-key", KeyHash: sharedHash, Roles: []string{"analyst"}, MaxConcurrency: 1},
+	)
+	users.Identities = append(users.Identities,
+		config.Identity{Match: "u1", Roles: []string{"analyst"}},
+		config.Identity{Match: "u2", Roles: []string{"analyst"}},
+	)
+	s.SetAuth(auth.New(users, time.Minute))
+	s.MaxConcurrencyPerUser = 2
+	s.MaxConcurrencyPerActor = 2 // key's max_concurrency: 1 is stricter
+
+	hold := func(bearer, execCtx string) func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+"/v1/query",
+				strings.NewReader(`{"sql":"SELECT count(*) FROM range(100000000000)"}`))
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			if execCtx != "" {
+				req.Header.Set(executionContextHeader, execCtx)
+			}
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				resp.Body.Close()
+			}
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for s.groups.running() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if s.groups.running() == 0 {
+			t.Fatal("long query never started")
+		}
+		return func() {
+			cancel()
+			<-done
+			for s.groups.running() != 0 {
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}
+
+	u1 := contextHeader(map[string]any{"subject": "u1"})
+	u2 := contextHeader(map[string]any{"subject": "u2"})
+	stop := hold(key, u1)
+	call := delegatedClient(t, ts, key)
+	if status, h, body := call("POST", "/v1/query", map[string]string{executionContextHeader: u2}, `{"sql":"SELECT 1"}`); status != 429 || h.Get("Retry-After") == "" || !strings.Contains(body, "actor:agent-gw") {
+		t.Fatalf("second delegated subject must be throttled by actor limit: %d %v %s", status, h, body)
+	}
+	if status, _, body := call("GET", "/v1/schema", map[string]string{executionContextHeader: u2}, ""); status != 429 {
+		t.Fatalf("listing must share actor slot: %d %s", status, body)
+	}
+	if r := do(t, ts, "admin", `{"sql":"SELECT 1"}`); r.status != 200 {
+		t.Fatalf("human admin must not be blocked: %d %s", r.status, r.body)
+	}
+	stop()
+	if status, _, body := call("POST", "/v1/query", map[string]string{executionContextHeader: u2}, `{"sql":"SELECT 1"}`); status != 200 {
+		t.Fatalf("actor slot not released: %d %s", status, body)
+	}
+
+	// Non-delegated key max_concurrency cannot be raised by policy.
+	pf := filepath.Join(t.TempDir(), "wide.rego")
+	os.WriteFile(pf, []byte("package curral\nimport rego.v1\nallow := true\nlimits := {\"max_concurrency\": 5}"), 0o600)
+	pol, err := policy.Load(context.Background(), "data.curral.allow", []string{pf}, "data.curral.limits")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPolicy(pol)
+	stop = hold(sharedKey, "")
+	sharedCall := delegatedClient(t, ts, sharedKey)
+	if status, _, body := sharedCall("POST", "/v1/query", nil, `{"sql":"SELECT 1"}`); status != 429 {
+		t.Fatalf("non-delegated key max_concurrency must cap policy: %d %s", status, body)
+	}
+	stop()
+
+	aw.Close()
+	var throttled int
+	for _, ev := range readAudit(t, auditPath) {
+		if ev.DecidedBy == "concurrency" && ev.Status == 429 {
+			throttled++
+		}
+	}
+	if throttled < 2 {
+		t.Fatalf("expected >= 2 throttled audit events, got %d", throttled)
+	}
+}

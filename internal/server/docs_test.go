@@ -1188,3 +1188,42 @@ func TestDocsValidateSQL(t *testing.T) {
 		}
 	})
 }
+
+func TestDryRunDocsForPrincipal(t *testing.T) {
+	ctx := context.Background()
+	pol := loadRego(t, `allow := true
+docs_allow if {
+	"poet" in input.roles
+	every t in input.doc.tables { startswith(t, "sales.") }
+}`)
+	s := &Server{}
+	s.SetPolicy(pol)
+
+	docSales := map[string]any{"title": "Orders", "author": "", "tables": []string{"sales.main.orders"}, "schemas": []string{}}
+	docOther := map[string]any{"title": "Logs", "author": "", "tables": []string{"logs.main.events"}, "schemas": []string{}}
+
+	dec, by, _, err := s.DryRunDocsForPrincipal(ctx, &auth.Principal{Name: "p1", Roles: []string{"poet"}}, "create", "", "", docSales, nil)
+	if err != nil || dec != "allow" || by != "policy" {
+		t.Fatalf("poet sales create: %q %q %v", dec, by, err)
+	}
+	dec, by, _, err = s.DryRunDocsForPrincipal(ctx, &auth.Principal{Name: "p1", Roles: []string{"poet"}}, "create", "", "", docOther, nil)
+	if err != nil || dec != "deny" || by != "policy" {
+		t.Fatalf("poet logs create: %q %q %v", dec, by, err)
+	}
+	delegatedNoWrite := &auth.Principal{
+		Name: "u1", Roles: []string{"poet"}, Actor: "portal", Delegation: true,
+		Identity: &auth.ExecutionContext{Subject: "u1", Fields: map[string]any{"subject": "u1"}},
+	}
+	dec, by, _, err = s.DryRunDocsForPrincipal(ctx, delegatedNoWrite, "create", "", "", docSales, nil)
+	if err != nil || dec != "deny" || by != "delegation" {
+		t.Fatalf("delegated without docs_write: %q %q %v", dec, by, err)
+	}
+	delegatedWrite := &auth.Principal{
+		Name: "u1", Roles: []string{"poet"}, Actor: "portal", Delegation: true, DocsWrite: true,
+		Identity: &auth.ExecutionContext{Subject: "u1", Fields: map[string]any{"subject": "u1"}},
+	}
+	dec, by, _, err = s.DryRunDocsForPrincipal(ctx, delegatedWrite, "create", "", "", docSales, nil)
+	if err != nil || dec != "allow" || by != "policy" {
+		t.Fatalf("delegated with docs_write: %q %q %v", dec, by, err)
+	}
+}

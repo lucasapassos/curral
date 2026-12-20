@@ -146,6 +146,29 @@ func TestAPIKeyDelegation(t *testing.T) {
 	if err != nil || !u.APIKeys[0].DocsWrite {
 		t.Fatalf("%+v %v", u, err)
 	}
+	// allowed_roles requires delegation: true and non-blank trimmed roles.
+	allowed := "api_keys: [{name: portal, key_sha256: " + hash + ", allowed_roles: [analyst]%s}]"
+	if _, err := LoadUsers(writeFile(t, fmt.Sprintf(allowed, ""))); err == nil || !strings.Contains(err.Error(), "allowed_roles needs delegation") {
+		t.Errorf("allowed_roles without delegation: %v", err)
+	}
+	for _, badRoles := range []string{`[""]`, `[" analyst"]`, `["analyst "]`} {
+		body := "api_keys: [{name: portal, key_sha256: " + hash + ", delegation: true, allowed_roles: " + badRoles + "}]"
+		if _, err := LoadUsers(writeFile(t, body)); err == nil || !strings.Contains(err.Error(), "invalid allowed_role") {
+			t.Errorf("allowed_roles %s: %v", badRoles, err)
+		}
+	}
+	u, err = LoadUsers(writeFile(t, fmt.Sprintf(allowed, ", delegation: true")))
+	if err != nil || len(u.APIKeys[0].AllowedRoles) != 1 || u.APIKeys[0].AllowedRoles[0] != "analyst" {
+		t.Fatalf("allowed_roles valid: %+v %v", u, err)
+	}
+	// max_concurrency must be >= 0.
+	if _, err := LoadUsers(writeFile(t, "api_keys: [{name: portal, key_sha256: "+hash+", max_concurrency: -1}]")); err == nil || !strings.Contains(err.Error(), "max_concurrency must be >= 0") {
+		t.Errorf("negative max_concurrency: %v", err)
+	}
+	u, err = LoadUsers(writeFile(t, "api_keys: [{name: portal, key_sha256: "+hash+", max_concurrency: 3}]"))
+	if err != nil || u.APIKeys[0].MaxConcurrency != 3 {
+		t.Fatalf("max_concurrency valid: %+v %v", u, err)
+	}
 }
 
 func TestStandaloneExpr(t *testing.T) {

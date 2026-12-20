@@ -67,6 +67,28 @@ notes are taken from its section here.
   `pi` on `PATH` (`/usr/local/bin/pi`); Dependabot opens weekly pull
   requests for Pi and the chart extension. The default image is unchanged
   and does not contain the agent.
+- **Delegation role ceiling and lineage (`allowed_roles`, `agent`, `run_id`, `parent_run_id`)**:
+  delegating API keys may set `allowed_roles` to cap effective identities to
+  `subject_roles ∩ allowed_roles` (exposed on `input.actor.allowed_roles` and
+  `GET /v1/capabilities`). Execution and caller contexts accept optional
+  `agent`, `run_id` and `parent_run_id` strings, surfaced as top-level audit
+  event fields and query log attributes.
+- **Per-actor and per-key concurrency quotas**: `--max-concurrency-per-actor`
+  and `max_concurrency` on API keys enforce pre-queue concurrency limits (for
+  delegating keys, across all delegated subjects) so one agent cannot bypass
+  per-user limits by fanning out across identities.
+- **Delegation headers in `curral mcp`**: `--execution-context` /
+  `--caller-context` (and `CURRAL_EXECUTION_CONTEXT` / `CURRAL_CALLER_CONTEXT`)
+  forward delegation or caller-context headers (raw JSON or base64url) on tool
+  calls while keeping `/v1/capabilities` un-delegated.
+- **`docs_allow` cases in `curral check --policy-tests`**: declarative policy
+  test suites now support `docs:` cases (`create`, `update`, `delete`,
+  optional `docs_write`) evaluated against `--policy-docs-query`.
+
+### Security & Changed
+- **Bounded response buffering on `POST /mcp`**: in-process MCP tool calls now
+  cap buffered API responses at 32 MiB (configurable via `mcp.Options.MaxRespBytes`),
+  matching the stdio bridge instead of buffering unboundedly.
 
 ## [v0.9.0] - 2026-11-26
 
@@ -77,10 +99,9 @@ cancellation.
 ### Added
 - **Native MCP server**: Streamable HTTP endpoint (`--mcp` -> `POST /mcp`,
   protected by authentication and advertised at `GET /`) and stdio client
-  bridge (`curral mcp`) exposing `curral_query`, `curral_schema`,
-  `curral_docs_search`, `curral_docs_get`, `curral_databases` and
-  `curral_capabilities` through the same policy, RLS, masking, limits and
-  audit pipeline.
+  bridge (`curral mcp`) exposing `curral_capabilities`, `curral_schema`,
+  `curral_dry_run`, `curral_query`, `curral_search_docs` and `curral_get_doc`
+  through the same policy, RLS, masking, limits and audit pipeline.
 - **Multiple OIDC providers (`--oidc-providers`)**: YAML configuration for
   federating multiple JWT issuers simultaneously with per-provider
   `role_prefix`, strict `iss`-based routing and isolated JWKS verification.

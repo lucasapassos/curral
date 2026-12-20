@@ -64,10 +64,13 @@ type Server struct {
 	// MaxConcurrencyPerUser applies when the policy sets no max_concurrency
 	// (0 = no per-user limit).
 	MaxConcurrencyPerUser int64
-	groups                groupSlots
-	Audit                 *audit.Writer // nil disables auditing
-	AuditSQL              string        // redacted (default), full or hash
-	Version               string
+	// MaxConcurrencyPerActor caps simultaneous requests from a single
+	// delegating API key across all its effective identities (0 = no limit).
+	MaxConcurrencyPerActor int64
+	groups                 groupSlots
+	Audit                  *audit.Writer // nil disables auditing
+	AuditSQL               string        // redacted (default), full or hash
+	Version                string
 	// ServeSkill says how much of the agent skill (skills/curral) the
 	// server hands out, unauthenticated, at GET / and GET /skill/...:
 	// SkillDocs (the default, also ""), SkillAll or SkillOff.
@@ -538,9 +541,17 @@ func (s *Server) event(c caller, kind string, p *auth.Principal) *audit.Event {
 		ev.Actor = p.Actor
 		if p.Identity != nil {
 			ev.Identity = p.Identity.Fields
+			ev.Agent = p.Identity.Agent
+			ev.RunID = p.Identity.RunID
+			ev.ParentRunID = p.Identity.ParentRunID
 		}
 		if p.Caller != nil {
 			ev.Caller = p.Caller.Fields
+			if p.Identity == nil {
+				ev.Agent = p.Caller.Agent
+				ev.RunID = p.Caller.RunID
+				ev.ParentRunID = p.Caller.ParentRunID
+			}
 		}
 		agentEvent(ev, p)
 	}
@@ -818,38 +829,81 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		throttled        bool
 		protectionDenied bool
 		heldGroup        string
+		heldActorGroup   string
 		heldLimit        int64
 		execTimeout      time.Duration
 		timing           engine.Timing
 	)
-	// Enforce the default per-user concurrency quota before entering the
-	// global DuckDB queue, so a burst from one user cannot saturate global
-	// slots or EXPLAIN workers. If the policy later sets a different limit or
-	// concurrency_group, authorize reconciles the held slot.
-	if !q.dryRun && s.MaxConcurrencyPerUser > 0 {
-		group := "user:" + p.Name
-		if !s.groups.tryAcquire(group, s.MaxConcurrencyPerUser) {
-			err := fmt.Errorf("%w (limit %d for %s)", errConcurrency, s.MaxConcurrencyPerUser, group)
-			run.err = err
-			run.status = http.StatusTooManyRequests
-			total := time.Since(start)
-			s.Log.Info(ev.Event, "request_id", ev.RequestID, "user", p.Name, "status", run.status,
-				"format", q.format, "duration", total, "err", err)
-			s.Metrics.Throttled()
-			if q.describe == nil {
-				s.Metrics.ObserveQuery(metrics.Query{
-					Status: strconv.Itoa(run.status), Decision: "error", DecidedBy: "concurrency",
-					Roles: p.Roles, Stages: map[string]time.Duration{metrics.StageTotal: total},
-				})
-			}
-			if s.Audit != nil {
-				ev.Status, ev.Decision, ev.DecidedBy, ev.Error = run.status, "error", "concurrency", oneLine(err.Error())
-				ev.TimingMS = map[string]float64{"total": ms(total)}
-				s.Audit.Record(ev)
-			}
-			return run
+	defer func() {
+		if heldGroup != "" {
+			s.groups.release(heldGroup)
 		}
-		heldGroup, heldLimit = group, s.MaxConcurrencyPerUser
+		if heldActorGroup != "" {
+			s.groups.release(heldActorGroup)
+		}
+	}()
+	throttle := func(group string, limit int64) queryRun {
+		err := fmt.Errorf("%w (limit %d for %s)", errConcurrency, limit, group)
+		run.err = err
+		run.status = http.StatusTooManyRequests
+		total := time.Since(start)
+		logAttrs := []any{
+			"request_id", ev.RequestID, "user", p.Name, "status", run.status,
+			"format", q.format, "duration", total, "err", err,
+		}
+		if ev.Actor != "" {
+			logAttrs = append(logAttrs, "actor", ev.Actor)
+		}
+		if ev.Agent != "" {
+			logAttrs = append(logAttrs, "agent", ev.Agent)
+		}
+		if ev.RunID != "" {
+			logAttrs = append(logAttrs, "run_id", ev.RunID)
+		}
+		if ev.ParentRunID != "" {
+			logAttrs = append(logAttrs, "parent_run_id", ev.ParentRunID)
+		}
+		s.Log.Info(ev.Event, logAttrs...)
+		s.Metrics.Throttled()
+		if q.describe == nil {
+			s.Metrics.ObserveQuery(metrics.Query{
+				Status: strconv.Itoa(run.status), Decision: "error", DecidedBy: "concurrency",
+				Roles: p.Roles, Stages: map[string]time.Duration{metrics.StageTotal: total},
+			})
+		}
+		if s.Audit != nil {
+			ev.Status, ev.Decision, ev.DecidedBy, ev.Error = run.status, "error", "concurrency", oneLine(err.Error())
+			ev.TimingMS = map[string]float64{"total": ms(total)}
+			s.Audit.Record(ev)
+		}
+		return run
+	}
+	// Enforce actor (delegating key) and per-user/per-key concurrency quotas
+	// before entering the global DuckDB queue, so a burst from one user or
+	// agent fanning out across subjects cannot saturate global slots or EXPLAIN
+	// workers. If the policy later sets a different limit or concurrency_group,
+	// authorize reconciles heldGroup while heldActorGroup stays as the outer cap.
+	if !q.dryRun {
+		if p.Actor != "" {
+			if actorLimit := minLimit(s.MaxConcurrencyPerActor, p.ActorMaxConcurrency); actorLimit > 0 {
+				actorGroup := "actor:" + p.Actor
+				if !s.groups.tryAcquire(actorGroup, actorLimit) {
+					return throttle(actorGroup, actorLimit)
+				}
+				heldActorGroup = actorGroup
+			}
+		}
+		userLimit := s.MaxConcurrencyPerUser
+		if p.Actor == "" && p.ActorMaxConcurrency > 0 {
+			userLimit = minLimit(userLimit, p.ActorMaxConcurrency)
+		}
+		if userLimit > 0 {
+			group := "user:" + p.Name
+			if !s.groups.tryAcquire(group, userLimit) {
+				return throttle(group, userLimit)
+			}
+			heldGroup, heldLimit = group, userLimit
+		}
 	}
 	// The strictest of the server's, the role's and the request's limits.
 	rowLimit := func() int64 { return minLimit(minLimit(s.MaxRows, run.limits.MaxRows), q.maxRows) }
@@ -903,9 +957,12 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		}
 		run.allowed = true
 		// Fair share: a caller over its concurrency is refused right away.
-		if max := run.limits.MaxConcurrency; max > 0 || s.MaxConcurrencyPerUser > 0 {
+		if max := run.limits.MaxConcurrency; max > 0 || s.MaxConcurrencyPerUser > 0 || (p.Actor == "" && p.ActorMaxConcurrency > 0) {
 			if max == 0 {
 				max = s.MaxConcurrencyPerUser
+			}
+			if p.Actor == "" && p.ActorMaxConcurrency > 0 {
+				max = minLimit(max, p.ActorMaxConcurrency)
 			}
 			group := run.limits.ConcurrencyGroup
 			if group == "" {
@@ -944,11 +1001,6 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		}
 		return nil
 	}
-	defer func() {
-		if heldGroup != "" {
-			s.groups.release(heldGroup)
-		}
-	}()
 	emit := func(cols []engine.Column, rs engine.Rows) error {
 		var err error
 		rows, bytes, err = q.sink.rows(run.insp, rowLimit(), cols, rs)
@@ -983,6 +1035,18 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		"request_id", ev.RequestID, "user", p.Name, "status", run.status, "type", run.insp.StatementType,
 		"databases", run.insp.Databases, "rows", rows, "format", q.format,
 		"duration", time.Since(start),
+	}
+	if ev.Actor != "" {
+		attrs = append(attrs, "actor", ev.Actor)
+	}
+	if ev.Agent != "" {
+		attrs = append(attrs, "agent", ev.Agent)
+	}
+	if ev.RunID != "" {
+		attrs = append(attrs, "run_id", ev.RunID)
+	}
+	if ev.ParentRunID != "" {
+		attrs = append(attrs, "parent_run_id", ev.ParentRunID)
 	}
 	if err != nil {
 		attrs = append(attrs, "err", err)
@@ -1500,7 +1564,27 @@ func schemaPolicyInput(p *auth.Principal, t engine.TableSchema, i engine.Inspect
 // metadata listings (/v1/schema, /v1/databases, docs_scope). Fails closed if
 // policy limits evaluation errors.
 func (s *Server) acquireListingSlot(ctx context.Context, pol *policy.Policy, p *auth.Principal) (func(), int, string, string) {
+	var actorGroup string
+	if p.Actor != "" {
+		if actorLimit := minLimit(s.MaxConcurrencyPerActor, p.ActorMaxConcurrency); actorLimit > 0 {
+			g := "actor:" + p.Actor
+			if !s.groups.tryAcquire(g, actorLimit) {
+				s.Metrics.Throttled()
+				return nil, http.StatusTooManyRequests, fmt.Sprintf("%v (limit %d for %s)", errConcurrency, actorLimit, g), "concurrency"
+			}
+			actorGroup = g
+		}
+	}
+	releaseActor := func() {
+		if actorGroup != "" {
+			s.groups.release(actorGroup)
+		}
+	}
+
 	max := s.MaxConcurrencyPerUser
+	if p.Actor == "" && p.ActorMaxConcurrency > 0 {
+		max = minLimit(max, p.ActorMaxConcurrency)
+	}
 	group := "user:" + p.Name
 	if pol != nil {
 		in := map[string]any{
@@ -1511,24 +1595,32 @@ func (s *Server) acquireListingSlot(ctx context.Context, pol *policy.Policy, p *
 		policyIdentity(in, p)
 		lim, err := pol.Limits(ctx, in)
 		if err != nil {
+			releaseActor()
 			s.Log.Error("listing policy limits failed", "user", p.Name, "err", err)
 			return nil, http.StatusInternalServerError, "policy evaluation failed", "policy"
 		}
 		if lim.MaxConcurrency > 0 {
 			max = lim.MaxConcurrency
+			if p.Actor == "" && p.ActorMaxConcurrency > 0 {
+				max = minLimit(max, p.ActorMaxConcurrency)
+			}
 		}
 		if lim.ConcurrencyGroup != "" {
 			group = lim.ConcurrencyGroup
 		}
 	}
 	if max <= 0 {
-		return func() {}, http.StatusOK, "", ""
+		return releaseActor, http.StatusOK, "", ""
 	}
 	if !s.groups.tryAcquire(group, max) {
+		releaseActor()
 		s.Metrics.Throttled()
 		return nil, http.StatusTooManyRequests, fmt.Sprintf("%v (limit %d for %s)", errConcurrency, max, group), "concurrency"
 	}
-	return func() { s.groups.release(group) }, http.StatusOK, "", ""
+	return func() {
+		s.groups.release(group)
+		releaseActor()
+	}, http.StatusOK, "", ""
 }
 
 // schemaResponse lists what the caller may query, for clients (and AI

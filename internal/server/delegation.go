@@ -80,7 +80,11 @@ func (s *Server) executionPrincipal(p *auth.Principal, effective, caller []strin
 func policyIdentity(input map[string]any, p *auth.Principal) {
 	if p.Identity != nil {
 		input["identity"] = p.Identity.Fields
-		input["actor"] = map[string]any{"name": p.Actor, "auth_method": p.Method, "attributes": stringMap(p.Attributes)}
+		actor := map[string]any{"name": p.Actor, "auth_method": p.Method, "attributes": stringMap(p.Attributes)}
+		if len(p.AllowedRoles) > 0 {
+			actor["allowed_roles"] = p.AllowedRoles
+		}
+		input["actor"] = actor
 	}
 	if p.Caller != nil {
 		input["caller"] = p.Caller.Fields
@@ -105,9 +109,13 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	if attrs == nil {
 		attrs = map[string]string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"execution_context_version": 1, "version": s.Version,
+	resp := map[string]any{"execution_context_version": 1, "version": s.Version,
 		"delegation_required": p.Delegation, "subject": p.Name, "attributes": attrs,
-		"formats": []string{"json", "csv", "ndjson", "arrow"}, "docs": s.docsCapability(p)})
+		"formats": []string{"json", "csv", "ndjson", "arrow"}, "docs": s.docsCapability(p)}
+	if len(p.AllowedRoles) > 0 {
+		resp["allowed_roles"] = p.AllowedRoles
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // docsCapability tells a client whether /v1/docs is served, whether documents
