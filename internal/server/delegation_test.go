@@ -186,7 +186,7 @@ func TestCallerContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts, _ := newServerWithAudit(t, auditPath, func(s *Server) { s.Docs = store })
+	ts, aw := newServerWithAudit(t, auditPath, func(s *Server) { s.Docs = store })
 	key, hash, _ := auth.NewAPIKey()
 	lastServer.SetAuth(auth.New(&config.Users{APIKeys: []config.APIKey{{Name: "shared", KeyHash: hash, Roles: []string{"analyst", "poet"}}}}, 0))
 	call := delegatedClient(t, ts, key)
@@ -206,6 +206,10 @@ func TestCallerContext(t *testing.T) {
 	}
 	if status, _, _ = call("POST", "/v1/query", map[string]string{executionContextHeader: caller[callerContextHeader]}, `{"sql":"SELECT 1"}`); status != 403 {
 		t.Fatalf("a shared key cannot delegate: %d", status)
+	}
+	// The audit log is written in the background: close it before reading.
+	if err := aw.Close(); err != nil {
+		t.Fatal(err)
 	}
 	var found bool
 	for _, ev := range readAudit(t, auditPath) {
