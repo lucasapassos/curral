@@ -5,6 +5,12 @@ notes are taken from its section here.
 
 ## [Unreleased]
 
+## [v0.10.0] - 2026-12-20
+
+An optional built-in chat agent for Slack and Telegram, document writes over
+MCP, a role ceiling and lineage for delegation, and concurrency quotas per
+actor and per key.
+
 ### Added
 - **Built-in chat agent (`--agent <file>`, `CURRAL_AGENT`)**, a build-time
   option: compiled in only with `-tags agent` (the `-agent` image). The
@@ -89,6 +95,8 @@ notes are taken from its section here.
 - **Bounded response buffering on `POST /mcp`**: in-process MCP tool calls now
   cap buffered API responses at 32 MiB (configurable via `mcp.Options.MaxRespBytes`),
   matching the stdio bridge instead of buffering unboundedly.
+- **Dependencies**: DuckDB Go driver 2.20001.0, OPA 1.23.3, gRPC 1.86.0,
+  jwx 3.5.1, `golang.org/x/crypto` 0.62.0 and `golang.org/x/term` 0.49.0.
 
 ## [v0.9.0] - 2026-11-26
 
