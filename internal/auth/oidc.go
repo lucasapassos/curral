@@ -152,7 +152,8 @@ func (o *OIDC) Authenticate(token string) (*Principal, error) {
 	if name == "" {
 		return nil, fmt.Errorf("token has no %q claim", o.cfg.UserClaim)
 	}
-	p := &Principal{Name: name, Method: MethodJWT, Roles: []string{}}
+	expires, _ := tok.Expiration()
+	p := &Principal{Name: name, Method: MethodJWT, Roles: []string{}, ExpiresAt: expires}
 	if o.cfg.RolesClaim != "" {
 		switch v := lookup(claims, o.cfg.RolesClaim).(type) {
 		case string:

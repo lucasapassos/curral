@@ -401,13 +401,19 @@ var envRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}`)
 // ExpandEnv replaces ${VAR} and ${VAR:-default}. A missing variable without a
 // default is an error, so a typo never silently becomes an empty credential.
 func ExpandEnv(s string) (string, error) {
+	return ExpandEnvWith(s, os.LookupEnv)
+}
+
+// ExpandEnvWith also supports reloads after startup credentials have been
+// removed from the process environment.
+func ExpandEnvWith(s string, lookup func(string) (string, bool)) (string, error) {
 	var missing []string
 	out := envRe.ReplaceAllStringFunc(s, func(m string) string {
 		g := envRe.FindStringSubmatch(m)
 		if expandHook != nil {
 			expandHook(g[1])
 		}
-		if v, ok := os.LookupEnv(g[1]); ok {
+		if v, ok := lookup(g[1]); ok {
 			return v
 		}
 		if g[2] != "" {

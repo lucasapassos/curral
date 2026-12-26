@@ -27,6 +27,8 @@ type Principal struct {
 	Name   string
 	Roles  []string
 	Method string // basic, api_key, jwt
+	// ExpiresAt bounds long-lived requests for credentials with an expiry.
+	ExpiresAt time.Time
 	// Delegation and Attributes come from the API key entry. On a delegated
 	// principal, Actor names that key and Identity is what it asserted;
 	// Caller is the audit-only context a shared key may send instead.
@@ -93,7 +95,7 @@ func New(users *config.Users, ttl time.Duration) *Authenticator {
 		if k.Delegation {
 			allowedRoles = slices.Clone(k.AllowedRoles)
 		}
-		a.keys[h] = apiKey{p: &Principal{Name: k.Name, Roles: k.Roles, Method: MethodAPIKey,
+		a.keys[h] = apiKey{p: &Principal{Name: k.Name, Roles: k.Roles, Method: MethodAPIKey, ExpiresAt: exp,
 			Delegation: k.Delegation, Attributes: k.Attributes, DocsWrite: k.Delegation && k.DocsWrite,
 			AllowedRoles: allowedRoles, ActorMaxConcurrency: k.MaxConcurrency}, expires: exp}
 	}

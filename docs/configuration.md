@@ -66,6 +66,7 @@ list: `CURRAL_POLICY=policy.rego,roles.json`.
 | `--oidc-skew` | 30s | clock tolerance for `exp`/`nbf` |
 | `--oidc-require-email-verified` | true | with `--oidc-user-claim email`, requires `email_verified=true` |
 | `--oidc-hosted-domain` | (any) | accept only tokens with this `hd` claim (Google Workspace domain), repeatable |
+| `--logging` | (off) | [Logging YAML](logging.md) for audit destinations, SSE and SQL history |
 | `--audit-log` | (off) | JSONL audit file; `-` = stdout; `SIGHUP` reopens it |
 | `--audit-sql` | `redacted` | SQL text in the audit log: `redacted`, `full` or `hash` |
 | `--audit-queue` | 4096 | in-memory events waiting to be written |
