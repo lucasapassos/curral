@@ -1252,7 +1252,7 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		return s.Engine.Query(ctx, engine.Request{
 			EmitArrow: emitArrow, Describe: q.describe,
 			SQL: q.sql, Params: q.params, Database: q.database, Timing: &timing, ExecTimeout: &execTimeout,
-			Protect: &enforcement, User: p.Name, Issuer: p.Issuer, Roles: sqlRoles, IdentityJSON: identityJSON(p.Identity),
+			Protect: &enforcement, User: p.Name, Issuer: p.Issuer, Roles: sqlRoles, Identity: userGroup(p), IdentityJSON: identityJSON(p.Identity),
 			MaskSalt: s.MaskSalt, DryRunNames: dryRunNames,
 		}, authorize, emit)
 	}()
@@ -1890,7 +1890,7 @@ func (s *Server) schema(w http.ResponseWriter, r *http.Request, p *auth.Principa
 	if status == http.StatusOK && s.Docs != nil {
 		var scope *docs.Scope
 		if whole {
-			scope = docs.NewScopeWithRetiredTables(all, qualifiedNames(tables), nil, nil, s.Engine.RetiredTableNames())
+			scope = s.newDocsScope(p, all, qualifiedNames(tables), nil, nil)
 		}
 		status, msg = s.countDocs(r, p, tables, scope)
 	}

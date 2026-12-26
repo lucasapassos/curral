@@ -3,6 +3,7 @@ package docs
 import (
 	"slices"
 	"strings"
+	"time"
 )
 
 // Scope is what a reader may see of a catalog: every table in it and the
@@ -11,6 +12,7 @@ import (
 type Scope struct {
 	*Catalog
 	visibleTables, visibleSchemas map[string]bool
+	replaced                      map[string]time.Time
 }
 
 // NewScope indexes the catalog (all) for a reader who may query visible.
@@ -35,11 +37,9 @@ func NewScopeWithSchemas(all, visible, allSchemas, visibleSchemas []string) *Sco
 	}
 }
 
-// NewScopeWithRetiredTables keeps dropped names in the ambiguity index, so a
-// short name that meant a dropped table does not start to mean another one. A
-// table created again under the same full name takes its documents back: jobs
-// that rebuild a table with DROP and CREATE do so every day.
-func NewScopeWithRetiredTables(all, visible, allSchemas, visibleSchemas, retired []string) *Scope {
+// NewScopeWithDroppedTables keeps dropped names in the ambiguity index, so a
+// short name that meant a dropped table does not start to mean another one.
+func NewScopeWithDroppedTables(all, visible, allSchemas, visibleSchemas, dropped []string) *Scope {
 	if allSchemas == nil {
 		allSchemas = tableSchemas(all)
 	}
@@ -51,12 +51,29 @@ func NewScopeWithRetiredTables(all, visible, allSchemas, visibleSchemas, retired
 		exists[strings.ToLower(name)] = true
 	}
 	names := slices.Clone(all)
-	for _, name := range retired {
+	for _, name := range dropped {
 		if !exists[strings.ToLower(name)] {
 			names = append(names, name)
 		}
 	}
 	return NewScopeWithSchemas(names, visible, allSchemas, visibleSchemas)
+}
+
+// SetReplaced names the tables, in lower case, that took the name of another
+// one, and when. A document last saved before that is about the old table and
+// does not count as naming the new one.
+func (s *Scope) SetReplaced(replaced map[string]time.Time) { s.replaced = replaced }
+
+func (s *Scope) tableReadable(d Doc, name string) bool {
+	if !readable(s.tables, s.visibleTables, name) {
+		return false
+	}
+	for _, o := range s.tables[strings.ToLower(strings.TrimSpace(name))] {
+		if at, ok := s.replaced[strings.ToLower(o)]; ok && !d.Header.UpdatedAt.After(at) {
+			return false
+		}
+	}
+	return true
 }
 
 // Readable reports whether d may be shown to the reader: a document about
@@ -72,7 +89,7 @@ func (s *Scope) Readable(d Doc) bool {
 		return true
 	}
 	if len(d.Context.Tables) > 0 {
-		return anyReadable(s.tables, s.visibleTables, d.Context.Tables)
+		return slices.ContainsFunc(d.Context.Tables, func(n string) bool { return s.tableReadable(d, n) })
 	}
 	return anyReadable(s.schemas, s.visibleSchemas, d.Context.Schemas)
 }
@@ -109,7 +126,7 @@ func readable(idx map[string][]string, visible map[string]bool, name string) boo
 func (s *Scope) Split(d Doc) (accessible, inaccessible []string) {
 	accessible, inaccessible = []string{}, []string{}
 	for _, t := range d.Context.Tables {
-		if readable(s.tables, s.visibleTables, t) {
+		if s.tableReadable(d, t) {
 			accessible = append(accessible, t)
 		} else {
 			inaccessible = append(inaccessible, t)

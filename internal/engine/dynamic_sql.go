@@ -36,7 +36,7 @@ func directDynamicSQL(query string) (name string, ambiguous bool) {
 	lower := strings.ToLower(query)
 	mightRun := strings.Contains(lower, `u&"`) || strings.Contains(lower, "current_setting") ||
 		strings.Contains(lower, "duckdb_settings") || strings.Contains(lower, "duckdb_secrets") ||
-		strings.Contains(lower, "which_secret")
+		strings.Contains(lower, "which_secret") || strings.Contains(lower, "nextval")
 	for name := range catalogListing {
 		mightRun = mightRun || strings.Contains(lower, name)
 	}
@@ -74,10 +74,16 @@ func directDynamicSQL(query string) (name string, ambiguous bool) {
 			if isDynamicSQL(name) || name == "current_setting" && !publicSetting(toks, i) {
 				return name, false
 			}
+			if name == "nextval" && !(hasPunct(toks, i+3, ")") && toks[i+2].kind == tokString) {
+				return computedNextval, false
+			}
 		}
 	}
 	return "", false
 }
+
+// A sequence named by an expression cannot be told to the policy.
+const computedNextval = "nextval with anything but a quoted sequence name"
 
 // current_setting can be folded away during binding. Only literal names of
 // settings that carry public session preferences are admitted.

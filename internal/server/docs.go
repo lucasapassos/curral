@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -243,7 +244,18 @@ func (s *Server) catalogScope(r *http.Request, p *auth.Principal) (*docs.Scope, 
 	for _, t := range tables {
 		visibleSchemas = append(visibleSchemas, t.Database+"."+t.Schema)
 	}
-	return docs.NewScopeWithRetiredTables(all, qualifiedNames(tables), allSchemas, visibleSchemas, s.Engine.RetiredTableNames()), http.StatusOK, ""
+	return s.newDocsScope(p, all, qualifiedNames(tables), allSchemas, visibleSchemas), http.StatusOK, ""
+}
+
+// newDocsScope adds the history of table names to a listing. Documents about
+// a table that was replaced by another one stay visible to admins, who can
+// confirm one by saving it again.
+func (s *Server) newDocsScope(p *auth.Principal, all, visible, allSchemas, visibleSchemas []string) *docs.Scope {
+	scope := docs.NewScopeWithDroppedTables(all, visible, allSchemas, visibleSchemas, s.Engine.DroppedTables())
+	if delegated(p) || !slices.Contains(p.Roles, "admin") {
+		scope.SetReplaced(s.Engine.ReplacedTables())
+	}
+	return scope
 }
 
 // Documents already stored on disk use decoded catalog fields.

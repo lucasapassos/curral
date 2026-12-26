@@ -176,10 +176,13 @@ people) to read before writing queries. Each one is a JSON file,
   fits nothing in the catalog never counts. An unavailable table still
   counts when resolving a short name. After a table is dropped
   through curral, a short name that fitted it does not start to fit another
-  table, until the server restarts. A table created again under the same full
-  name takes its documents back, so jobs that rebuild tables keep them. Whoever
-  can create a table under the full name of a dropped one can therefore read
-  the documents about it: review those before granting such a role. The decision is the one of
+  table. A table dropped and created again by the same user or key keeps its
+  documents, so jobs that rebuild tables keep them. When someone else creates
+  it, it is another table: documents last saved before that are hidden from
+  everyone but the role `admin`, who can save one again to say it is about the
+  new table. Dropped names are kept in `.table-history` in `--docs-dir`, so
+  this survives restarts. curral does not see tables dropped with their schema
+  (`DROP SCHEMA ... CASCADE`) or changed outside it. The decision is the one of
   `/v1/schema`, audited as a `docs_scope` event. An out-of-scope id answers
   404 on `GET`, `PUT`, `PATCH` and `DELETE` alike, so a write never reads
   the document back. Documents naming no table or schema are available to
