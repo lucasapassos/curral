@@ -5,6 +5,9 @@ notes are taken from its section here.
 
 ## [Unreleased]
 
+### Added
+- Optional [logging configuration](docs/logging.md) for batched HTTP and Parquet exports (local, S3 and R2), authenticated query events over SSE and SQL views for running queries and history.
+
 ## [v0.10.0] - 2026-12-20
 
 An optional built-in chat agent for Slack and Telegram, document writes over

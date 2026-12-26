@@ -320,7 +320,12 @@ func planSources(ctx context.Context, c *duckdb.Conn, query string, args []drive
 				case n.Name == "CHUNK_GET":
 					chunks++
 				case len(n.Children) == 0 && !plainLeaves[n.Name]:
-					funcs = append(funcs, strings.ToLower(n.Name))
+					function := strings.ToLower(n.Name)
+					if table := internalAuditTable(function); table != "" {
+						tables = append(tables, table)
+					} else {
+						funcs = append(funcs, function)
+					}
 				}
 				walk(n.Children)
 			}

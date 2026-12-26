@@ -1,0 +1,35 @@
+# curral serve --logging examples/logging.yaml ...
+# Keep the local audit log on a persistent volume.
+sql: redacted
+queue: 4096
+sinks:
+  - type: file
+    path: ${CURRAL_LOG_DIR:-.}/audit.jsonl
+  - type: parquet
+    path: ${CURRAL_LOG_DIR:-.}/history
+    batch_size: 500
+    flush_interval: 30s
+
+  # Optional NDJSON receiver.
+  # - type: http
+  #   url: https://logs.example.com/ingest
+  #   token: ${LOG_TOKEN}
+
+  # Replace the local parquet sink with this one for R2. For AWS use
+  # type: s3, omit endpoint and set region to the bucket region.
+  # - type: r2
+  #   path: s3://curral-logs/queries/
+  #   endpoint: ${R2_ENDPOINT}
+  #   access_key_id: ${R2_ACCESS_KEY_ID}
+  #   secret_access_key: ${R2_SECRET_ACCESS_KEY}
+  #   flush_interval: 5m
+
+events:
+  enabled: true
+  buffer_size: 1024
+  heartbeat: 15s
+
+# Review table grants before enabling. Readers can see other users' queries.
+history:
+  enabled: true
+  # With multiple Parquet sinks, set path to the one to read.

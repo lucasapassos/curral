@@ -143,6 +143,7 @@ func (a *Authenticator) Delegate(actor *Principal, c *ExecutionContext) (*Princi
 	eff := a.MapIdentity(&Principal{
 		Name:                c.Subject,
 		Method:              actor.Method,
+		ExpiresAt:           actor.ExpiresAt,
 		Actor:               actor.Name,
 		Attributes:          actor.Attributes,
 		DocsWrite:           actor.DocsWrite,

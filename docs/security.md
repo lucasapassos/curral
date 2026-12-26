@@ -187,6 +187,8 @@ What it does not protect:
 
 ## Audit log
 
+See [query logging](logging.md) for optional export destinations, the SQL history views and live events.
+
 With `--audit-log`, each request produces one JSON line in a dedicated file,
 separate from the operational log. Authentication failures and denials also
 produce events.

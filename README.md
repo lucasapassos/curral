@@ -221,6 +221,7 @@ and automatic HTTPS.
 | [Authorization](docs/authorization.md) | policy input, per-role limits, fairness, row-level security and masking |
 | [AI agents](docs/agents.md) | the agent skill, zero-install from the server, installing it in Claude Code, Codex, Hermes, OpenClaw and omp, making a server agent-friendly |
 | [Built-in chat agent](docs/agent.md) | Slack and Telegram setup, identity mapping, approving documentation, charts, the `-agent` image |
+| [Query logging](docs/logging.md) | JSONL, HTTP and Parquet exports, live SSE events and SQL history |
 | [Security](docs/security.md) | built-in guarantees, audit log, how inspection is verified, known limitations |
 | [Operations](docs/operations.md) | metrics, alerts, performance, releasing |
 | [Deployment](deploy/README.md) | Docker Compose behind Caddy on a single server |

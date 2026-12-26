@@ -21,8 +21,9 @@ func TestScrapeTimeSources(t *testing.T) {
 		CacheStats: func(db string) (int64, int64, int64, bool) {
 			return 40, 2, 1, db == "lake"
 		},
-		CachedDBs:  []string{"lake"},
-		AuditStats: func() (int64, int64, bool) { return 100, 1, healthy },
+		CachedDBs:   []string{"lake"},
+		AuditStats:  func() (int64, int64, bool) { return 100, 1, healthy },
+		ExportStats: func() (int64, int64, int64) { return 31, 2, 3 },
 	})
 	body := scrape(t, m)
 	for _, want := range []string{
@@ -32,6 +33,7 @@ func TestScrapeTimeSources(t *testing.T) {
 		`curral_catalog_cache_requests_total{database="lake",result="passthrough"} 1`,
 		"curral_audit_events_written_total 100", "curral_audit_events_dropped_total 1",
 		"curral_audit_healthy 1",
+		"curral_audit_export_written_total 31", "curral_audit_export_dropped_total 2", "curral_audit_export_errors_total 3",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("missing %s", want)

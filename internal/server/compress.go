@@ -24,7 +24,7 @@ var gzipPool = sync.Pool{
 // omitted so the client sees an incomplete body.
 func withCompression(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		if r.URL.Path == "/v1/events" || !acceptsGzip(r.Header.Get("Accept-Encoding")) {
 			h.ServeHTTP(w, r)
 			return
 		}

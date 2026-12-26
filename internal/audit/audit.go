@@ -1,8 +1,8 @@
 // Package audit writes one JSON line per request decision to a dedicated
-// sink (a file or stdout), separate from operational logs.
+// local sink, separate from operational logs, and optionally exports batches.
 //
 // Writes are asynchronous so disk latency stays off the query path. Queries
-// fail closed: before anything executes the server reserves a slot, which
+// with a local sink fail closed: before anything executes the server reserves a slot, which
 // fails while the sink is unhealthy or the queue is full, so no query runs
 // without room to record it. Events for requests that execute nothing
 // (denials, auth failures) are best-effort.
@@ -75,20 +75,39 @@ type Writer struct {
 	slots   chan struct{} // one per event queued or reserved
 	done    chan struct{}
 	closing sync.Once
+	inputMu sync.RWMutex // guards closing the queue against writers
+	closed  atomic.Bool
+	local   atomic.Bool
+
+	configMu  sync.Mutex // serializes output replacement and shutdown
+	exportsMu sync.RWMutex
+	exports   []*exportWorker
+	retired   sync.WaitGroup
 
 	mu   sync.Mutex // guards f and bw
 	f    *os.File
 	bw   *bufio.Writer
-	out  io.Writer
 	fail atomic.Pointer[error]
 
 	Written, Dropped atomic.Int64
+	// Export totals are per destination. ExportErrors counts failed attempts.
+	ExportWritten, ExportDropped, ExportErrors atomic.Int64
 }
 
 // Open starts a writer for path ("-" = stdout) with room for queue events.
 func Open(path string, queue int, log *slog.Logger) (*Writer, error) {
+	return OpenWithSinks(path, queue, log, nil)
+}
+
+// OpenWithSinks starts a writer. An empty local path enables best-effort
+// export only, with no reservation failures caused by export congestion.
+func OpenWithSinks(path string, queue int, log *slog.Logger, sinks []SinkConfig) (*Writer, error) {
 	if queue < 1 {
 		queue = 1
+	}
+	workers, err := prepareWorkers(queue, sinks)
+	if err != nil {
+		return nil, err
 	}
 	w := &Writer{
 		path:  path,
@@ -101,6 +120,8 @@ func Open(path string, queue int, log *slog.Logger) (*Writer, error) {
 	if err := w.open(); err != nil {
 		return nil, err
 	}
+	w.exports = workers
+	w.startWorkers(workers, sinks)
 	go w.loop()
 	go w.recover()
 	return w, nil
@@ -109,20 +130,78 @@ func Open(path string, queue int, log *slog.Logger) (*Writer, error) {
 func (w *Writer) open() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.path == "-" {
-		w.bw = bufio.NewWriterSize(os.Stdout, 64<<10)
-		return nil
+	return w.openPath(w.path)
+}
+
+// openPath replaces the current local output after the new one is opened.
+func (w *Writer) openPath(path string) error {
+	var file *os.File
+	var out io.Writer
+	switch path {
+	case "-":
+		out = os.Stdout
+	case "":
+	default:
+		var err error
+		file, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		out = file
 	}
-	f, err := os.OpenFile(w.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if w.bw != nil {
+		if err := w.bw.Flush(); err != nil && w.Healthy() == nil {
+			if file != nil {
+				file.Close()
+			}
+			w.setFail(err)
+			return err
+		}
+	}
+	if w.f != nil {
+		w.f.Close()
+	}
+	w.path = path
+	w.f = file
+	w.bw = nil
+	if out != nil {
+		w.bw = bufio.NewWriterSize(out, 64<<10)
+	}
+	w.local.Store(w.bw != nil)
+	return nil
+}
+
+// ReplaceOutputs updates the destinations. Retired workers drain in the
+// background while new events flow to the replacement sinks.
+func (w *Writer) ReplaceOutputs(path string, sinks []SinkConfig) error {
+	w.configMu.Lock()
+	defer w.configMu.Unlock()
+	if w.closed.Load() {
+		return ErrUnavailable
+	}
+	workers, err := prepareWorkers(cap(w.ch), sinks)
 	if err != nil {
 		return err
 	}
-	if w.f != nil {
-		w.bw.Flush()
-		w.f.Close()
+	w.mu.Lock()
+	if path != w.path {
+		err = w.openPath(path)
+		if err == nil {
+			w.fail.Store(nil)
+		}
 	}
-	w.f = f
-	w.bw = bufio.NewWriterSize(f, 64<<10)
+	w.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	w.startWorkers(workers, sinks)
+	w.exportsMu.Lock()
+	old := w.exports
+	w.exports = workers
+	w.exportsMu.Unlock()
+	if len(old) > 0 {
+		w.retired.Go(func() { retireWorkers(old) })
+	}
 	return nil
 }
 
@@ -138,21 +217,31 @@ func (w *Writer) setPath(p string) {
 }
 
 func (w *Writer) reopenAndProbe(event string) error {
+	w.configMu.Lock()
+	defer w.configMu.Unlock()
+	if w.closed.Load() {
+		return ErrUnavailable
+	}
 	if err := w.open(); err != nil {
 		w.setFail(err)
 		return err
 	}
 	line, _ := json.Marshal(&Event{TS: time.Now().UTC(), Event: event})
 	w.mu.Lock()
-	_, err := w.bw.Write(append(line, '\n'))
-	if err == nil {
-		err = w.bw.Flush()
+	line = append(line, '\n')
+	var err error
+	if w.bw != nil {
+		_, err = w.bw.Write(line)
+		if err == nil {
+			err = w.bw.Flush()
+		}
 	}
 	w.mu.Unlock()
 	if err != nil {
 		w.setFail(err)
 		return err
 	}
+	w.fanOut(line)
 	if w.fail.Swap(nil) != nil {
 		w.log.Info("audit log recovered", "path", w.name)
 	}
@@ -175,26 +264,33 @@ func (w *Writer) setFail(err error) {
 
 // Reservation is a queue slot held for one event.
 type Reservation struct {
-	w    *Writer
-	used atomic.Bool
+	w      *Writer
+	queued bool
+	used   atomic.Bool
 }
 
 // Reserve claims room for one event, waiting up to wait for a free slot.
 // It fails while the sink is unhealthy.
 func (w *Writer) Reserve(wait time.Duration) (*Reservation, error) {
+	if w.closed.Load() {
+		return nil, ErrUnavailable
+	}
+	if !w.local.Load() {
+		return &Reservation{w: w}, nil
+	}
 	if err := w.Healthy(); err != nil {
 		return nil, ErrUnavailable
 	}
 	select {
 	case w.slots <- struct{}{}:
-		return &Reservation{w: w}, nil
+		return &Reservation{w: w, queued: true}, nil
 	default:
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case w.slots <- struct{}{}:
-		return &Reservation{w: w}, nil
+		return &Reservation{w: w, queued: true}, nil
 	case <-t.C:
 		return nil, ErrQueueFull
 	}
@@ -205,18 +301,52 @@ func (r *Reservation) Write(ev *Event) {
 	if !r.used.CompareAndSwap(false, true) {
 		return
 	}
+
+	w := r.w
+	if !r.queued && ev.Error != "" {
+		safe := *ev
+		safe.Error = ""
+		ev = &safe
+	}
 	b, err := json.Marshal(ev)
 	if err != nil {
-		<-r.w.slots
-		r.w.log.Error("audit event marshal failed", "err", err)
+		if r.queued {
+			<-w.slots
+		}
+		w.log.Error("audit event marshal failed")
 		return
 	}
-	r.w.ch <- append(b, '\n') // a slot is held, so ch has room
+	line := append(b, '\n')
+	exportLine := line
+	if ev.Error != "" {
+		exportLine = nil
+		if w.hasExports() {
+			safe := *ev
+			safe.Error = ""
+			if data, err := json.Marshal(&safe); err == nil {
+				exportLine = append(data, '\n')
+			}
+		}
+	}
+	w.inputMu.RLock()
+	defer w.inputMu.RUnlock()
+	if w.closed.Load() {
+		if r.queued {
+			<-w.slots
+		}
+		return
+	}
+	if exportLine != nil {
+		w.fanOut(exportLine)
+	}
+	if r.queued {
+		w.ch <- line // a slot is held, so ch has room
+	}
 }
 
 // Release frees an unused reservation.
 func (r *Reservation) Release() {
-	if r.used.CompareAndSwap(false, true) {
+	if r.used.CompareAndSwap(false, true) && r.queued {
 		<-r.w.slots
 	}
 }
@@ -237,9 +367,12 @@ func (w *Writer) loop() {
 	defer close(w.done)
 	for b := range w.ch {
 		w.mu.Lock()
-		_, err := w.bw.Write(b)
-		if err == nil && len(w.ch) == 0 {
-			err = w.bw.Flush() // batch: flush once the queue drains
+		var err error
+		if w.bw != nil {
+			_, err = w.bw.Write(b)
+			if err == nil && len(w.ch) == 0 {
+				err = w.bw.Flush() // batch: flush once the queue drains
+			}
 		}
 		w.mu.Unlock()
 		<-w.slots
@@ -251,8 +384,10 @@ func (w *Writer) loop() {
 		w.Written.Add(1)
 	}
 	w.mu.Lock()
-	if err := w.bw.Flush(); err != nil {
-		w.setFail(err)
+	if w.bw != nil {
+		if err := w.bw.Flush(); err != nil {
+			w.setFail(err)
+		}
 	}
 	if w.f != nil {
 		w.f.Close()
@@ -278,7 +413,20 @@ func (w *Writer) recover() {
 
 // Close drains the queue and closes the sink.
 func (w *Writer) Close() error {
-	w.closing.Do(func() { close(w.ch) })
+	w.closing.Do(func() {
+		w.configMu.Lock()
+		w.inputMu.Lock()
+		w.closed.Store(true)
+		close(w.ch)
+		w.inputMu.Unlock()
+		w.exportsMu.Lock()
+		workers := w.exports
+		w.exports = nil
+		w.exportsMu.Unlock()
+		w.configMu.Unlock()
+		retireWorkers(workers)
+		w.retired.Wait()
+	})
 	<-w.done
 	return w.Healthy()
 }
