@@ -14,6 +14,11 @@ notes are taken from its section here.
   quotes) than `input.tables` and `input.targets` spell them. A rule comparing
   the text would not match them.
 
+### Removed
+
+- **macOS binary:** releases no longer have one. On a Mac, use the Docker image
+  (linux/arm64) or build from source. The clients are not affected.
+
 ### Security
 
 - **Documents of a replaced table:** when a table is dropped and someone else
