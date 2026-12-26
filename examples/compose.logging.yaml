@@ -1,0 +1,21 @@
+# Local demo only. The example users have public passwords.
+name: curral-logging
+services:
+  curral:
+    build: ..
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9090:9090"
+    environment:
+      CURRAL_CATALOG: /etc/curral/catalog.yaml
+      CURRAL_DATA: /var/lib/curral
+      CURRAL_USERS: /etc/curral/users.yaml
+      CURRAL_POLICY: /etc/curral/policy.rego,/etc/curral/roles.json
+      CURRAL_LOGGING: /etc/curral/logging.yaml
+      CURRAL_LOG_DIR: /var/log/curral
+      CURRAL_METRICS_LISTEN: :9090
+    volumes:
+      - .:/etc/curral:ro
+      - audit:/var/log/curral
+volumes:
+  audit:
