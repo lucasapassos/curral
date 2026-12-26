@@ -81,6 +81,11 @@ engine and official extensions for that release. [DuckDB Go version mapping](htt
 | `ducklake_table_changes`, `ducklake_table_insertions`, `ducklake_table_deletions`, and their qualified `table_changes`, `table_insertions`, `table_deletions` forms | Read changed rows from relations selected by name. [DuckLake change feed](https://ducklake.select/docs/stable/duckdb/advanced_features/data_change_feed) |
 | `__internal_uc_plan_table_scan` | The Unity Catalog extension registers a scan planner with endpoint, catalog, schema, table, token, and filter arguments. [Unity Catalog scan planning](https://duckdb.org/docs/current/core_extensions/unity_catalog#server-side-scan-planning), [version-pinned extension artifact](https://extensions.duckdb.org/v2.0.1/linux_amd64/unity_catalog.duckdb_extension.gz) |
 
+`nextval` is accepted only with the sequence name as a quoted string, such as
+`nextval('sales.main.ids')`. A name built by an expression or passed as a
+parameter returns HTTP 403, because the policy could not be told which
+sequence the statement advances.
+
 ## Public HTTP listener
 
 The listener closes idle keep-alive connections. Body reads, writes and

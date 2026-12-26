@@ -57,7 +57,10 @@ rule also matches old entries written with unquoted spaces or dots.
 
 Existing local tables are generally reported in DuckDB's stored spelling.
 Lake schema and table names use ASCII-folded spellings. A target being
-created can reflect the proposed spelling. Review custom policies that use
+created can reflect the proposed spelling. `curral check` warns about each
+table or schema name written in the policy and data files in another spelling
+than the input has. It reads names written whole, such as
+`"sales.main.Orders"`, not ones that a rule builds. Review custom policies that use
 string equality, set membership, or regular expressions on these fields.
 Test those policies with both query inspection and the schema endpoint.
 Compare the base-table names when a view is involved.
