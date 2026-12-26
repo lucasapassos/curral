@@ -5,10 +5,13 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
+	mapping "github.com/duckdb/duckdb-go-bindings"
 	duckdb "github.com/duckdb/duckdb-go/v2"
 )
 
@@ -35,42 +38,241 @@ func (e *Engine) resolveCatalogScans(ctx context.Context, c *duckdb.Conn, typ du
 		insp.HiddenRemoteScans = scans // none can be attributed to a table
 		return
 	}
-	tables, funcs, err := astSources(ctx, c, query)
-	if err != nil {
-		e.log.Debug("json_serialize_sql failed", "err", err)
+	stmts, err := parseSQL(ctx, c, query)
+	if err != nil || len(stmts) != 1 {
 		insp.Resolved = false
 		insp.HiddenRemoteScans = scans
 		return
 	}
-	// Every remote scan in the plan must be a direct reference in the
-	// statement: a table of a remote catalog, or a direct scan function
-	// call (kept in Functions for the allowlist). More scans than that
-	// means a view or macro reads a remote table the policy cannot see.
-	direct := 0
-	for _, t := range tables {
-		q := e.qualify(t, database)
-		insp.Tables = append(insp.Tables, q)
-		if e.IsRemote(q) {
-			direct++
+	calls := map[functionRef]bool{}
+	tables, funcs := []string{}, []string{}
+	hasRemote, hasPathScan := false, false
+	_, err = walkSourceTree(stmts, nil, func(n map[string]any, ctes []string) (any, bool, error) {
+		if err := collectFunction(n, calls); err != nil {
+			return nil, true, err
 		}
-	}
-	for _, f := range funcs {
-		if e.scanFuncs[f] {
-			direct++
+		switch n["type"] {
+		case "BASE_TABLE":
+			parts := tableParts(n)
+			if len(parts) == 1 && slices.Contains(ctes, foldIdentifier(parts[0])) {
+				return n, true, nil
+			}
+			relation, err := e.sourceRelation(ctx, c, parts, database, e.schemas[database], false)
+			if err != nil {
+				return nil, true, err
+			}
+			name := e.policyName(relation.display)
+			tables = append(tables, name)
+			hasRemote = hasRemote || e.IsRemote(name)
+		case "TABLE_FUNCTION":
+			fn, _ := n["function"].(map[string]any)
+			name, _ := fn["function_name"].(string)
+			name = foldIdentifier(name)
+			if !e.scanFuncs[name] && !safeTableFunction(name) {
+				return nil, true, errProtected("opaque function in catalog read")
+			}
+			hasPathScan = hasPathScan || e.scanFuncs[name]
+			funcs = append(funcs, name)
+		case "RECURSIVE_CTE_NODE":
+			return nil, true, errProtected("cannot verify recursive catalog read")
+		case "SHOW_REF":
+			if n["show_type"] != "SUMMARY" {
+				return nil, true, errProtected("metadata mixed with anonymous catalog scans")
+			}
 		}
+		return n, false, nil
+	})
+	if err == nil {
+		_, err = e.verifyFunctions(ctx, c, calls, false, 0)
 	}
-	if scans > direct {
+	// Every admitted source is a physical table, a scoped CTE, or a
+	// verified table function. A syntactic occurrence never offsets an
+	// unclassified scan, even inside an unused branch.
+	if err != nil || (!hasRemote && !hasPathScan) || (hasPathScan && len(tables) > 0) {
 		insp.Resolved = false
-		insp.HiddenRemoteScans = scans - direct
+		insp.HiddenRemoteScans = scans
+		return
 	}
-	// A direct iceberg_scan('s3://...') call shows up here as a table
-	// function and stays subject to the function allowlist.
+	insp.Tables = append(insp.Tables, tables...)
 	insp.Functions = append(others, funcs...)
+}
+
+// physicalTable performs a point lookup in this transaction. DuckDB's
+// table-description API excludes views and avoids listing attached catalogs.
+func physicalTable(c *duckdb.Conn, name TableName) bool {
+	found := false
+	_ = duckdb.WithNativeConnection(c, func(conn mapping.Connection) error {
+		var desc mapping.TableDescription
+		defer mapping.TableDescriptionDestroy(&desc)
+		found = mapping.TableDescriptionCreateExt(conn, name[0], name[1], name[2], &desc) == mapping.StateSuccess
+		return nil
+	})
+	return found
+}
+
+type catalogRelation struct {
+	name    TableName
+	display [3]string
+	viewSQL string
+}
+
+func (e *Engine) sourceRelation(ctx context.Context, c *duckdb.Conn, parts []string, db, schema string, views bool) (catalogRelation, error) {
+	for _, p := range parts {
+		if p == "" || strings.ContainsRune(p, 0) {
+			return catalogRelation{}, errProtected("cannot verify catalog relation")
+		}
+	}
+	defaultSchema := func(db string) string {
+		if catalog := e.catalogs[foldIdentifier(db)]; e.schemas[catalog] != "" {
+			return e.schemas[catalog]
+		}
+		return "main"
+	}
+	var candidates [][3]string
+	switch len(parts) {
+	case 1:
+		candidates = [][3]string{
+			{db, schema, parts[0]},
+			{db, defaultSchema(db), parts[0]},
+			{"temp", "main", parts[0]},
+		}
+	case 2:
+		if foldIdentifier(parts[0]) == "recurring" {
+			return catalogRelation{}, errProtected("recurring CTE sources are unsupported")
+		}
+		candidates = [][3]string{{db, parts[0], parts[1]}}
+		if catalog := e.catalogs[foldIdentifier(parts[0])]; catalog != "" {
+			candidates = append(candidates, [3]string{catalog, defaultSchema(catalog), parts[1]})
+		}
+	case 3:
+		candidates = [][3]string{{parts[0], parts[1], parts[2]}}
+	default:
+		return catalogRelation{}, errProtected("cannot verify catalog relation")
+	}
+
+	var relation catalogRelation
+	for _, display := range slices.Compact(candidates) {
+		if catalog := e.catalogs[foldIdentifier(display[0])]; catalog != "" {
+			display[0] = catalog
+		}
+		candidate := NewTableName(display[0], display[1], display[2])
+		if physicalTable(c, candidate) {
+			if relation.name != (TableName{}) {
+				return catalogRelation{}, errProtected("ambiguous catalog relation")
+			}
+			relation = catalogRelation{name: candidate, display: display}
+			continue
+		}
+		if !views || e.IsRemote(candidate.String()) {
+			continue
+		}
+		body, found, err := e.lookupLocalView(ctx, c, display[0], candidate[1], candidate[2])
+		if err != nil {
+			return catalogRelation{}, errProtected("cannot verify local view")
+		}
+		if found {
+			if relation.name != (TableName{}) || body == "" {
+				return catalogRelation{}, errProtected("ambiguous catalog relation")
+			}
+			relation = catalogRelation{name: candidate, display: display, viewSQL: body}
+		}
+	}
+	if relation.name == (TableName{}) {
+		return catalogRelation{}, errProtected("relation may be read indirectly or cannot be verified")
+	}
+	return relation, nil
+}
+
+// walkSourceTree visits user or view syntax, never a generated replacement.
+// CTEs bind in declaration order. A recursive name is in scope only in
+// its recursive member; ambiguous references and shadowing are refused.
+func walkSourceTree(n any, ctes []string, visit func(map[string]any, []string) (any, bool, error)) (any, error) {
+	switch v := n.(type) {
+	case []any:
+		for i, child := range v {
+			updated, err := walkSourceTree(child, ctes, visit)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = updated
+		}
+	case map[string]any:
+		if cm, ok := v["cte_map"].(map[string]any); ok {
+			if v["type"] != "SELECT_NODE" && v["type"] != "SET_OPERATION_NODE" && v["type"] != "RECURSIVE_CTE_NODE" {
+				return nil, errProtected("unsupported query node")
+			}
+			entries, _ := cm["map"].([]any)
+			for i, entry := range entries {
+				m, ok := entry.(map[string]any)
+				if !ok {
+					return nil, errProtected("cannot verify CTE declaration")
+				}
+				key, _ := m["key"].(string)
+				key = foldIdentifier(key)
+				if key == "" || slices.Contains(ctes, key) {
+					return nil, errProtected("ambiguous CTE declaration")
+				}
+				if _, err := walkSourceTree(m["value"], ctes, func(n map[string]any, scope []string) (any, bool, error) {
+					if n["type"] == "BASE_TABLE" {
+						parts := tableParts(n)
+						if len(parts) == 1 && !slices.Contains(scope, foldIdentifier(parts[0])) {
+							for _, later := range entries[i:] {
+								decl, _ := later.(map[string]any)
+								name, _ := decl["key"].(string)
+								if foldIdentifier(parts[0]) == foldIdentifier(name) {
+									return nil, true, errProtected("ambiguous CTE reference")
+								}
+							}
+						}
+					}
+					return visit(n, scope)
+				}); err != nil {
+					return nil, err
+				}
+				ctes = append(ctes[:len(ctes):len(ctes)], key)
+			}
+		}
+		if _, relation := v["alias"]; relation && v["class"] == nil {
+			switch v["type"] {
+			case "BASE_TABLE", "EMPTY", "JOIN", "SUBQUERY", "EXPRESSION_LIST", "SHOW_REF", "TABLE_FUNCTION":
+			default:
+				return nil, errProtected("unsupported relation in SELECT")
+			}
+		}
+		replacement, stop, err := visit(v, ctes)
+		if stop || err != nil {
+			return replacement, err
+		}
+		for k, child := range v {
+			if k == "cte_map" {
+				continue
+			}
+			scope := ctes
+			if v["type"] == "RECURSIVE_CTE_NODE" && k == "right" {
+				name, _ := v["cte_name"].(string)
+				if name == "" {
+					return nil, errProtected("cannot verify recursive CTE name")
+				}
+				scope = append(ctes[:len(ctes):len(ctes)], foldIdentifier(name))
+			}
+			updated, err := walkSourceTree(child, scope, visit)
+			if err != nil {
+				return nil, err
+			}
+			v[k] = updated
+		}
+	}
+	return n, nil
+}
+
+func qualifySource(ref map[string]any, name TableName) {
+	ref["catalog_name"], ref["schema_name"], ref["table_name"] = name[0], name[1], name[2]
+	ref["qualified_name"] = map[string]any{"path": []any{name[0], name[1], name[2]}}
 }
 
 // scalar runs a one-value query with a single VARCHAR parameter.
 func scalar(ctx context.Context, c *duckdb.Conn, query, arg string) (string, error) {
-	ds, err := c.Prepare(query)
+	ds, err := prepareSingle(ctx, c, query)
 	if err != nil {
 		return "", err
 	}
@@ -94,7 +296,7 @@ func scalar(ctx context.Context, c *duckdb.Conn, query, arg string) (string, err
 // parseSQL returns the statements of DuckDB's parse tree (json_serialize_sql,
 // which only supports SELECT).
 func parseSQL(ctx context.Context, c *duckdb.Conn, query string) ([]any, error) {
-	raw, err := scalar(ctx, c, "SELECT json_serialize_sql($1::VARCHAR)::VARCHAR", query)
+	raw, err := scalar(ctx, c, "SELECT system.main.json_serialize_sql($1::VARCHAR)::VARCHAR", query)
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +387,7 @@ func (e *Engine) inspectShows(ctx context.Context, c *duckdb.Conn, query string,
 		return 0, nil
 	}
 	var inner []any
+	var arguments map[string]driver.NamedValue
 	var named []string    // SHOW <bare name>, answered by a pragma_show scan
 	directPragmaShow := 0 // pragma_show('...') written as a table function
 	unresolved := false
@@ -247,11 +450,38 @@ func (e *Engine) inspectShows(ctx context.Context, c *duckdb.Conn, query string,
 		}
 	}
 	walk(stmts, false)
+	if len(named) > 0 || len(inner) > 0 {
+		// A metadata reference inside a discarded macro argument is not
+		// evidence that a metadata result in the plan came from that reference.
+		calls := map[functionRef]bool{}
+		_, err := walkSourceTree(stmts, nil, func(node map[string]any, _ []string) (any, bool, error) {
+			return node, false, collectFunction(node, calls)
+		})
+		if err == nil {
+			_, err = e.verifyFunctions(ctx, c, calls, false, 0)
+		}
+		unresolved = unresolved || err != nil
+	}
 	if unresolved {
 		insp.Resolved = false
 	}
-	subs := make([]string, 0, len(inner)+len(named))
+	type subquery struct {
+		sql  string
+		args []driver.NamedValue
+	}
+	subs := make([]subquery, 0, len(inner)+len(named))
+	if len(inner) > 0 && len(args) > 0 {
+		arguments, err = statementArgs(ctx, c, query, args)
+		if err != nil {
+			return 0, err
+		}
+	}
 	for _, node := range inner {
+		subArgs, ok := describeArgs(node, arguments)
+		if !ok {
+			insp.Resolved = false
+			continue
+		}
 		doc, err := json.Marshal(map[string]any{
 			"error":      false,
 			"statements": []any{map[string]any{"node": node, "named_param_map": []any{}}},
@@ -259,22 +489,22 @@ func (e *Engine) inspectShows(ctx context.Context, c *duckdb.Conn, query string,
 		if err != nil {
 			return 0, err
 		}
-		sub, err := scalar(ctx, c, "SELECT json_deserialize_sql($1::JSON)::VARCHAR", string(doc))
+		sub, err := scalar(ctx, c, "SELECT system.main.json_deserialize_sql($1::JSON)::VARCHAR", string(doc))
 		if err != nil {
 			e.log.Debug("json_deserialize_sql failed", "err", err)
 			insp.Resolved = false
 			continue
 		}
-		subs = append(subs, sub)
+		subs = append(subs, subquery{sub, subArgs})
 	}
 	for _, name := range named {
 		// DuckDB describes the table or view of that name, falling back to a
 		// setting when there is none; the SELECT then fails to plan, which
 		// leaves the statement unresolved.
-		subs = append(subs, "SELECT * FROM "+quoteIdent(name))
+		subs = append(subs, subquery{sql: "SELECT * FROM " + quoteIdent(name)})
 	}
 	for _, sub := range subs {
-		si, err := e.inspect(ctx, c, duckdb.STATEMENT_TYPE_SELECT, sub, args, database)
+		si, err := e.inspect(ctx, c, duckdb.STATEMENT_TYPE_SELECT, sub.sql, sub.args, database)
 		if err != nil {
 			return 0, err
 		}
@@ -304,6 +534,69 @@ func (e *Engine) inspectShows(ctx context.Context, c *duckdb.Conn, query string,
 		insp.Functions = slices.DeleteFunc(insp.Functions, func(f string) bool { return f == "pragma_show" })
 	}
 	return len(inner), nil
+}
+
+// statementArgs gives positional values their DuckDB names before an inner
+// query is detached from the statement that originally assigned its ordinals.
+func statementArgs(ctx context.Context, c *duckdb.Conn, query string, args []driver.NamedValue) (map[string]driver.NamedValue, error) {
+	ds, err := prepareSingle(ctx, c, query)
+	if err != nil {
+		return nil, err
+	}
+	defer ds.Close()
+	st := ds.(*duckdb.Stmt)
+	out := make(map[string]driver.NamedValue, st.NumInput())
+	for i := 1; i <= st.NumInput() && i <= len(args); i++ {
+		name, err := st.ParamName(i)
+		if err != nil {
+			return nil, err
+		}
+		for _, arg := range args {
+			if arg.Name == name || (arg.Name == "" && arg.Ordinal == i) {
+				out[foldIdentifier(name)] = arg
+			}
+		}
+	}
+	return out, nil
+}
+
+// describeArgs gives every referenced parameter a name, including numeric
+// ones, so that recompiling the inner query cannot shift its argument values.
+func describeArgs(node any, outer map[string]driver.NamedValue) ([]driver.NamedValue, bool) {
+	args := []driver.NamedValue{}
+	names := map[string]string{}
+	bound := true
+	var walk func(any)
+	walk = func(n any) {
+		switch v := n.(type) {
+		case []any:
+			for _, child := range v {
+				walk(child)
+			}
+		case map[string]any:
+			if v["class"] == "PARAMETER" {
+				id, _ := v["identifier"].(string)
+				key := foldIdentifier(id)
+				arg, ok := outer[key]
+				if !ok {
+					bound = false
+					return
+				}
+				if names[key] == "" {
+					arg.Name = fmt.Sprintf("curral_param_%d", len(args)+1)
+					names[key] = arg.Name
+					args = append(args, arg)
+				}
+				v["identifier"] = names[key]
+				return
+			}
+			for _, child := range v {
+				walk(child)
+			}
+		}
+	}
+	walk(node)
+	return args, bound
 }
 
 // showName returns the table a DuckDB 2.0 SHOW of a bare name describes. Its
@@ -396,6 +689,120 @@ func astSources(ctx context.Context, c *duckdb.Conn, query string) (tables [][]s
 		return nil, nil, errors.New("SHOW of a catalog listing or an unparseable name")
 	}
 	return tables, funcs, nil
+}
+
+// TableName is a catalog, schema and object identity folded the same way
+// DuckDB folds identifiers (ASCII only, including quoted identifiers).
+type TableName [3]string
+
+func foldIdentifier(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, s)
+}
+
+// NewTableName constructs an identity from decoded catalog fields.
+func NewTableName(catalog, schema, name string) TableName {
+	return TableName{foldIdentifier(catalog), foldIdentifier(schema), foldIdentifier(name)}
+}
+
+// ParseTableName accepts SQL-quoted fields and legacy raw fields containing
+// spaces. A dot inside a field must be quoted.
+func ParseTableName(s string) (TableName, error) {
+	name, err := tableDisplayParts(s)
+	if err != nil {
+		return TableName{}, err
+	}
+	return NewTableName(name[0], name[1], name[2]), nil
+}
+
+func tableDisplayParts(s string) ([3]string, error) {
+	var name [3]string
+	bad := func() ([3]string, error) {
+		return [3]string{}, fmt.Errorf("table %q must be catalog.schema.table", s)
+	}
+	rest := s
+	for i := range name {
+		var part string
+		if strings.HasPrefix(rest, `"`) {
+			var b strings.Builder
+			rest = rest[1:]
+			for {
+				before, after, found := strings.Cut(rest, `"`)
+				if !found {
+					return bad()
+				}
+				b.WriteString(before)
+				rest = after
+				if !strings.HasPrefix(rest, `"`) {
+					break
+				}
+				b.WriteByte('"')
+				rest = rest[1:]
+			}
+			part = b.String()
+		} else {
+			end := strings.IndexByte(rest, '.')
+			if end < 0 {
+				end = len(rest)
+			}
+			part, rest = rest[:end], rest[end:]
+			if strings.ContainsRune(part, '"') || strings.TrimSpace(part) == "" {
+				return bad()
+			}
+		}
+		if part == "" || !utf8.ValidString(part) || strings.ContainsRune(part, 0) {
+			return bad()
+		}
+		name[i] = part
+		if i < len(name)-1 {
+			if !strings.HasPrefix(rest, ".") {
+				return bad()
+			}
+			rest = rest[1:]
+		}
+	}
+	if rest != "" {
+		return bad()
+	}
+	return name, nil
+}
+
+func (n TableName) sql() string { return quoteCatalogName(n) }
+
+func quoteCatalogName(n [3]string) string {
+	return quoteIdent(n[0]) + "." + quoteIdent(n[1]) + "." + quoteIdent(n[2])
+}
+
+func (n TableName) String() string { return formatCatalogName(n) }
+
+func formatCatalogName(n [3]string) string {
+	var parts [3]string
+	for i, part := range n {
+		tokens, ok := tokenize(part)
+		// DuckDB's plans quote every name outside [A-Za-z0-9_], accented
+		// ones included: match them, so a target reads like a source.
+		ascii := !strings.ContainsFunc(part, func(r rune) bool { return r >= utf8.RuneSelf || r == '$' })
+		if !ok || !ascii || len(tokens) != 1 || tokens[0].kind != tokWord || tokens[0].text != part {
+			part = quoteIdent(part)
+		}
+		parts[i] = part
+	}
+	return strings.Join(parts[:], ".")
+}
+
+// parsePlanTable requires a complete three-part identity from DuckDB.
+func parsePlanTable(s string) (TableName, error) {
+	tokens, ok := tokenize(s)
+	c := cursor{toks: tokens}
+	parts, valid := c.name()
+	if !ok || !valid || len(parts) != 3 || c.i != len(tokens) || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return TableName{}, fmt.Errorf("cannot resolve table in query plan")
+	}
+	return NewTableName(parts[0], parts[1], parts[2]), nil
 }
 
 // tableParts returns the name of a BASE_TABLE reference as written. Since

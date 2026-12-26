@@ -1,6 +1,7 @@
 package docs
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -8,6 +9,24 @@ import (
 	"testing"
 	"time"
 )
+
+func TestSearchContextStopsRankingWhenCanceled(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Create(sample("orders"), "ana", nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if hits := s.SearchContext(ctx, "orders", Filter{Allow: func(Doc) bool {
+		cancel()
+		return true
+	}}, 5); len(hits) != 0 {
+		t.Fatalf("canceled search returned %d hits", len(hits))
+	}
+}
 
 func TestTokenize(t *testing.T) {
 	for in, want := range map[string]string{

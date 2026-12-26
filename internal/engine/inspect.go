@@ -93,14 +93,13 @@ func (e *Engine) inspect(ctx context.Context, c *duckdb.Conn, typ duckdb.StmtTyp
 	insp := Inspection{StatementType: stmtTypeName(typ), Database: database, Resolved: true}
 
 	if typ == duckdb.STATEMENT_TYPE_EXPLAIN {
-		// EXPLAIN ANALYZE executes the inner statement, so it is authorized as
-		// that statement; plain EXPLAIN only needs read access to its tables.
+		// Both forms require authorization for the inner statement. Keep
+		// plain EXPLAIN SELECT distinct so policy can recognize plan requests.
 		inner, analyze, ok := stripExplain(query)
 		if !ok {
-			insp.Resolved = false
-			return insp, nil
+			return insp, ErrForbidden
 		}
-		ds, err := c.Prepare(inner)
+		ds, err := prepareSingle(ctx, c, inner)
 		if err != nil {
 			return insp, &QueryError{err}
 		}
@@ -109,42 +108,67 @@ func (e *Engine) inspect(ctx context.Context, c *duckdb.Conn, typ duckdb.StmtTyp
 		if err != nil {
 			return insp, &QueryError{err}
 		}
-		if alwaysDenied[innerType] {
+		if alwaysDenied[innerType] || (innerType != duckdb.STATEMENT_TYPE_SELECT && !writes[innerType]) {
 			return insp, ErrForbidden
 		}
 		sub, err := e.inspect(ctx, c, innerType, inner, args, database)
 		if err != nil {
 			return insp, err
 		}
-		if analyze {
-			return sub, nil
+		if !analyze && innerType == duckdb.STATEMENT_TYPE_SELECT {
+			sub.StatementType = insp.StatementType
 		}
-		sub.StatementType = insp.StatementType
-		sub.Targets = []string{}
 		return sub, nil
+	}
+
+	if typ == duckdb.STATEMENT_TYPE_SELECT &&
+		strings.Contains(strings.ToUpper(query), "PRAGMA") {
+		// DuckDB prepares read PRAGMAs as SELECT, but EXPLAIN cannot
+		// plan the original PRAGMA syntax. Keep them unresolved for policy.
+		toks, ok := tokenize(normalizeSQLWhitespace(query))
+		if ok && (&cursor{toks: toks}).accept("PRAGMA") {
+			insp.Tables, insp.Targets, insp.Functions, insp.Databases = []string{}, []string{}, []string{}, []string{}
+			insp.Resolved = false
+			return insp, nil
+		}
+	}
+
+	var targets, reads [][]string
+	if writes[typ] {
+		var verb string
+		var ok bool
+		verb, targets, reads, ok = writeTargets(query)
+		if !ok || !verbMatches(verb, typ) || len(targets) == 0 ||
+			// TODO: Enable COPY TO once DuckDB exposes the exact export input.
+			(typ == duckdb.STATEMENT_TYPE_COPY && len(reads) > 0) {
+			return insp, ErrForbidden
+		}
 	}
 
 	if planned[typ] {
 		tables, funcs, chunks, err := planSources(ctx, c, query, args)
+		if errors.Is(err, ErrForbidden) {
+			return insp, err
+		}
 		if err != nil {
-			// Some statements (PRAGMA, ...) cannot be EXPLAINed. The failure
-			// aborted the request's transaction, so start a fresh one and
-			// leave the decision to the policy.
-			e.log.Debug("explain failed", "err", err)
-			if err := restartTx(ctx, c); err != nil {
-				return insp, err
-			}
+			// A planning failure can abort the transaction. Query must
+			// stop before executing the statement prepared in that snapshot.
+			insp.Tables, insp.Targets, insp.Functions, insp.Databases = []string{}, []string{}, []string{}, []string{}
 			insp.Resolved = false
+			return insp, &QueryError{err}
 		} else {
 			insp.planTables, insp.planFuncs, insp.planned = slices.Clone(tables), slices.Clone(funcs), true
 			insp.Tables = tables
 			insp.Functions = funcs
+			if typ == duckdb.STATEMENT_TYPE_SELECT {
+				e.inspectSequences(ctx, c, query, &insp)
+			}
 			e.resolveCatalogScans(ctx, c, typ, query, database, &insp)
 			describes := 0
 			switch {
 			case typ == duckdb.STATEMENT_TYPE_SELECT && mayShow(query):
 				if describes, err = e.inspectShows(ctx, c, query, args, database, &insp); err != nil {
-					return insp, err
+					return Inspection{StatementType: insp.StatementType, Database: database}, err
 				}
 			case typ != duckdb.STATEMENT_TYPE_SELECT && showKeyword(query):
 				// A write reading DESCRIBE output (INSERT ... FROM (DESCRIBE
@@ -167,13 +191,42 @@ func (e *Engine) inspect(ctx context.Context, c *duckdb.Conn, typ duckdb.StmtTyp
 		insp.Resolved = false
 	}
 	if writes[typ] {
-		verb, targets, reads, ok := writeTargets(query)
-		// The verb the tokenizer found must be the statement DuckDB prepared;
-		// anything else means the two parsers disagree, so fail closed.
-		if !ok || !verbMatches(verb, typ) {
-			insp.Resolved = false
+		var altered [3]string
+		var alteredDisplay string
+		if typ == duckdb.STATEMENT_TYPE_ALTER && len(targets) > 0 {
+			tokens, valid := tokenize(query)
+			cur := cursor{toks: tokens}
+			if valid && cur.accept("ALTER") && cur.accept("TABLE") {
+				relation, err := e.sourceRelation(ctx, c, targets[0], database, e.schemas[database], false)
+				if err != nil {
+					insp.Resolved = false
+				} else {
+					alteredDisplay = e.physicalDisplay(ctx, c, relation.display, insp.Tables)
+					altered, _ = tableDisplayParts(alteredDisplay)
+				}
+			}
 		}
-		for _, t := range targets {
+		for i, t := range targets {
+			if altered != ([3]string{}) {
+				if i == 0 {
+					insp.Targets = append(insp.Targets, alteredDisplay)
+				} else {
+					insp.Targets = append(insp.Targets, e.policyName([3]string{altered[0], altered[1], t[len(t)-1]}))
+				}
+				continue
+			}
+			if len(t) == 2 && t[0] == secretMark {
+				insp.Targets = append(insp.Targets, e.qualify(t, database))
+				continue
+			}
+			parts := e.qualifyParts(t, database)
+			if len(parts) == 3 && parts[2] != schemaMark {
+				name := [3]string{parts[0], parts[1], parts[2]}
+				if !e.IsRemote(formatCatalogName(name)) && physicalTable(c, NewTableName(name[0], name[1], name[2])) {
+					insp.Targets = append(insp.Targets, e.physicalDisplay(ctx, c, name, insp.Tables))
+					continue
+				}
+			}
 			insp.Targets = append(insp.Targets, e.qualify(t, database))
 		}
 		for _, t := range reads {
@@ -189,7 +242,11 @@ func (e *Engine) inspect(ctx context.Context, c *duckdb.Conn, typ duckdb.StmtTyp
 		if strings.HasPrefix(n, "secret:") {
 			continue
 		}
-		dbs = append(dbs, strings.SplitN(n, ".", 2)[0])
+		if table, err := tableDisplayParts(n); err == nil {
+			dbs = append(dbs, table[0])
+		} else {
+			dbs = append(dbs, strings.SplitN(n, ".", 2)[0])
+		}
 	}
 	insp.Databases = uniq(dbs)
 	return insp, nil
@@ -235,13 +292,38 @@ func uniq(s []string) []string {
 
 // qualify turns a 1-3 part name into catalog.schema.name.
 func (e *Engine) qualify(parts []string, database string) string {
-	if parts[0] == secretMark {
+	if len(parts) == 2 && parts[0] == secretMark {
 		return "secret:" + parts[1]
 	}
+	parts = e.qualifyParts(parts, database)
+	if len(parts) != 3 {
+		return strings.Join(parts, ".")
+	}
+	if parts[2] == schemaMark {
+		return strings.Join(parts[:2], ".") + ".*"
+	}
+	// Keep legacy bare Unicode names for unbound local targets. Existing
+	// tables use the plan spelling, including its quotes around these names.
+	if !e.IsRemote(formatCatalogName([3]string(parts))) {
+		raw := strings.Join(parts, ".")
+		if tokens, ok := tokenize(raw); ok && len(tokens) == 5 &&
+			tokens[0].kind == tokWord && tokens[0].text == parts[0] &&
+			tokens[2].kind == tokWord && tokens[2].text == parts[1] &&
+			tokens[4].kind == tokWord && tokens[4].text == parts[2] {
+			return raw
+		}
+	}
+	return e.policyName([3]string(parts))
+}
+
+func (e *Engine) qualifyParts(parts []string, database string) []string {
 	switch len(parts) {
 	case 1:
-		return database + "." + e.schemas[database] + "." + parts[0]
+		return []string{database, e.schemas[database], parts[0]}
 	case 2:
+		if parts[1] == schemaMark {
+			return []string{database, parts[0], schemaMark}
+		}
 		// DuckDB reads x.t as catalog x (its default schema) when x is an
 		// attached catalog, else as schema x of the current catalog; when
 		// both exist it refuses the statement as ambiguous.
@@ -250,15 +332,47 @@ func (e *Engine) qualify(parts []string, database string) string {
 			if sch == "" {
 				sch = "main"
 			}
-			return name + "." + sch + "." + parts[1]
+			return []string{name, sch, parts[1]}
 		}
-		return database + "." + parts[0] + "." + parts[1]
+		return []string{database, parts[0], parts[1]}
 	default:
-		if name, ok := e.catalogs[strings.ToLower(parts[0])]; ok {
-			parts[0] = name
+		if len(parts) > 0 {
+			if name, ok := e.catalogs[strings.ToLower(parts[0])]; ok {
+				parts = slices.Clone(parts)
+				parts[0] = name
+			}
 		}
-		return strings.Join(parts, ".")
 	}
+	return parts
+}
+
+// physicalDisplay takes the spelling of an existing physical target from
+// DuckDB. The input is already fully qualified and confirmed as a table.
+func (e *Engine) physicalDisplay(ctx context.Context, c *duckdb.Conn, name [3]string, reads []string) string {
+	key := NewTableName(name[0], name[1], name[2])
+	for _, table := range reads {
+		if bound, err := ParseTableName(table); err == nil && bound == key {
+			return table
+		}
+	}
+	if !e.IsRemote(formatCatalogName(name)) {
+		tables, _, _, err := planSources(ctx, c, "SELECT * FROM "+quoteCatalogName(name)+" LIMIT 0", nil)
+		if err == nil && len(tables) == 1 {
+			if bound, err := ParseTableName(tables[0]); err == nil && bound == key {
+				return tables[0]
+			}
+		}
+	}
+	return e.policyName(name)
+}
+
+// policyName keeps DuckDB spellings and uses an ASCII-folded spelling for
+// remote schema and table names, which lake scan plans do not expose.
+func (e *Engine) policyName(name [3]string) string {
+	if e.IsRemote(formatCatalogName(name)) {
+		name[1], name[2] = foldIdentifier(name[1]), foldIdentifier(name[2])
+	}
+	return formatCatalogName(name)
 }
 
 type planNode struct {
@@ -281,7 +395,7 @@ var plainLeaves = map[string]bool{
 // Only DESCRIBE/SHOW produce them, whether written in the statement or
 // hidden in a view or table macro.
 func planSources(ctx context.Context, c *duckdb.Conn, query string, args []driver.NamedValue) (tables, funcs []string, chunks int, err error) {
-	ds, err := c.Prepare("EXPLAIN (FORMAT JSON) " + query)
+	ds, err := prepareSingle(ctx, c, "EXPLAIN (FORMAT JSON) "+query)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -308,6 +422,7 @@ func planSources(ctx context.Context, c *duckdb.Conn, query string, args []drive
 		if err := json.Unmarshal([]byte(plan), &roots); err != nil {
 			return nil, nil, 0, err
 		}
+		invalidTable := false
 		var walk func([]planNode)
 		walk = func(ns []planNode) {
 			for _, n := range ns {
@@ -316,7 +431,12 @@ func planSources(ctx context.Context, c *duckdb.Conn, query string, args []drive
 				}
 				switch {
 				case json.Unmarshal(n.ExtraInfo, &info) == nil && info.Table != "":
-					tables = append(tables, info.Table)
+					_, err := parsePlanTable(info.Table)
+					if err != nil {
+						invalidTable = true
+					} else {
+						tables = append(tables, info.Table)
+					}
 				case n.Name == "CHUNK_GET":
 					chunks++
 				case len(n.Children) == 0 && !plainLeaves[n.Name]:
@@ -326,6 +446,29 @@ func planSources(ctx context.Context, c *duckdb.Conn, query string, args []drive
 			}
 		}
 		walk(roots)
+		if invalidTable {
+			return nil, nil, 0, ErrForbidden
+		}
 		return tables, funcs, chunks, nil
 	}
+}
+
+// NamedSources contains only identifiers written in a statement. It is
+// independent of how those identifiers bind or what their views expand to.
+type NamedSources struct {
+	Tables, Targets [][]string
+	Functions       []string
+}
+
+func namedSources(ctx context.Context, c *duckdb.Conn, query string) NamedSources {
+	if inner, _, ok := stripExplain(query); ok {
+		query = inner
+	}
+	if tables, funcs, err := astSources(ctx, c, query); err == nil {
+		return NamedSources{Tables: tables, Functions: uniq(funcs)}
+	}
+	if _, targets, reads, ok := writeTargets(query); ok {
+		return NamedSources{Tables: reads, Targets: targets}
+	}
+	return NamedSources{}
 }

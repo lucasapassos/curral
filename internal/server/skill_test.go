@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +29,99 @@ import (
 	"github.com/lucasapassos/curral/internal/policy"
 	"github.com/lucasapassos/curral/internal/rls"
 )
+
+func TestSkillClientRequestJSON(t *testing.T) {
+	for _, bin := range []string{"sh", "curl"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s not installed", bin)
+		}
+	}
+	scripts, err := filepath.Abs("../../skills/curral/scripts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := []string{
+		"42", "-1.5e2", "false", "null", `"42"`, `"a\"b\\c\u0041"`,
+		`"alpha","beta"`, "42\ntext\n", "a\\\"b", "café\n\x01",
+	}
+	wantParams := []any{
+		float64(42), float64(-150), false, nil, "42", "a\"b\\cA",
+		params[6], params[7], params[8], params[9],
+	}
+	const format = `label "with quotes"`
+	const sql = "SELECT $1\n"
+	want := map[string]any{
+		"sql": sql, "format": format, "params": wantParams, "dry_run": true,
+		"database": "sales", "max_rows": float64(2),
+	}
+	run := func(t *testing.T, env []string, command string, prefix ...string) {
+		t.Helper()
+		home := t.TempDir()
+		body := make(chan []byte, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if filepath.Base(command) == "pwsh" && runtime.GOOS != "windows" {
+				dirs, err := filepath.Glob(filepath.Join(home, "curral-*"))
+				if err != nil || len(dirs) != 1 {
+					t.Errorf("PowerShell temporary directory: %v, %v", dirs, err)
+				} else if info, err := os.Stat(dirs[0]); err != nil {
+					t.Error(err)
+				} else if info.Mode().Perm() != 0o700 {
+					t.Errorf("PowerShell temporary directory permissions: %o", info.Mode().Perm())
+				}
+			}
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			body <- raw
+			w.Write([]byte("{}"))
+		}))
+		defer srv.Close()
+		args := append(prefix, "dry-run", "-f", format, "-d", "sales", "-m", "2")
+		for _, param := range params {
+			args = append(args, "-p", param)
+		}
+		cmd := exec.Command(command, append(args, sql)...)
+		cmd.Env = append([]string{
+			"HOME=" + home, "TMPDIR=" + home, "PATH=" + os.Getenv("PATH"),
+			"CURRAL_URL=" + srv.URL, "CURRAL_TOKEN=test-token",
+		}, env...)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, output)
+		}
+		select {
+		case raw := <-body:
+			var got map[string]any
+			if err := json.Unmarshal(raw, &got); err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("request %q, decoded as %#v (%v), want %#v", raw, got, err, want)
+			}
+		default:
+			t.Fatal("server received no request")
+		}
+	}
+	sh := filepath.Join(scripts, "curral.sh")
+	t.Run("POSIX", func(t *testing.T) { run(t, []string{"POSIXLY_CORRECT=1"}, "sh", sh) })
+	for _, variant := range []string{"mawk", "gawk", "busybox"} {
+		t.Run(variant, func(t *testing.T) {
+			awk, err := exec.LookPath(variant)
+			if err != nil {
+				t.Skipf("%s not installed", variant)
+			}
+			bin := t.TempDir()
+			if err := os.Symlink(awk, filepath.Join(bin, "awk")); err != nil {
+				t.Fatal(err)
+			}
+			run(t, []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}, "sh", sh)
+		})
+	}
+	t.Run("PowerShell", func(t *testing.T) {
+		ps, err := exec.LookPath("pwsh")
+		if err != nil {
+			t.Skip("pwsh not installed")
+		}
+		run(t, nil, ps, "-NoProfile", "-File", filepath.Join(scripts, "curral.ps1"))
+	})
+}
 
 // newAgentServer is a server as an AI agent meets it: the example policy
 // with limits, masks and document writes, a row filter on orders for
@@ -206,7 +302,7 @@ func TestSkillEndpoints(t *testing.T) {
 		{"10.1.2.3:5", "https", false, true},
 		{"10.1.2.3:5", "http", false, false},
 	} {
-		r := httptest.NewRequest("GET", "/skill/scripts/curral.sh", nil)
+		r := httptest.NewRequest("GET", "http://localhost/skill/scripts/curral.sh", nil)
 		r.RemoteAddr = c.remote
 		if c.proto != "" {
 			r.Header.Set("X-Forwarded-Proto", c.proto)
@@ -282,6 +378,91 @@ func jsonString(s string) string {
 // The shell client of the skill against a real server: connection set-up
 // without secrets in the command line, every command, and the exit codes
 // SKILL.md promises.
+func TestSkillClientHTTPOptIn(t *testing.T) {
+	scripts, err := filepath.Abs("../../skills/curral/scripts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("curl stand-in requires POSIX sh")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not installed")
+	}
+	bin := t.TempDir()
+	for _, name := range []string{"curl", "curl.exe"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nprintf 'curl was called\\n' >&2\nexit 7\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, shell := range []string{"sh", "pwsh"} {
+		t.Run(shell, func(t *testing.T) {
+			program := sh
+			args := []string{filepath.Join(scripts, "curral.sh")}
+			if shell == "pwsh" {
+				var err error
+				program, err = exec.LookPath(shell)
+				if err != nil {
+					t.Skip("pwsh not installed")
+				}
+				args = []string{"-NoProfile", "-File", filepath.Join(scripts, "curral.ps1")}
+			}
+			for _, tc := range []struct {
+				name, url, env, file string
+				call, warn           bool
+			}{
+				{name: "HTTPS", url: "https://example.com", call: true},
+				{name: "IPv4 loopback", url: "http://127.0.0.1:8080", call: true},
+				{name: "IPv6 loopback", url: "http://[::1]:8080", call: true},
+				{name: "expanded IPv6 loopback", url: "http://[0:0:0:0:0:0:0:1]:8080", call: true},
+				{name: "localhost", url: "HTTP://LocalHost:8080", call: true},
+				{name: "loopback with user part", url: "http://alice@localhost:8080", call: true},
+				{name: "IPv4 lookalike", url: "http://127.0.0.1.example.com"},
+				{name: "localhost lookalike", url: "http://localhost.example.com"},
+				{name: "localhost user part", url: "http://localhost@example.com"},
+				{name: "IPv4 user part", url: "http://127.0.0.1@example.com"},
+				{name: "environment opt-in", url: "http://example.com", env: "1", call: true, warn: true},
+				{name: "file opt-in", url: "http://example.com", file: "1", call: true, warn: true},
+				{name: "environment invalid", url: "http://example.com", env: "true"},
+				{name: "file invalid", url: "http://example.com", file: "01"},
+				{name: "environment overrides file", url: "http://example.com", env: "0", file: "1"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					home := t.TempDir()
+					config := filepath.Join(home, "credentials")
+					if err := os.WriteFile(config, []byte("CURRAL_URL="+tc.url+"\nCURRAL_ALLOW_HTTP="+tc.file+"\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					cmd := exec.Command(program, append(args, "capabilities")...)
+					cmd.Env = []string{
+						"HOME=" + home, "CURRAL_CONFIG=" + config, "CURRAL_TOKEN=test-token",
+						"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+					}
+					if tc.env != "" {
+						cmd.Env = append(cmd.Env, "CURRAL_ALLOW_HTTP="+tc.env)
+					}
+					output, err := cmd.CombinedOutput()
+					var exit *exec.ExitError
+					wantCode := 2
+					if tc.call {
+						wantCode = 1
+					}
+					if !errors.As(err, &exit) || exit.ExitCode() != wantCode {
+						t.Fatalf("wanted exit %d, got %v: %s", wantCode, err, output)
+					}
+					got := string(output)
+					if strings.Contains(got, "curl was called") != tc.call ||
+						strings.Contains(got, "in cleartext") != tc.warn ||
+						strings.Contains(got, "CURRAL_ALLOW_HTTP=1") == tc.call {
+						t.Fatalf("unexpected output: %s", got)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestSkillShellClient(t *testing.T) {
 	for _, bin := range []string{"sh", "curl"} {
 		if _, err := exec.LookPath(bin); err != nil {
@@ -324,6 +505,37 @@ func TestSkillShellClient(t *testing.T) {
 	check("unconfigured", code, 5, stderr, script+" login")
 	code, _, stderr = run("", []string{"CURRAL_URL=" + ts.URL}, "status")
 	check("url only", code, 5, stderr, "no CURRAL_TOKEN or CURRAL_USER")
+	code, _, stderr = run("", []string{"CURRAL_URL=" + strings.TrimPrefix(ts.URL, "http://"), "CURRAL_TOKEN=test-token"}, "status")
+	check("missing URL scheme", code, 2, stderr, "CURRAL_URL must start with")
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("redirect reached the destination")
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirect.Close()
+	curlHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(curlHome, ".curlrc"), []byte("location\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	redirectEnv := []string{"CURRAL_URL=" + redirect.URL, "CURRAL_TOKEN=test-token", "CURL_HOME=" + curlHome}
+	const redirectMessage = "HTTP 302: server URL redirects"
+	code, _, stderr = run("", redirectEnv, "capabilities")
+	check("redirect", code, 1, stderr, redirectMessage)
+	t.Run("PowerShell redirect", func(t *testing.T) {
+		ps, err := exec.LookPath("pwsh")
+		if err != nil {
+			t.Skip("pwsh not installed")
+		}
+		cmd := exec.Command(ps, "-NoProfile", "-File", filepath.Join(filepath.Dir(script), "curral.ps1"), "capabilities")
+		cmd.Env = append(os.Environ(), redirectEnv...)
+		cmd.Env = append(cmd.Env, "CURRAL_CONFIG="+filepath.Join(home, "missing"), "NO_PROXY=127.0.0.1")
+		output, err := cmd.CombinedOutput()
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !strings.Contains(string(output), redirectMessage) {
+			t.Fatalf("expected a redirect error, got %v: %s", err, output)
+		}
+	})
 	code, _, stderr = run("", nil, "login")
 	check("login needs a terminal", code, 2, stderr, "interactive")
 	code, _, stderr = run("", nil)
@@ -336,7 +548,7 @@ func TestSkillShellClient(t *testing.T) {
 	// status never shows the secret.
 	code, stdout, stderr := run("", analyst, "status")
 	check("status", code, 0, stdout, `"name":"sales"`)
-	if !strings.Contains(stderr, "user analyst (from environment)") || strings.Contains(stderr, "analyst-pw") {
+	if !strings.Contains(stderr, "user analyst (from environment)") || strings.Contains(stderr, "analyst-pw") || strings.Contains(stderr, "remote HTTP") {
 		t.Errorf("status stderr: %q", stderr)
 	}
 	code, _, stderr = run("", []string{"CURRAL_URL=" + ts.URL, "CURRAL_USER=analyst", "CURRAL_PASSWORD=nope"}, "status")

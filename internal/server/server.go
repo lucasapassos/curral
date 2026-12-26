@@ -44,6 +44,9 @@ const (
 	AuditSQLHash     = "hash"
 )
 
+// DefaultAuthMaxPending bounds admitted credential checks and their waiters.
+const DefaultAuthMaxPending = 1024
+
 type Server struct {
 	Engine  *engine.Engine
 	Log     *slog.Logger
@@ -52,11 +55,20 @@ type Server struct {
 
 	Metrics *metrics.Metrics        // nil disables metrics
 	OIDC    auth.TokenAuthenticator // nil disables bearer JWTs
+	// MultipleOIDCIssuers scopes SQL protections and legacy authorship.
+	MultipleOIDCIssuers bool
 
 	// Brute-force protection: failures are counted per client IP and per
 	// claimed user name; nil disables either.
-	IPLimiter   *auth.Limiter
-	UserLimiter *auth.Limiter
+	IPLimiter      *auth.Limiter
+	UserLimiter    *auth.Limiter
+	AuthMaxPending int // zero uses DefaultAuthMaxPending
+	authPending    atomic.Int64
+
+	AuthAuditInterval time.Duration // zero uses DefaultAuthAuditInterval
+	AuthAuditBurst    int           // zero uses DefaultAuthAuditBurst
+	authAudit         authAuditSampler
+
 	// TrustedProxies may set X-Forwarded-For; only then is it used to find
 	// the client address (for limits and audit).
 	TrustedProxies []netip.Prefix
@@ -77,9 +89,9 @@ type Server struct {
 	ServeSkill string
 
 	Docs *docs.Store // semantic documents; nil disables /v1/docs
-	// DocsScope is DocsScopeAll (every authenticated user reads every
-	// document) or DocsScopeSchema (a document about tables is served only
-	// when the caller may read one of them).
+	// DocsScope is DocsScopeAll (every caller with an effective role reads
+	// every document) or DocsScopeSchema (a document about tables is served
+	// only when the caller may read one of them).
 	DocsScope string
 	// DocsValidateNames is DocsNamesOff (tables and schemas are saved as
 	// written), DocsNamesWarn or DocsNamesStrict: writes resolve them to
@@ -104,31 +116,38 @@ type Server struct {
 	// no size, in a build without the agent tag.
 	agentState
 
-	// Swapped atomically on reload; in-flight requests keep the version
-	// they started with.
-	authn      atomic.Pointer[auth.Authenticator]
-	pol        atomic.Pointer[policy.Policy]
-	rowFilters atomic.Pointer[rls.Rules]
+	config                atomic.Pointer[accessConfig]
+	requests              requestDrain
+	nextProtectionWarning atomic.Int64
+	visible               visibleDBs
 }
 
-func (s *Server) SetAuth(a *auth.Authenticator) { s.authn.Store(a) }
+func (s *Server) SetAuth(a *auth.Authenticator) {
+	s.editConfig(func(c *accessConfig) { c.auth = a })
+}
 
 // SweepAuth evicts expired entries from the active password verification cache.
 func (s *Server) SweepAuth() {
-	if a := s.authn.Load(); a != nil {
+	if a := s.currentConfig().auth; a != nil {
 		a.Sweep()
 	}
 }
 
 // SetRowFilters swaps in a validated RLS rule set (nil: none).
-func (s *Server) SetRowFilters(r *rls.Rules) { s.rowFilters.Store(r) }
+func (s *Server) SetRowFilters(rules *rls.Rules) {
+	s.editConfig(func(c *accessConfig) { c.rules = rules })
+}
 
 // protections combines the caller's row filters (RLS file) and column masks
 // (policy) for the tables the statement reads. Tables with neither are
 // left out, so their queries run unchanged.
 func (s *Server) protections(ctx context.Context, pol *policy.Policy, input map[string]any,
-	insp engine.Inspection, p *auth.Principal,
+	insp engine.Inspection, p *auth.Principal, enforcement *map[string]engine.Protection,
 ) (map[string]engine.Protection, error) {
+	if insp.StatementType == "ALTER" {
+		input = maps.Clone(input)
+		input["tables"] = append(slices.Clone(insp.Tables), insp.Targets...)
+	}
 	masks, err := pol.Masks(ctx, input)
 	if err != nil {
 		return nil, err
@@ -137,75 +156,165 @@ func (s *Server) protections(ctx context.Context, pol *policy.Policy, input map[
 	if err != nil {
 		return nil, err
 	}
-	rules := s.rowFilters.Load()
-	// Remote tables (Iceberg) read through a view or macro are invisible to
-	// the rewrite. If this user is filtered or masked on any remote table,
-	// such a statement could read it unprotected: refuse it.
 	if insp.HiddenRemoteScans > 0 {
-		limited := rules.TablesFor(p.Name, p.Roles)
-		for t := range filters {
-			limited = append(limited, t)
-		}
-		for t := range masks {
-			limited = append(limited, t)
-		}
-		for _, t := range limited {
-			if s.Engine.IsRemote(t) {
-				return nil, fmt.Errorf("%w: %s may be read indirectly (view or macro over a lake table); query it directly",
-					errProtection, t)
-			}
+		return nil, fmt.Errorf("%w: cannot verify an indirect catalog read", errProtection)
+	}
+	var beforeFilters map[string]string
+	if p.RolesBeforeCeiling != nil {
+		before := maps.Clone(input)
+		before["roles"] = p.RolesBeforeCeiling
+		beforeFilters, err = pol.RowFilters(ctx, before)
+		if err != nil {
+			return nil, err
 		}
 	}
-	out := map[string]engine.Protection{}
-	for _, t := range insp.Tables {
-		var pr engine.Protection
-		if where, ok := rules.Filter(t, p.Name, p.Roles); ok {
-			pr.Filter = where
+	rules := s.configFor(ctx).rules
+	multiIssuerJWT := s.MultipleOIDCIssuers && p.Method == auth.MethodJWT
+	subject := rls.Subject{Name: p.Name, Issuer: p.Issuer, Roles: p.Roles, MultipleIssuers: multiIssuerJWT}
+	beforeSubject := subject
+	beforeSubject.Roles = p.RolesBeforeCeiling
+
+	filterKeys := make(map[engine.TableName]string, len(filters)+len(beforeFilters))
+	for _, defined := range []map[string]string{filters, beforeFilters} {
+		seen := make(map[engine.TableName]bool, len(defined))
+		for name, predicate := range defined {
+			key, err := engine.ParseTableName(name)
+			if err != nil {
+				return nil, err
+			}
+			if seen[key] {
+				return nil, fmt.Errorf("multiple row filter keys for %s", key)
+			}
+			seen[key] = true
+			if multiIssuerJWT && rls.AmbiguousUserExpression(predicate) {
+				s.warnAmbiguousPolicyProtection("filter", key, "")
+				predicate = "FALSE"
+			}
+			filterKeys[key] = intersectFilters(filterKeys[key], predicate)
 		}
-		for ft, predicate := range filters {
-			if strings.EqualFold(ft, t) {
-				if pr.Filter != "" {
-					pr.Filter = "(" + pr.Filter + ") AND (" + predicate + ")"
-				} else {
-					pr.Filter = predicate
+	}
+	maskKeys := make(map[engine.TableName]map[string]string, len(masks))
+	for name, cols := range masks {
+		key, err := engine.ParseTableName(name)
+		if err != nil {
+			return nil, err
+		}
+		if _, duplicate := maskKeys[key]; duplicate {
+			return nil, fmt.Errorf("multiple mask keys for %s", key)
+		}
+		if multiIssuerJWT {
+			for col, predicate := range cols {
+				if rls.AmbiguousUserExpression(predicate) {
+					s.warnAmbiguousPolicyProtection("mask", key, col)
+					// Retain the column's type, like the null mask preset.
+					cols[col] = `CASE WHEN false THEN "` + strings.ReplaceAll(col, `"`, `""`) + `" END`
 				}
 			}
 		}
-		for mt, cols := range masks {
-			if strings.EqualFold(mt, t) {
-				pr.Masks = cols
-			}
+		maskKeys[key] = cols
+	}
+
+	protectionFor := func(key engine.TableName) engine.Protection {
+		filter, _ := rules.Filter(key.String(), subject)
+		if p.RolesBeforeCeiling != nil {
+			before, _ := rules.Filter(key.String(), beforeSubject)
+			filter = intersectFilters(filter, before)
 		}
-		if pr.Filter != "" || len(pr.Masks) > 0 {
-			out[t] = pr
+		return engine.Protection{Filter: intersectFilters(filter, filterKeys[key]), Masks: maskKeys[key], Isolate: rules.Isolate(key)}
+	}
+	protectedTables := func() []string {
+		names := rules.TablesFor(subject)
+		if p.RolesBeforeCeiling != nil {
+			names = append(names, rules.TablesFor(beforeSubject)...)
+		}
+		return names
+	}
+	out := map[string]engine.Protection{}
+	add := func(to map[string]engine.Protection, name string, key engine.TableName) {
+		if pr := protectionFor(key); pr.Filter != "" || len(pr.Masks) > 0 {
+			to[name] = pr
+		}
+	}
+	for _, name := range insp.Targets {
+		if key, err := engine.ParseTableName(name); err == nil && rules.Unavailable(key) {
+			return nil, fmt.Errorf("%w: row filters unavailable for %s", errProtection, key)
+		}
+	}
+	names := insp.Tables
+	if insp.StatementType == "ALTER" {
+		if !insp.Resolved && (len(protectedTables()) > 0 || len(filterKeys) > 0 || len(maskKeys) > 0) {
+			return nil, fmt.Errorf("%w: cannot verify ALTER targets", errProtection)
+		}
+		names = append(slices.Clone(names), insp.Targets...)
+	}
+	for _, name := range names {
+		if key, err := engine.ParseTableName(name); err == nil {
+			if rules.Unavailable(key) {
+				return nil, fmt.Errorf("%w: row filters unavailable for %s", errProtection, key)
+			}
+			add(out, name, key)
+		}
+	}
+	if enforcement != nil {
+		*enforcement = out
+		// A view name and an unused branch can be absent from the plan.
+		// Keep the full set available to the syntax verifier during SELECT.
+		if insp.StatementType == "SELECT" {
+			*enforcement = map[string]engine.Protection{}
+			for _, name := range protectedTables() {
+				key, err := engine.ParseTableName(name)
+				if err != nil {
+					return nil, err
+				}
+				add(*enforcement, key.String(), key)
+			}
+			for key := range filterKeys {
+				add(*enforcement, key.String(), key)
+			}
+			for key := range maskKeys {
+				add(*enforcement, key.String(), key)
+			}
 		}
 	}
 	return out, nil
 }
-func (s *Server) SetPolicy(p *policy.Policy) { s.pol.Store(p) }
-func (s *Server) Policy() *policy.Policy     { return s.pol.Load() }
+
+// Limit these warnings across the server without tracking policy-generated
+// table and column names in memory.
+func (s *Server) warnAmbiguousPolicyProtection(kind string, table engine.TableName, column string) {
+	now := time.Now()
+	next := s.nextProtectionWarning.Load()
+	if s.Log != nil && now.UnixNano() >= next && s.nextProtectionWarning.CompareAndSwap(next, now.Add(time.Minute).UnixNano()) {
+		s.Log.Warn("policy protection uses an ambiguous session user; compare curral_issuer with the ACL issuer as well as curral_user with the ACL user",
+			"kind", kind, "table", table.String(), "column", column)
+	}
+}
+
+func intersectFilters(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "" || a == b:
+		return a
+	default:
+		return "(" + a + ") AND (" + b + ")"
+	}
+}
+
+// RowFilters returns the rules in force.
+func (s *Server) RowFilters() *rls.Rules { return s.currentConfig().rules }
+
+func (s *Server) SetPolicy(p *policy.Policy) {
+	s.editConfig(func(c *accessConfig) { c.policy = p })
+}
+
+func (s *Server) Policy() *policy.Policy { return s.currentConfig().policy }
 
 // Reload swaps in new users and policy (validated by the caller) and records
 // the change in the audit log. A non-nil err reports a failed reload attempt;
 // the previous configuration stays in effect.
 func (s *Server) Reload(a *auth.Authenticator, p *policy.Policy, err error) {
-	ev := &audit.Event{TS: time.Now().UTC(), Event: "config_reload", Version: s.Version}
-	if err != nil {
-		ev.Decision, ev.Error = "error", oneLine(err.Error())
-		ev.PolicySHA256 = s.Policy().SHA256
-		s.Log.Error("reload failed; keeping previous users and policy", "err", err)
-		s.Metrics.Reload("error")
-	} else {
-		old := s.Policy().SHA256
-		s.SetAuth(a)
-		s.SetPolicy(p)
-		ev.Decision, ev.PolicySHA256 = "allow", p.SHA256
-		s.Log.Info("users and policy reloaded", "policy_sha256", p.SHA256, "policy_changed", old != p.SHA256)
-		s.Metrics.Reload("ok")
-	}
-	if s.Audit != nil {
-		s.Audit.Record(ev)
-	}
+	s.ReloadConfig(a, p, s.currentConfig().rules, err)
 }
 
 // errProtection means row filters or masks could not be guaranteed.
@@ -226,7 +335,7 @@ func (s *Server) Handler() http.Handler {
 	if s.MCPEnabled {
 		s.mcpRoute(mux)
 	}
-	return withRequestID(withCompression(mux))
+	return s.trackHTTP(withRequestID(s.browserRequests(withCompression(mux))))
 }
 
 // apiRoutes are the authenticated API, served by both the public listener
@@ -258,7 +367,9 @@ func (s *Server) mcpRoute(mux *http.ServeMux) {
 // execution-context delegation inside the dispatched /v1/* handler.
 func (s *Server) requireLogin(next http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p, blockedFor, blocked := s.login(s.httpCaller(r), r.Header.Get("Authorization"), nil)
+		c := s.httpCaller(r)
+		c.ctx = s.pinConfig(c.ctx)
+		p, blockedFor, blocked := s.login(c, r.Header.Get("Authorization"), nil)
 		switch {
 		case blocked:
 			w.Header().Set("Retry-After", strconv.Itoa(int(blockedFor.Seconds())+1))
@@ -270,6 +381,8 @@ func (s *Server) requireLogin(next http.Handler) http.HandlerFunc {
 			}
 			writeError(w, http.StatusUnauthorized, "invalid credentials")
 		default:
+			// Tool requests authenticate against the current snapshot after
+			// MCP has decoded its envelope, including bodyless tool requests.
 			next.ServeHTTP(w, r)
 		}
 	}
@@ -305,6 +418,7 @@ func (s *Server) authed(h handler) http.HandlerFunc { return s.authedOn(surfaceR
 
 func (s *Server) authedOn(on surface, h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(s.pinConfig(r.Context()))
 		p, blockedFor, blocked := s.login(s.httpCaller(r), r.Header.Get("Authorization"), nil)
 		switch {
 		case blocked:
@@ -317,7 +431,7 @@ func (s *Server) authedOn(on surface, h handler) http.HandlerFunc {
 			}
 			writeError(w, http.StatusUnauthorized, "invalid credentials")
 		default:
-			effective, err := s.executionPrincipal(p, r.Header.Values(executionContextHeader), r.Header.Values(callerContextHeader), on)
+			effective, err := s.executionPrincipal(r.Context(), p, r.Header.Values(executionContextHeader), r.Header.Values(callerContextHeader), on)
 			if err != nil {
 				s.delegationDenied(s.httpCaller(r), p)
 				writeError(w, http.StatusForbidden, "execution identity refused")
@@ -349,54 +463,98 @@ func (s *Server) login(c caller, header string, sessions *auth.Sessions) (p *aut
 	if p, ok := s.agentLogin(c, header); ok {
 		return p, 0, false
 	}
-	claimed, _, _ := parseBasic(header)
-	if left, scope, ok := s.blocked(c.addr, claimed); ok {
-		s.Metrics.AuthBlocked(scope)
-		if s.Audit != nil {
-			ev := s.event(c, "auth_blocked", nil)
-			ev.User, ev.Error = claimed, scope+" locked out"
-			ev.Decision, ev.DecidedBy, ev.Status = "deny", "auth", http.StatusTooManyRequests
-			s.Audit.Record(ev)
-		}
-		return nil, left, true
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	p, method, user, reason := s.authenticate(header, sessions)
-	if p == nil {
-		s.Log.Info("auth failed", "method", method, "user", user, "reason", reason,
-			"client", c.addr, "request_id", c.requestID)
-		s.Metrics.AuthFailure(method)
-		s.recordFailure(c.addr, user)
-		if s.Audit != nil {
-			ev := s.event(c, "auth_failure", nil)
-			ev.User, ev.AuthMethod, ev.Error = user, method, reason
-			ev.Decision, ev.DecidedBy, ev.Status = "deny", "auth", http.StatusUnauthorized
-			s.Audit.Record(ev)
+	claimed, _, _ := parseBasic(header)
+	maxPending := s.AuthMaxPending
+	if maxPending == 0 {
+		maxPending = DefaultAuthMaxPending
+	}
+	n := s.authPending.Add(1)
+	defer s.authPending.Add(-1)
+	if n > int64(maxPending) {
+		return s.refuseLogin(c, claimed, "queue", time.Second)
+	}
+
+	userKey := strings.ToLower(claimed)
+	if len(userKey) > 256 {
+		sum := sha256.Sum256([]byte(userKey))
+		userKey = "\x00" + hex.EncodeToString(sum[:])
+	}
+	ipKey := clientLimitKey(c.addr)
+	var ipAttempt, userAttempt *auth.Attempt
+	for ctx.Err() == nil {
+		var wait <-chan struct{}
+		var left time.Duration
+		ipAttempt, wait, left = s.IPLimiter.Reserve(ipKey)
+		if left > 0 {
+			return s.refuseLogin(c, claimed, "ip", left)
 		}
+		if wait == nil {
+			userAttempt, wait, left = s.UserLimiter.Reserve(userKey)
+			if wait == nil && left == 0 {
+				break
+			}
+			ipAttempt.Settle(false)
+			ipAttempt = nil
+			if left > 0 {
+				return s.refuseLogin(c, claimed, "user", left)
+			}
+		} else if left, ok := s.UserLimiter.Blocked(userKey); ok {
+			return s.refuseLogin(c, claimed, "user", left)
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+		}
+	}
+	failed := false
+	defer func() {
+		if userAttempt.Settle(failed) {
+			s.Metrics.AuthLockout("user")
+			s.Log.Warn("user locked out after repeated authentication failures", "user", audit.LimitText(claimed))
+		}
+		if ipAttempt.Settle(failed) {
+			s.Metrics.AuthLockout("ip")
+			s.Log.Warn("client locked out after repeated authentication failures", "client", c.addr)
+		}
+	}()
+	var scope string
+	allow := func() bool {
+		if left, ok := s.IPLimiter.Blocked(ipKey); ok {
+			blockedFor, scope = left, "ip"
+		} else if left, ok := s.UserLimiter.Blocked(userKey); ok {
+			blockedFor, scope = left, "user"
+		}
+		return scope == ""
+	}
+	if ctx.Err() != nil {
+		return nil, 0, false
+	}
+	if !allow() {
+		return s.refuseLogin(c, claimed, scope, blockedFor)
+	}
+	p, method, user, reason := s.authenticate(ctx, header, sessions, allow)
+	if scope != "" {
+		return s.refuseLogin(c, claimed, scope, blockedFor)
+	}
+	if p == nil && reason != "" {
+		failed = method != "none"
+		s.loginFailure(c, method, user, reason)
 	}
 	return p, 0, false
 }
 
-func (s *Server) blocked(ip, user string) (time.Duration, string, bool) {
-	if left, ok := s.IPLimiter.Blocked(ip); ok {
-		return left, "ip", true
+func (s *Server) refuseLogin(c caller, user, scope string, left time.Duration) (*auth.Principal, time.Duration, bool) {
+	s.Metrics.AuthBlocked(scope)
+	reason := scope + " locked out"
+	if scope == "queue" {
+		reason = "authentication queue is full"
 	}
-	if user != "" {
-		if left, ok := s.UserLimiter.Blocked(strings.ToLower(user)); ok {
-			return left, "user", true
-		}
-	}
-	return 0, "", false
-}
-
-func (s *Server) recordFailure(ip, user string) {
-	if s.IPLimiter.Fail(ip) {
-		s.Metrics.AuthLockout("ip")
-		s.Log.Warn("client locked out after repeated authentication failures", "client", ip)
-	}
-	if user != "" && s.UserLimiter.Fail(strings.ToLower(user)) {
-		s.Metrics.AuthLockout("user")
-		s.Log.Warn("user locked out after repeated authentication failures", "user", user)
-	}
+	s.recordLogin(c, "auth_blocked", "", user, reason, http.StatusTooManyRequests)
+	return nil, left, true
 }
 
 // clientIP is the peer address, or, when the peer is a trusted proxy, the
@@ -445,7 +603,7 @@ func (s *Server) trusted(a netip.Addr) bool {
 // (when given) for a Basic login made earlier, any other Bearer for OIDC
 // JWTs. On failure it returns the attempted method, the claimed user (if
 // any) and a reason for the logs; the client only ever sees 401.
-func (s *Server) authenticate(h string, sessions *auth.Sessions) (p *auth.Principal, method, user, reason string) {
+func (s *Server) authenticate(ctx context.Context, h string, sessions *auth.Sessions, allow func() bool) (p *auth.Principal, method, user, reason string) {
 	scheme, cred, _ := strings.Cut(h, " ")
 	cred = strings.TrimSpace(cred)
 	if method, reason, ok := agentTokenElsewhere(scheme, cred); ok {
@@ -459,17 +617,21 @@ func (s *Server) authenticate(h string, sessions *auth.Sessions) (p *auth.Princi
 		if !ok {
 			return nil, auth.MethodBasic, "", "malformed basic credentials"
 		}
-		if p = s.authn.Load().Authenticate(user, pass); p == nil {
+		p, checked := s.configFor(ctx).auth.AuthenticateContext(ctx, user, pass, allow)
+		if !checked {
+			return nil, auth.MethodBasic, user, ""
+		}
+		if p == nil {
 			return nil, auth.MethodBasic, user, "wrong user or password"
 		}
 		return p, auth.MethodBasic, user, ""
 	case strings.EqualFold(scheme, "Bearer") && sessions != nil && strings.HasPrefix(cred, auth.SessionPrefix):
-		if p = sessions.Check(s.authn.Load(), cred); p == nil {
+		if p = sessions.Check(s.configFor(ctx).auth, cred); p == nil {
 			return nil, auth.MethodBasic, "", "invalid or expired session token"
 		}
 		return p, auth.MethodBasic, p.Name, ""
 	case strings.EqualFold(scheme, "Bearer") && strings.HasPrefix(cred, auth.APIKeyPrefix):
-		if p = s.authn.Load().AuthenticateAPIKey(cred); p == nil {
+		if p = s.configFor(ctx).auth.AuthenticateAPIKey(cred); p == nil {
 			return nil, auth.MethodAPIKey, "", "unknown or expired api key"
 		}
 		return p, auth.MethodAPIKey, p.Name, ""
@@ -483,7 +645,7 @@ func (s *Server) authenticate(h string, sessions *auth.Sessions) (p *auth.Princi
 		}
 		// Roles from the users file's identities (reloadable) join the
 		// token's own roles, e.g. for providers like Google that send none.
-		return s.authn.Load().MapIdentity(p), auth.MethodJWT, p.Name, ""
+		return s.configFor(ctx).auth.MapIdentity(p), auth.MethodJWT, p.Name, ""
 	}
 	return nil, "unknown", "", "unsupported authorization scheme"
 }
@@ -510,13 +672,14 @@ type caller struct {
 	// agentCaller is empty without the agent build tag. First, since a
 	// zero-size last field would be padded.
 	agentCaller
+	ctx          context.Context
 	requestID    string
 	addr         string // client address, resolved through trusted proxies
 	forwardedFor string // X-Forwarded-For as received
 }
 
 func (s *Server) httpCaller(r *http.Request) caller {
-	return caller{requestID: requestID(r), addr: s.clientIP(r), forwardedFor: r.Header.Get("X-Forwarded-For"),
+	return caller{ctx: r.Context(), requestID: requestID(r), addr: s.clientIP(r), forwardedFor: r.Header.Get("X-Forwarded-For"),
 		agentCaller: agentCallerOf(r)}
 }
 
@@ -533,11 +696,11 @@ func (s *Server) event(c caller, kind string, p *auth.Principal) *audit.Event {
 		ForwardedFor: c.forwardedFor,
 		Version:      s.Version,
 	}
-	if pol := s.Policy(); pol != nil {
+	if pol := s.policyFor(c.ctx); pol != nil {
 		ev.PolicySHA256 = pol.SHA256
 	}
 	if p != nil {
-		ev.User, ev.Roles, ev.AuthMethod = p.Name, p.Roles, p.Method
+		ev.User, ev.Roles, ev.AuthMethod, ev.Issuer = p.Name, p.Roles, p.Method, p.Issuer
 		ev.Actor = p.Actor
 		if p.Identity != nil {
 			ev.Identity = p.Identity.Fields
@@ -621,11 +784,15 @@ func (s *startOnWrite) Write(b []byte) (int, error) {
 }
 
 type countingWriter struct {
-	w io.Writer
-	n int64
+	w   io.Writer
+	n   int64
+	err error
 }
 
 func (c *countingWriter) Write(b []byte) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	}
 	n, err := c.w.Write(b)
 	c.n += int64(n)
 	return n, err
@@ -656,6 +823,11 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request, p *auth.Principal
 		reject(http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
+	r, p = s.refreshHTTPPrincipal(w, r, p, surfaceRead)
+	if p == nil {
+		return
+	}
+	ev = s.newEvent(r, "query", p)
 	s.setSQL(ev, req.SQL)
 	ev.ParamsCount = len(req.Params)
 	ev.Database = req.Database
@@ -709,10 +881,21 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request, p *auth.Principal
 		rows: func(insp engine.Inspection, maxRows int64, cols []engine.Column, rs engine.Rows) (int64, int64, error) {
 			startStream(insp, maxRows)
 			rc := http.NewResponseController(w)
+			flush := func() {
+				if bytes.err == nil {
+					if err := rc.Flush(); !errors.Is(err, http.ErrNotSupported) {
+						bytes.err = err
+					}
+				}
+			}
 			n, err := encode.Write(&bytes, format, cols, rs, encode.Options{
 				MaxRows: maxRows,
-				Flush:   func() { _ = rc.Flush() },
+				Flush:   flush,
 			})
+			if err == nil {
+				flush()
+				err = bytes.err
+			}
 			trailers(n, err)
 			return n, bytes.n, err
 		},
@@ -733,6 +916,11 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request, p *auth.Principal
 				n, err = writeIPC(out, rr, maxRows)
 			}
 			if started {
+				if err == nil {
+					if flushErr := http.NewResponseController(w).Flush(); !errors.Is(flushErr, http.ErrNotSupported) {
+						err = flushErr
+					}
+				}
 				trailers(n, err)
 			}
 			return n, bytes.n, err
@@ -775,24 +963,26 @@ type resultSink struct {
 
 // queryCall is one statement to run for an authenticated caller.
 type queryCall struct {
-	sql      string
-	params   []any
-	database string
-	maxRows  int64  // the request's own row limit (0 = none); it only lowers the others
-	dryRun   bool   // inspect and decide, never execute
-	format   string // for the log line
+	sql       string
+	params    []any
+	database  string
+	maxRows   int64  // the request's own row limit (0 = none); it only lowers the others
+	dryRun    bool   // inspect and decide, never execute
+	quotaHeld bool   // internal document validation runs under the write's existing quota
+	format    string // for the log line
 	// describe, when set, stops the statement right before it would run
 	// and receives its description (engine.Request.Describe). Descriptions
 	// are logged and audited but kept out of the query metrics.
-	describe   func(engine.Description) error
-	cachedInsp *engine.Inspection
-	sink       resultSink
+	describe func(engine.Description) error
+	sink     resultSink
 }
 
 // queryRun is how a statement ended, for the transport to answer with.
 type queryRun struct {
 	err     error
-	status  int // HTTP status, also in the audit event and metrics (unset for dry runs)
+	status  int    // HTTP status, also in the audit event and metrics (unset for dry runs)
+	refusal string // safe client message when the audit diagnostic contains catalog detail
+	dryInsp engine.Inspection
 	insp    engine.Inspection
 	limits  policy.Limits
 	maxRows int64 // effective row limit
@@ -808,7 +998,23 @@ func (r *queryRun) publicError() string {
 	if r.policyE != nil {
 		return "policy evaluation failed"
 	}
+	if r.refusal != "" {
+		return r.refusal
+	}
 	return engine.PublicError(r.err)
+}
+
+// recordUnfinished is deferred by requests that reserve room in the audit
+// log. Every normal return has written its event by then, so one still pending
+// means a panic is unwinding: the request may have run, so it is recorded, and
+// its slot does not stay taken.
+func recordUnfinished(r *audit.Reservation, ev *audit.Event) {
+	if !r.Pending() {
+		return
+	}
+	ev.Decision, ev.DecidedBy, ev.Status = "error", "engine", http.StatusInternalServerError
+	ev.Error = "internal error before the request finished"
+	r.Write(ev)
 }
 
 // runQuery inspects, authorizes and executes one statement for p, sending
@@ -816,9 +1022,10 @@ func (r *queryRun) publicError() string {
 // event ev (dry runs are left to finishDryRun). Nothing executes without
 // the policy's approval and, with an audit log, room to record it.
 func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Event, q queryCall) queryRun {
+	ctx = s.pinConfig(ctx)
 	start := time.Now()
 	// One policy version for the whole request, recorded in its audit event.
-	pol := s.Policy()
+	pol := s.policyFor(ctx)
 	ev.PolicySHA256 = pol.SHA256
 
 	var (
@@ -842,13 +1049,14 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 			s.groups.release(heldActorGroup)
 		}
 	}()
+	defer func() { recordUnfinished(reservation, ev) }()
 	throttle := func(group string, limit int64) queryRun {
 		err := fmt.Errorf("%w (limit %d for %s)", errConcurrency, limit, group)
 		run.err = err
 		run.status = http.StatusTooManyRequests
 		total := time.Since(start)
 		logAttrs := []any{
-			"request_id", ev.RequestID, "user", p.Name, "status", run.status,
+			"request_id", ev.RequestID, "user", p.Name, "issuer", p.Issuer, "status", run.status,
 			"format", q.format, "duration", total, "err", err,
 		}
 		if ev.Actor != "" {
@@ -865,25 +1073,26 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		}
 		s.Log.Info(ev.Event, logAttrs...)
 		s.Metrics.Throttled()
-		if q.describe == nil {
+		if q.describe == nil && !q.dryRun {
 			s.Metrics.ObserveQuery(metrics.Query{
 				Status: strconv.Itoa(run.status), Decision: "error", DecidedBy: "concurrency",
 				Roles: p.Roles, Stages: map[string]time.Duration{metrics.StageTotal: total},
 			})
 		}
-		if s.Audit != nil {
+		if s.Audit != nil && !q.dryRun {
 			ev.Status, ev.Decision, ev.DecidedBy, ev.Error = run.status, "error", "concurrency", oneLine(err.Error())
 			ev.TimingMS = map[string]float64{"total": ms(total)}
 			s.Audit.Record(ev)
 		}
 		return run
 	}
+	userLabel := "user:" + p.Name
 	// Enforce actor (delegating key) and per-user/per-key concurrency quotas
 	// before entering the global DuckDB queue, so a burst from one user or
 	// agent fanning out across subjects cannot saturate global slots or EXPLAIN
 	// workers. If the policy later sets a different limit or concurrency_group,
 	// authorize reconciles heldGroup while heldActorGroup stays as the outer cap.
-	if !q.dryRun {
+	if !q.quotaHeld {
 		if p.Actor != "" {
 			if actorLimit := minLimit(s.MaxConcurrencyPerActor, p.ActorMaxConcurrency); actorLimit > 0 {
 				actorGroup := "actor:" + p.Actor
@@ -893,20 +1102,31 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 				heldActorGroup = actorGroup
 			}
 		}
-		userLimit := s.MaxConcurrencyPerUser
-		if p.Actor == "" && p.ActorMaxConcurrency > 0 {
-			userLimit = minLimit(userLimit, p.ActorMaxConcurrency)
-		}
-		if userLimit > 0 {
-			group := "user:" + p.Name
-			if !s.groups.tryAcquire(group, userLimit) {
-				return throttle(group, userLimit)
+		limits, err := admissionLimits(ctx, pol, p, false)
+		if err != nil {
+			run.err, run.policyE = err, err
+			run.status = http.StatusInternalServerError
+			s.Log.Error("query admission limits failed", "request_id", ev.RequestID, "err", err)
+			if s.Audit != nil && !q.dryRun {
+				ev.Status, ev.Decision, ev.DecidedBy, ev.Error = run.status, "error", "policy", oneLine(err.Error())
+				s.Audit.Record(ev)
 			}
-			heldGroup, heldLimit = group, userLimit
+			return run
+		}
+		if max := s.concurrencyLimit(p, limits); max > 0 {
+			group, label := userGroup(p), userLabel
+			if limits.ConcurrencyGroup != "" && !delegated(p) {
+				group, label = policyGroup(limits.ConcurrencyGroup), limits.ConcurrencyGroup
+			}
+			if !s.groups.tryAcquire(group, max) {
+				return throttle(label, max)
+			}
+			heldGroup, heldLimit = group, max
 		}
 	}
 	// The strictest of the server's, the role's and the request's limits.
 	rowLimit := func() int64 { return minLimit(minLimit(s.MaxRows, run.limits.MaxRows), q.maxRows) }
+	var enforcement map[string]engine.Protection
 	authorize := func(ctx context.Context, i engine.Inspection) error {
 		run.insp = i
 		run.policyCalled = true
@@ -924,7 +1144,7 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 			// Lake scans behind views/macros, whose tables are unknown.
 			"hidden_remote_scans": i.HiddenRemoteScans,
 		}
-		policyIdentity(input, p)
+		queryPolicyIdentity(input, p)
 		if delegated(p) && i.StatementType != "SELECT" {
 			return engine.ErrForbidden
 		}
@@ -937,7 +1157,7 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 			if err == nil {
 				// Row filters and masks, like limits, are part of the
 				// decision: failing to compute them refuses the request.
-				run.protect, err = s.protections(ctx, pol, input, i, p)
+				run.protect, err = s.protections(ctx, pol, input, i, p, &enforcement)
 				if errors.Is(err, engine.ErrForbidden) {
 					protectionDenied = true
 					return err
@@ -948,38 +1168,28 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 			run.policyE = err
 			return err
 		}
-		if q.dryRun {
-			run.allowed = ok
-			return engine.ErrDryRun
-		}
 		if !ok {
 			return engine.ErrForbidden
 		}
 		run.allowed = true
-		// Fair share: a caller over its concurrency is refused right away.
-		if max := run.limits.MaxConcurrency; max > 0 || s.MaxConcurrencyPerUser > 0 || (p.Actor == "" && p.ActorMaxConcurrency > 0) {
-			if max == 0 {
-				max = s.MaxConcurrencyPerUser
-			}
-			if p.Actor == "" && p.ActorMaxConcurrency > 0 {
-				max = minLimit(max, p.ActorMaxConcurrency)
-			}
-			group := run.limits.ConcurrencyGroup
-			if group == "" {
-				group = "user:" + p.Name
+		// Reconcile with the limits of the resolved statement.
+		if max := s.concurrencyLimit(p, run.limits); !q.quotaHeld && max > 0 {
+			group, label := userGroup(p), userLabel
+			if run.limits.ConcurrencyGroup != "" {
+				group, label = policyGroup(run.limits.ConcurrencyGroup), run.limits.ConcurrencyGroup
 			}
 			switch {
 			case heldGroup == "":
 				if !s.groups.tryAcquire(group, max) {
 					throttled = true
-					return fmt.Errorf("%w (limit %d for %s)", errConcurrency, max, group)
+					return fmt.Errorf("%w (limit %d for %s)", errConcurrency, max, label)
 				}
 				heldGroup, heldLimit = group, max
 			case heldGroup == group:
 				if max < heldLimit && !s.groups.withinLimit(group, max) {
 					heldGroup = ""
 					throttled = true
-					return fmt.Errorf("%w (limit %d for %s)", errConcurrency, max, group)
+					return fmt.Errorf("%w (limit %d for %s)", errConcurrency, max, label)
 				}
 				heldLimit = max
 			default:
@@ -987,10 +1197,13 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 				heldGroup = ""
 				if !s.groups.tryAcquire(group, max) {
 					throttled = true
-					return fmt.Errorf("%w (limit %d for %s)", errConcurrency, max, group)
+					return fmt.Errorf("%w (limit %d for %s)", errConcurrency, max, label)
 				}
 				heldGroup, heldLimit = group, max
 			}
+		}
+		if q.dryRun {
+			return engine.ErrDryRun
 		}
 		// Fail closed: nothing executes without room to record it.
 		if s.Audit != nil {
@@ -1015,14 +1228,42 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		}
 	}
 
-	err := s.Engine.Query(ctx, engine.Request{
-		EmitArrow: emitArrow, Describe: q.describe, CachedInspection: q.cachedInsp,
-		SQL: q.sql, Params: q.params, Database: q.database, Timing: &timing, ExecTimeout: &execTimeout,
-		Protect: &run.protect, User: p.Name, Roles: p.Roles, IdentityJSON: identityJSON(p.Identity),
-		MaskSalt: s.MaskSalt,
-	}, authorize, emit)
+	sqlRoles := p.Roles
+	if p.RolesBeforeCeiling != nil {
+		// SQL predicates retain the same role context as before the ceiling.
+		sqlRoles = p.RolesBeforeCeiling
+	}
+	var dryRunNames *engine.NamedSources
+	if q.dryRun && !q.quotaHeld {
+		dryRunNames = &engine.NamedSources{}
+	}
+	err := func() error {
+		if q.database != "" {
+			err := s.checkQueryDatabase(ctx, pol, p, q.database)
+			if err != nil {
+				if errors.Is(err, engine.ErrForbidden) {
+					run.refusal = "database unavailable; list databases to see available names"
+				} else {
+					run.refusal = "could not check database availability"
+				}
+				return err
+			}
+		}
+		return s.Engine.Query(ctx, engine.Request{
+			EmitArrow: emitArrow, Describe: q.describe,
+			SQL: q.sql, Params: q.params, Database: q.database, Timing: &timing, ExecTimeout: &execTimeout,
+			Protect: &enforcement, User: p.Name, Issuer: p.Issuer, Roles: sqlRoles, IdentityJSON: identityJSON(p.Identity),
+			MaskSalt: s.MaskSalt, DryRunNames: dryRunNames,
+		}, authorize, emit)
+	}()
 	run.err, run.maxRows = err, rowLimit()
 	if q.dryRun {
+		if dryRunNames != nil {
+			run.dryInsp = s.dryRunInspection(ctx, pol, p, q.database, run, *dryRunNames)
+		}
+		if throttled {
+			s.Metrics.Throttled()
+		}
 		return run
 	}
 
@@ -1032,7 +1273,7 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 	}
 
 	attrs := []any{
-		"request_id", ev.RequestID, "user", p.Name, "status", run.status, "type", run.insp.StatementType,
+		"request_id", ev.RequestID, "user", p.Name, "issuer", p.Issuer, "status", run.status, "type", run.insp.StatementType,
 		"databases", run.insp.Databases, "rows", rows, "format", q.format,
 		"duration", time.Since(start),
 	}
@@ -1049,7 +1290,7 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		attrs = append(attrs, "parent_run_id", ev.ParentRunID)
 	}
 	if err != nil {
-		attrs = append(attrs, "err", err)
+		attrs = append(attrs, "err", s.queryLogError(err))
 	}
 	s.Log.Info(ev.Event, attrs...)
 
@@ -1100,7 +1341,10 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		s.Metrics.Rewritten()
 	}
 	if err != nil {
-		ev.Error = oneLine(err.Error())
+		ev.Error = s.queryLogError(err)
+		if run.refusal != "" && errors.Is(err, engine.ErrForbidden) {
+			ev.Error = oneLine(err.Error())
+		}
 	}
 	ev.Decision, ev.DecidedBy = decision, decidedBy
 	ev.TimingMS = map[string]float64{
@@ -1187,7 +1431,7 @@ func (b *bufferResponseWriter) Write(p []byte) (int, error) {
 // finishDryRun answers a dry run with the inspection and the decision. SQL
 // errors and policy failures are reported as for a real query.
 func (s *Server) finishDryRun(w http.ResponseWriter, ev *audit.Event, run queryRun) {
-	insp, err := run.insp, run.err
+	insp, err := run.dryInsp, run.err
 	resp := dryRunResponse{
 		DryRun: true, PolicySHA256: ev.PolicySHA256,
 		StatementType: insp.StatementType, Database: insp.Database,
@@ -1198,6 +1442,16 @@ func (s *Server) finishDryRun(w http.ResponseWriter, ev *audit.Event, run queryR
 	status := http.StatusOK
 	var qe *engine.QueryError
 	switch {
+	case run.refusal != "":
+		status = statusOf(err, nil)
+		writeError(w, status, run.publicError())
+	case errors.Is(err, errConcurrency):
+		status = http.StatusTooManyRequests
+		w.Header().Set("Retry-After", "1")
+		writeError(w, status, run.publicError())
+	case protectedQueryFailure(err):
+		status = http.StatusBadRequest
+		writeError(w, status, run.publicError())
 	case errors.As(err, &qe) && run.policyE == nil && (run.allowed || !run.policyCalled):
 		// A statement that failed to bind, which the policy would allow:
 		// report the error (one it denies is reported as denied, below).
@@ -1206,9 +1460,9 @@ func (s *Server) finishDryRun(w http.ResponseWriter, ev *audit.Event, run queryR
 	case run.allowed && errors.Is(err, engine.ErrForbidden):
 		// The policy allowed it, but its row filters or masks cannot be
 		// applied to this statement; the run would refuse it the same way.
-		resp.Decision, resp.DecidedBy, resp.Reason = "deny", "protection", engine.PublicError(err)
+		resp.Decision, resp.DecidedBy, resp.Reason = "deny", "protection", run.publicError()
 		resp.Limits = limitsJSON(run.limits)
-		resp.RowFilters, resp.MaskedColumns = protectionSummary(run.protect)
+		resp.RowFilters, resp.MaskedColumns = dryRunProtectionSummary(run.protect, insp)
 	case run.policyCalled && run.policyE == nil:
 		resp.DecidedBy = "policy"
 		resp.Decision = "deny"
@@ -1217,8 +1471,7 @@ func (s *Server) finishDryRun(w http.ResponseWriter, ev *audit.Event, run queryR
 			resp.Limits = limitsJSON(run.limits)
 			resp.MaxRows = run.maxRows
 			ev.Limits = resp.Limits
-			resp.RowFilters, resp.MaskedColumns = protectionSummary(run.protect)
-			ev.RowFilters, ev.MaskedColumns = resp.RowFilters, resp.MaskedColumns
+			resp.RowFilters, resp.MaskedColumns = dryRunProtectionSummary(run.protect, insp)
 		}
 	case errors.Is(err, engine.ErrForbidden):
 		resp.Decision, resp.DecidedBy, resp.Reason = "deny", "engine", err.Error()
@@ -1229,18 +1482,40 @@ func (s *Server) finishDryRun(w http.ResponseWriter, ev *audit.Event, run queryR
 	if status == http.StatusOK {
 		writeJSON(w, status, resp)
 	}
+	if err != nil && !errors.Is(err, engine.ErrDryRun) {
+		s.Log.Info("dry_run", "request_id", ev.RequestID, "status", status, "err", s.queryLogError(err))
+	}
 	if s.Audit != nil {
+		insp := run.insp
 		ev.Event, ev.Status = "dry_run", status
 		if insp.StatementType != "" {
 			ev.StatementType, ev.Database = insp.StatementType, insp.Database
 			ev.Tables, ev.Targets, ev.Functions = insp.Tables, insp.Targets, insp.Functions
+			ev.HiddenRemoteScans = insp.HiddenRemoteScans
 			resolved := insp.Resolved
 			ev.Resolved = &resolved
 		}
 		if resp.Decision != "" {
 			ev.Decision, ev.DecidedBy = resp.Decision, resp.DecidedBy
+			if !errors.Is(err, engine.ErrDryRun) && err != nil {
+				ev.Error = s.queryLogError(err)
+			}
+			ev.Limits = limitsJSON(run.limits)
+			ev.RowFilters, ev.MaskedColumns = protectionSummary(run.protect)
 		} else {
-			ev.Decision, ev.DecidedBy, ev.Error = "error", "engine", oneLine(err.Error())
+			ev.Decision, ev.DecidedBy = "error", "engine"
+			switch {
+			case errors.Is(err, errConcurrency):
+				ev.DecidedBy = "concurrency"
+			case run.policyE != nil:
+				ev.DecidedBy = "policy"
+			case protectedQueryFailure(err):
+				ev.DecidedBy = "protection"
+			}
+			ev.Error = s.queryLogError(err)
+			if run.refusal != "" && errors.Is(err, engine.ErrForbidden) {
+				ev.Error = oneLine(err.Error())
+			}
 		}
 		s.Audit.Record(ev)
 	}
@@ -1306,6 +1581,8 @@ func decisionOf(err error, allowed, policyCalled bool, policyE, auditE error) (d
 	switch {
 	case auditE != nil:
 		return "error", "audit"
+	case protectedQueryFailure(err):
+		return "error", "protection"
 	case allowed && errors.Is(err, engine.ErrForbidden):
 		return "deny", "protection" // filters/masks could not be applied safely
 	case allowed:
@@ -1341,7 +1618,7 @@ func statusOf(err, policyErr error) int {
 		return http.StatusGatewayTimeout
 	case errors.Is(err, context.Canceled):
 		return 499 // client closed request
-	case errors.As(err, &qe):
+	case protectedQueryFailure(err), errors.As(err, &qe):
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError
@@ -1399,11 +1676,12 @@ func (s *Server) databases(w http.ResponseWriter, r *http.Request, p *auth.Princ
 // one object in (or, when a database has no objects yet, that the policy
 // allows p to access). When ev is non-nil the call is audited fail-closed.
 func (s *Server) listDatabases(ctx context.Context, p *auth.Principal, ev *audit.Event) ([]engine.DatabaseInfo, int, string) {
+	ctx = s.pinConfig(ctx)
 	if s.Engine == nil {
 		return []engine.DatabaseInfo{}, http.StatusOK, ""
 	}
 	start := time.Now()
-	pol := s.Policy()
+	pol := s.policyFor(ctx)
 	if ev != nil {
 		ev.PolicySHA256 = pol.SHA256
 	}
@@ -1420,63 +1698,25 @@ func (s *Server) listDatabases(ctx context.Context, p *auth.Principal, ev *audit
 	}
 	defer release()
 
-	var reservation *audit.Reservation
-	if s.Audit != nil && ev != nil {
-		var err error
-		if reservation, err = s.Audit.Reserve(time.Second); err != nil {
-			s.Log.Error("databases refused: audit unavailable", "request_id", ev.RequestID, "err", err)
-			return fail(http.StatusServiceUnavailable, errAudit.Error(), "audit")
-		}
-	}
-
-	hasTables := map[string]bool{}
-	readableDBs := map[string]bool{}
-	var policyE error
-	_, err := s.Engine.Schema(ctx, engine.SchemaFilter{}, func(ctx context.Context, t engine.TableSchema, i engine.Inspection) (bool, error) {
-		dbKey := strings.ToLower(t.Database)
-		hasTables[dbKey] = true
-		if readableDBs[dbKey] {
-			return false, nil
-		}
-		input := schemaPolicyInput(p, t, i)
-		ok, err := pol.Allow(ctx, input)
-		if err == nil && ok {
-			if _, perr := s.protections(ctx, pol, input, i, p); errors.Is(perr, engine.ErrForbidden) {
-				return false, nil
-			} else if perr != nil {
-				err = perr
-			}
-		}
-		if err != nil {
-			policyE = err
-			return false, err
-		}
-		if ok {
-			readableDBs[dbKey] = true
-		}
-		return false, nil
-	})
+	dbs, err := s.visibleDatabases(ctx, pol, p, "")
 	if err != nil {
-		status := statusOf(err, policyE)
-		msg := engine.PublicError(err)
-		if policyE != nil {
-			msg = "policy evaluation failed"
+		status, msg, decidedBy := statusOf(err, nil), "could not load catalog", "engine"
+		if errors.Is(err, errMetadataPolicy) {
+			status, msg, decidedBy = http.StatusInternalServerError, errMetadataPolicy.Error(), "policy"
 		}
-		if s.Audit != nil && ev != nil {
-			ev.Decision, ev.DecidedBy = decisionOf(err, false, false, policyE, nil)
-			ev.Status, ev.Error = status, oneLine(err.Error())
-			reservation.Write(ev)
+		s.Log.Info("databases", "user", p.Name, "status", status, "err", err)
+		if ev != nil && s.Audit != nil {
+			ev.Decision, ev.DecidedBy, ev.Status, ev.Error = "error", decidedBy, status, oneLine(err.Error())
+			s.Audit.Record(ev)
 		}
 		return nil, status, msg
 	}
-	dbs, err := s.filterVisibleDatabases(ctx, pol, p, hasTables, readableDBs)
+	reservation, err := s.reserveListing(ev)
 	if err != nil {
-		if s.Audit != nil && ev != nil {
-			ev.Decision, ev.DecidedBy, ev.Status, ev.Error = "error", "policy", http.StatusInternalServerError, oneLine(err.Error())
-			reservation.Write(ev)
-		}
-		return nil, http.StatusInternalServerError, "policy evaluation failed"
+		return fail(http.StatusServiceUnavailable, errAudit.Error(), "audit")
 	}
+	defer recordUnfinished(reservation, ev)
+
 	if s.Audit != nil && ev != nil {
 		names := make([]string, len(dbs))
 		for i, d := range dbs {
@@ -1494,10 +1734,13 @@ func (s *Server) listDatabases(ctx context.Context, p *auth.Principal, ev *audit
 // object for p, or, when the database is empty, that the policy allows p to
 // read or create objects in.
 func (s *Server) filterVisibleDatabases(ctx context.Context, pol *policy.Policy, p *auth.Principal,
-	hasTables, readableDBs map[string]bool,
+	hasTables, readableDBs map[string]bool, database string,
 ) ([]engine.DatabaseInfo, error) {
 	out := []engine.DatabaseInfo{}
 	for _, d := range s.Engine.Databases() {
+		if database != "" && !strings.EqualFold(database, d.Name) {
+			continue
+		}
 		key := strings.ToLower(d.Name)
 		if readableDBs[key] {
 			out = append(out, d)
@@ -1525,7 +1768,7 @@ func (s *Server) canAccessEmptyDB(ctx context.Context, pol *policy.Policy, p *au
 		"tables": []string{probe}, "targets": []string{}, "functions": []string{},
 		"databases": []string{d.Name}, "resolved": true, "hidden_remote_scans": 0,
 	}
-	policyIdentity(selIn, p)
+	queryPolicyIdentity(selIn, p)
 	if ok, err := pol.Allow(ctx, selIn); err != nil || ok {
 		return ok, err
 	}
@@ -1538,7 +1781,7 @@ func (s *Server) canAccessEmptyDB(ctx context.Context, pol *policy.Policy, p *au
 		"tables": []string{}, "targets": []string{probe}, "functions": []string{},
 		"databases": []string{d.Name}, "resolved": true, "hidden_remote_scans": 0,
 	}
-	policyIdentity(creIn, p)
+	queryPolicyIdentity(creIn, p)
 	return pol.Allow(ctx, creIn)
 }
 
@@ -1556,7 +1799,7 @@ func schemaPolicyInput(p *auth.Principal, t engine.TableSchema, i engine.Inspect
 		"resolved":            i.Resolved,
 		"hidden_remote_scans": i.HiddenRemoteScans,
 	}
-	policyIdentity(input, p)
+	queryPolicyIdentity(input, p)
 	return input
 }
 
@@ -1581,42 +1824,32 @@ func (s *Server) acquireListingSlot(ctx context.Context, pol *policy.Policy, p *
 		}
 	}
 
-	max := s.MaxConcurrencyPerUser
-	if p.Actor == "" && p.ActorMaxConcurrency > 0 {
-		max = minLimit(max, p.ActorMaxConcurrency)
-	}
-	group := "user:" + p.Name
-	if pol != nil {
-		in := map[string]any{
-			"user": p.Name, "roles": p.Roles, "statement_type": "SELECT",
-			"tables": []string{}, "targets": []string{}, "functions": []string{},
-			"databases": []string{}, "resolved": true,
-		}
-		policyIdentity(in, p)
-		lim, err := pol.Limits(ctx, in)
-		if err != nil {
+	keepActor := false
+	defer func() {
+		if !keepActor {
 			releaseActor()
-			s.Log.Error("listing policy limits failed", "user", p.Name, "err", err)
-			return nil, http.StatusInternalServerError, "policy evaluation failed", "policy"
 		}
-		if lim.MaxConcurrency > 0 {
-			max = lim.MaxConcurrency
-			if p.Actor == "" && p.ActorMaxConcurrency > 0 {
-				max = minLimit(max, p.ActorMaxConcurrency)
-			}
-		}
-		if lim.ConcurrencyGroup != "" {
-			group = lim.ConcurrencyGroup
-		}
+	}()
+
+	lim, err := admissionLimits(ctx, pol, p, true)
+	if err != nil {
+		s.Log.Error("listing policy limits failed", "user", p.Name, "issuer", p.Issuer, "err", err)
+		return nil, http.StatusInternalServerError, "policy evaluation failed", "policy"
+	}
+	max := s.concurrencyLimit(p, lim)
+	group, label := userGroup(p), "user:"+p.Name
+	if lim.ConcurrencyGroup != "" && !delegated(p) {
+		group, label = policyGroup(lim.ConcurrencyGroup), lim.ConcurrencyGroup
 	}
 	if max <= 0 {
+		keepActor = true
 		return releaseActor, http.StatusOK, "", ""
 	}
 	if !s.groups.tryAcquire(group, max) {
-		releaseActor()
 		s.Metrics.Throttled()
-		return nil, http.StatusTooManyRequests, fmt.Sprintf("%v (limit %d for %s)", errConcurrency, max, group), "concurrency"
+		return nil, http.StatusTooManyRequests, fmt.Sprintf("%v (limit %d for %s)", errConcurrency, max, label), "concurrency"
 	}
+	keepActor = true
 	return func() {
 		s.groups.release(group)
 		releaseActor()
@@ -1638,6 +1871,12 @@ type schemaResponse struct {
 // which an unfiltered listing is, so it is listed once.
 func (s *Server) schema(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	start := time.Now()
+	if s.Docs != nil && len(p.Roles) == 0 {
+		// countDocs would refuse too, but only after the whole listing.
+		s.Metrics.ObserveSchema(strconv.Itoa(http.StatusForbidden), time.Since(start))
+		writeSchemaError(w, http.StatusForbidden, docReadRoleRequired)
+		return
+	}
 	q := r.URL.Query()
 	f := engine.SchemaFilter{Database: q.Get("database"), Schema: q.Get("schema"), Table: q.Get("table")}
 	var all []string
@@ -1645,13 +1884,13 @@ func (s *Server) schema(w http.ResponseWriter, r *http.Request, p *auth.Principa
 	unfiltered := f == (engine.SchemaFilter{})
 	whole := s.Docs != nil && s.docsScope() == DocsScopeSchema && unfiltered
 	if unfiltered {
-		match = func(t engine.TableSchema) bool { all = append(all, t.Qualified()); return true }
+		match = func(t engine.TableSchema) bool { all = append(all, documentTableName(t)); return true }
 	}
 	tables, status, msg := s.listSchema(r.Context(), p, s.newEvent(r, "schema", p), f, match)
 	if status == http.StatusOK && s.Docs != nil {
 		var scope *docs.Scope
 		if whole {
-			scope = docs.NewScope(all, qualifiedNames(tables))
+			scope = docs.NewScopeWithRetiredTables(all, qualifiedNames(tables), nil, nil, s.Engine.RetiredTableNames())
 		}
 		status, msg = s.countDocs(r, p, tables, scope)
 	}
@@ -1671,7 +1910,7 @@ func (s *Server) schema(w http.ResponseWriter, r *http.Request, p *auth.Principa
 			readableDBs[strings.ToLower(t.Database)] = true
 		}
 		var err error
-		dbs, err = s.filterVisibleDatabases(r.Context(), s.Policy(), p, hasTables, readableDBs)
+		dbs, err = s.filterVisibleDatabases(r.Context(), s.policyFor(r.Context()), p, hasTables, readableDBs, "")
 		if err != nil {
 			s.Metrics.ObserveSchema(strconv.Itoa(http.StatusInternalServerError), time.Since(start))
 			writeSchemaError(w, http.StatusInternalServerError, "policy evaluation failed")
@@ -1706,9 +1945,10 @@ func (s *Server) schema(w http.ResponseWriter, r *http.Request, p *auth.Principa
 func (s *Server) listSchema(ctx context.Context, p *auth.Principal, ev *audit.Event, f engine.SchemaFilter,
 	match func(engine.TableSchema) bool,
 ) (tables []engine.TableSchema, status int, msg string) {
+	ctx = s.pinConfig(ctx)
 	start := time.Now()
 	ev.Database = f.Database
-	pol := s.Policy()
+	pol := s.policyFor(ctx)
 	ev.PolicySHA256 = pol.SHA256
 
 	fail := func(status int, msg, decidedBy string) ([]engine.TableSchema, int, string) {
@@ -1723,40 +1963,17 @@ func (s *Server) listSchema(ctx context.Context, p *auth.Principal, ev *audit.Ev
 		return fail(slotStatus, slotMsg, slotBy)
 	}
 	defer release()
-	// Fail closed, as for queries: nothing is listed without room to record it.
-	var reservation *audit.Reservation
-	if s.Audit != nil {
-		var err error
-		if reservation, err = s.Audit.Reserve(time.Second); err != nil {
-			s.Log.Error("schema refused: audit unavailable", "request_id", ev.RequestID, "err", err)
-			return fail(http.StatusServiceUnavailable, errAudit.Error(), "audit")
-		}
-	}
-
 	prot := map[string]map[string]engine.Protection{}
 	var policyE error
 	tables, err := s.Engine.Schema(ctx, f, func(ctx context.Context, t engine.TableSchema, i engine.Inspection) (bool, error) {
-		if match != nil && !match(t) {
+		if match != nil && !match(t) || t.Unavailable {
 			return false, nil
 		}
-		input := map[string]any{
-			"user":                p.Name,
-			"roles":               p.Roles,
-			"sql":                 "SELECT * FROM " + t.Qualified(),
-			"statement_type":      i.StatementType,
-			"database":            i.Database,
-			"tables":              i.Tables,
-			"targets":             i.Targets,
-			"functions":           i.Functions,
-			"databases":           i.Databases,
-			"resolved":            i.Resolved,
-			"hidden_remote_scans": i.HiddenRemoteScans,
-		}
-		policyIdentity(input, p)
+		input := schemaPolicyInput(p, t, i)
 		ok, err := pol.Allow(ctx, input)
 		if err == nil && ok {
 			var pr map[string]engine.Protection
-			pr, err = s.protections(ctx, pol, input, i, p)
+			pr, err = s.protections(ctx, pol, input, i, p, nil)
 			if errors.Is(err, engine.ErrForbidden) {
 				return false, nil // a query on it would be refused too
 			}
@@ -1769,18 +1986,24 @@ func (s *Server) listSchema(ctx context.Context, p *auth.Principal, ev *audit.Ev
 	})
 	if err != nil {
 		status := statusOf(err, policyE)
-		msg := engine.PublicError(err)
+		msg := "could not load schema"
 		if policyE != nil {
 			msg = "policy evaluation failed"
 		}
-		s.Log.Info("schema", "request_id", ev.RequestID, "user", p.Name, "status", status, "err", err)
+		s.Log.Info("schema", "request_id", ev.RequestID, "user", p.Name, "issuer", p.Issuer, "status", status, "err", err)
 		if s.Audit != nil {
 			ev.Decision, ev.DecidedBy = decisionOf(err, false, false, policyE, nil)
 			ev.Status, ev.Error = status, oneLine(err.Error())
-			reservation.Write(ev)
+			s.Audit.Record(ev)
 		}
 		return nil, status, msg
 	}
+
+	reservation, err := s.reserveListing(ev)
+	if err != nil {
+		return fail(http.StatusServiceUnavailable, errAudit.Error(), "audit")
+	}
+	defer recordUnfinished(reservation, ev)
 
 	listed := make([]string, len(tables))
 	for i := range tables {
@@ -1801,7 +2024,7 @@ func (s *Server) listSchema(ctx context.Context, p *auth.Principal, ev *audit.Ev
 			t.Columns[j].Masked = masked[strings.ToLower(t.Columns[j].Name)]
 		}
 	}
-	s.Log.Info("schema", "request_id", ev.RequestID, "user", p.Name, "status", http.StatusOK,
+	s.Log.Info("schema", "request_id", ev.RequestID, "user", p.Name, "issuer", p.Issuer, "status", http.StatusOK,
 		"tables", len(tables), "duration", time.Since(start))
 	if s.Audit != nil {
 		ev.Decision, ev.DecidedBy, ev.Status = "allow", "policy", http.StatusOK

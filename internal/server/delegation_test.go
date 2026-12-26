@@ -478,3 +478,65 @@ func TestConcurrencyPerActor(t *testing.T) {
 		t.Fatalf("expected >= 2 throttled audit events, got %d", throttled)
 	}
 }
+
+func TestRoleCeilingKeepsRowFilters(t *testing.T) {
+	ts := newServer(t)
+	s := lastServer
+	key, hash, err := auth.NewAPIKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetAuth(auth.New(&config.Users{
+		APIKeys:    []config.APIKey{{Name: "limited", KeyHash: hash, Delegation: true, AllowedRoles: []string{"viewer"}}},
+		Identities: []config.Identity{{Match: "alice", Roles: []string{"restricted", "viewer"}}},
+	}, 0))
+	call := delegatedClient(t, ts, key)
+	headers := map[string]string{executionContextHeader: contextHeader(map[string]any{"subject": "alice", "kind": "user"})}
+	dir := t.TempDir()
+	rf := filepath.Join(dir, "filters.yaml")
+	if err := os.WriteFile(rf, []byte(`tables:
+  sales.main.orders:
+    rules:
+      - roles: [restricted]
+        where: "NOT list_contains(getvariable('curral_roles'), 'restricted') OR id = 1"
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := rls.Load(rf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetRowFilters(rules)
+	pf := filepath.Join(dir, "policy.rego")
+	if err := os.WriteFile(pf, []byte(`package curral
+import rego.v1
+allow if input.roles == ["viewer"]
+row_filters := {"SALES.main.orders": "id = 1"} if "restricted" in input.roles
+row_filters := {"sales.main.orders": "id <= 2"} if not "restricted" in input.roles
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.LoadQueries(t.Context(), []string{pf}, policy.Queries{Allow: "data.curral.allow", Filters: "data.curral.row_filters"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPolicy(pol)
+
+	query := `{"sql":"SELECT id FROM orders ORDER BY id","format":"csv"}`
+	for _, mode := range []string{"both", "policy only", "file only"} {
+		if mode == "policy only" {
+			s.SetRowFilters(nil)
+		}
+		if mode == "file only" {
+			s.SetRowFilters(rules)
+			pol, err := policy.Load(t.Context(), "data.curral.allow", []string{pf})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetPolicy(pol)
+		}
+		if status, _, body := call("POST", "/v1/query", headers, query); status != http.StatusOK || body != "id\n1\n" {
+			t.Errorf("%s: got %d %q", mode, status, body)
+		}
+	}
+}

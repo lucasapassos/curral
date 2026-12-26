@@ -64,18 +64,18 @@ func msgKey(chat string, msg int64) string { return chat + "/" + strconv.FormatI
 
 // boundedMap is a map that forgets its oldest entries past a size, enough
 // for the little state the channel keeps about its own recent messages.
-type boundedMap struct {
+type boundedMap[T any] struct {
 	mu    sync.Mutex
 	max   int
-	m     map[string]string
+	m     map[string]T
 	order []string
 }
 
-func newBoundedMap(max int) *boundedMap {
-	return &boundedMap{max: max, m: make(map[string]string)}
+func newBoundedMap[T any](max int) *boundedMap[T] {
+	return &boundedMap[T]{max: max, m: make(map[string]T)}
 }
 
-func (b *boundedMap) put(k, v string) {
+func (b *boundedMap[T]) put(k string, v T) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.m[k]; !ok {
@@ -88,7 +88,7 @@ func (b *boundedMap) put(k, v string) {
 	}
 }
 
-func (b *boundedMap) get(k string) (string, bool) {
+func (b *boundedMap[T]) get(k string) (T, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	v, ok := b.m[k]

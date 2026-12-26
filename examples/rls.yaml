@@ -1,18 +1,24 @@
 # Row-level security (--row-filters examples/rls.yaml). Reloaded on SIGHUP.
 #
-# Each where is validated against the real table when the server starts, so
-# the tables named here must already exist: with a fresh data directory,
+# Each where is validated against its physical table when the server starts.
+# With a fresh data directory,
 # create sales.main.orders first (see the README quickstart), then start
 # with --row-filters.
 #
 # Per table (catalog.schema.table), each rule limits the rows seen by the users
-# it matches: any of roles, or users (exact name or *@domain). A user matching
+# it matches: any of roles, or users (exact name or *@domain). For those users,
+# dynamic SQL table functions and unverifiable macros are refused. A user matching
 # several rules sees the union (OR). Users matching no rule are not limited:
 # whether they may read the table at all is up to the policy.
 #
-# In where, getvariable('curral_user') is the user name and
-# getvariable('curral_roles') the list of roles, e.g. for an ACL table:
-#   where: "region IN (SELECT region FROM ctl.main.acl WHERE usr = getvariable('curral_user'))"
+# getvariable('curral_user') is the plain user name, curral_issuer is the
+# verified OIDC issuer (empty for other callers), and curral_roles is the
+# list of roles. Use both the user and issuer columns of a physical ACL
+# table for an identity lookup, including when the ACL denies access.
+#   where: >-
+#     region IN (SELECT region FROM ctl.main.acl
+#     WHERE usr = getvariable('curral_user')
+#     AND issuer = getvariable('curral_issuer'))
 tables:
   sales.main.orders:
     rules:

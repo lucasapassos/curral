@@ -44,7 +44,8 @@ func TestLoadValid(t *testing.T) {
 	if c.Slack.AppToken != "xapp-1-A0-123-abc" || c.Telegram.BotToken != "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ" {
 		t.Fatalf("tokens not expanded: %q %q", c.Slack.AppToken, c.Telegram.BotToken)
 	}
-	if c.PiBin != "pi" || c.IdleTimeout != 30*time.Minute || c.TurnTimeout != 10*time.Minute || c.MaxSessions != 8 || c.DocsWrite {
+	if c.PiBin != "pi" || c.IdleTimeout != 30*time.Minute || c.TurnTimeout != 10*time.Minute || c.MaxSessions != 8 ||
+		c.MaxSessionsPerUser != 3 || c.DocsWrite {
 		t.Fatalf("defaults = %+v", c)
 	}
 	if c.SessionDir != filepath.Join(filepath.Dir(p), "sessions") {
@@ -62,6 +63,34 @@ func TestLoadValid(t *testing.T) {
 	}
 	if _, reason := c.ChartExtensionPath(); reason == "" {
 		t.Fatal("no chart extension configured: want a reason")
+	}
+}
+
+func TestLoadPerUserSessionLimit(t *testing.T) {
+	t.Setenv("TEST_SLACK_APP", "xapp-1-A0-123-abc")
+	initial, err := Load(writeAgentFile(t, validAgentFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		setting string
+		want    int
+	}{
+		{"0", 0},
+		{"1", 1},
+		{"12", 12},
+		{"-1", -1},
+	} {
+		t.Run(tc.setting, func(t *testing.T) {
+			cfg, err := LoadReload(writeAgentFile(t, validAgentFile+"\nmax_sessions_per_user: "+tc.setting+"\n"), initial)
+			if tc.want < 0 {
+				if err == nil || !strings.Contains(err.Error(), "max_sessions_per_user") {
+					t.Fatalf("expected validation error, got %v", err)
+				}
+			} else if err != nil || cfg.MaxSessionsPerUser != tc.want {
+				t.Fatalf("wanted limit %d, got %+v, %v", tc.want, cfg, err)
+			}
+		})
 	}
 }
 

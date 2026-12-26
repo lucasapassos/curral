@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net"
 	"net/http"
 	"net/netip"
 	"path"
@@ -154,10 +155,20 @@ func (s *Server) secureTransport(r *http.Request) bool {
 		return false
 	}
 	addr := peer.Addr().Unmap()
-	if addr.IsLoopback() {
-		return true
+	if addr.IsLoopback() || s.trusted(addr) {
+		if forwardedHTTPS(r) {
+			return true
+		}
 	}
-	return s.trusted(addr) && r.Header.Get("X-Forwarded-Proto") == "https"
+	if !addr.IsLoopback() || s.trusted(addr) || hasForwardingHeaders(r) {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = strings.TrimPrefix(strings.TrimSuffix(r.Host, "]"), "[")
+	}
+	ip, err := netip.ParseAddr(host)
+	return strings.EqualFold(host, "localhost") || (err == nil && ip.Unmap().IsLoopback())
 }
 
 // baseURL is the URL this request reached the server by, for the installer
@@ -165,7 +176,7 @@ func (s *Server) secureTransport(r *http.Request) bool {
 // it, which only affects the response that caller gets.
 func baseURL(r *http.Request) string {
 	scheme := "http"
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+	if r.TLS != nil || forwardedHTTPS(r) {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host

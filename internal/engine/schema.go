@@ -26,14 +26,21 @@ type TableSchema struct {
 	Comment  string         `json:"comment,omitempty"`
 	Columns  []SchemaColumn `json:"columns"`
 	// Set by the caller from its own protections, not by the engine.
+	Unavailable bool `json:"-"` // name exists, but inspection or description failed
 	RowFiltered bool `json:"row_filtered,omitempty"`
 	// Docs is how many semantic documents are about this object; set by
 	// the caller, 0 when it serves none.
-	Docs int `json:"docs,omitempty"`
+	Docs      int    `json:"docs,omitempty"`
+	qualified string // spelling shared with policy input for remote objects
 }
 
 // Qualified is catalog.schema.name, as in Inspection.Tables.
-func (t TableSchema) Qualified() string { return t.Database + "." + t.Schema + "." + t.Name }
+func (t TableSchema) Qualified() string {
+	if t.qualified != "" {
+		return t.qualified
+	}
+	return formatCatalogName([3]string{t.Database, t.Schema, t.Name})
+}
 
 // SchemaColumn describes a column of a table or view.
 type SchemaColumn struct {
@@ -60,7 +67,7 @@ type schemaCache struct {
 	built      time.Time // zero: stale
 	gen        uint64    // bumped by invalidate
 	refreshing bool
-	build      sync.Mutex // one build at a time
+	build      chan struct{} // one build at a time
 }
 
 // Schema lists the tables and views of the catalog databases matching f, with
@@ -71,6 +78,9 @@ type schemaCache struct {
 func (e *Engine) Schema(ctx context.Context, f SchemaFilter,
 	allow func(context.Context, TableSchema, Inspection) (bool, error),
 ) ([]TableSchema, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	snap, err := e.schemaSnapshot(ctx)
 	if err != nil {
 		return nil, err
@@ -86,7 +96,7 @@ func (e *Engine) Schema(ctx context.Context, f SchemaFilter,
 		if err != nil {
 			return nil, err
 		}
-		if ok {
+		if ok && !t.Unavailable {
 			t.Columns = slices.Clone(t.Columns) // callers flag columns
 			out = append(out, t)
 		}
@@ -138,6 +148,11 @@ func (e *Engine) WarmSchema() {
 
 func (e *Engine) schemaSnapshot(ctx context.Context) ([]schemaEntry, error) {
 	if e.opts.SchemaCacheTTL <= 0 {
+		release, err := e.acquireSchemaBuild(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		return e.loadSchema(ctx)
 	}
 	c := &e.schema
@@ -162,8 +177,11 @@ func (e *Engine) buildSchema(ctx context.Context) ([]schemaEntry, error) {
 	gen, before := c.gen, c.built
 	c.mu.Unlock()
 
-	c.build.Lock()
-	defer c.build.Unlock()
+	release, err := e.acquireSchemaBuild(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	c.mu.Lock()
 	if c.snap != nil && c.gen == gen && c.built.After(before) {
 		snap := c.snap // built while we waited
@@ -197,11 +215,6 @@ func (e *Engine) loadSchema(ctx context.Context) ([]schemaEntry, error) {
 		return nil, err
 	}
 	defer func() { <-e.sem }()
-	if e.opts.QueryTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, e.opts.QueryTimeout)
-		defer cancel()
-	}
 
 	conn, err := e.db.Conn(ctx)
 	if err != nil {
@@ -217,51 +230,86 @@ func (e *Engine) loadSchema(ctx context.Context) ([]schemaEntry, error) {
 	}
 	defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") }()
 
-	objs, err := e.schemaObjects(ctx, conn)
+	metadataCtx, cancel := e.schemaQueryContext(ctx)
+	objs, err := e.schemaObjects(metadataCtx, conn)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	comments, err := e.columnComments(ctx, conn)
+	comments, err := e.columnComments(metadataCtx, conn)
+	cancel()
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		e.log.Debug("schema: column comments unavailable", "err", err)
+		if err := restart(ctx, conn); err != nil {
+			return nil, err
+		}
 	}
-	var out []schemaEntry
+	out := make([]schemaEntry, 0, len(objs))
 	for _, o := range objs {
-		cols, err := describe(ctx, conn, o)
+		objectCtx, cancel := e.schemaQueryContext(ctx)
+		entry, err := e.loadSchemaObject(objectCtx, conn, o, comments)
+		cancel()
 		if err != nil {
-			// e.g. a view whose base table is gone: not queryable either.
-			// The failed statement aborted the transaction.
-			e.log.Debug("schema: skipping object", "object", o.Qualified(), "err", err)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			e.log.Debug("schema: object unavailable", "object", o.Qualified(), "err", err)
+			o.Unavailable = true
+			entry = schemaEntry{table: o}
+			// A failed DESCRIBE or EXPLAIN may have aborted the transaction.
 			if err := restart(ctx, conn); err != nil {
 				return nil, err
 			}
-			continue
 		}
-		for i := range cols {
-			cols[i].Comment = comments[o.Qualified()+"."+cols[i].Name]
-		}
-		o.Columns = cols
-		// What inspecting "SELECT * FROM table" yields, without the EXPLAIN:
-		// for Iceberg that plans the scan. Views need the real inspection to
-		// resolve their base tables.
-		insp := Inspection{
-			StatementType: "SELECT", Database: o.Database, Resolved: true,
-			Tables: []string{o.Qualified()}, Targets: []string{}, Functions: []string{},
-			Databases: []string{o.Database},
-		}
-		if o.Kind == "view" {
-			q := "SELECT * FROM " + quoteQualified(o)
-			err = conn.Raw(func(dc any) error {
-				insp, err = e.inspect(ctx, dc.(*duckdb.Conn), duckdb.STATEMENT_TYPE_SELECT, q, nil, o.Database)
-				return err
-			})
-			if err != nil {
-				return nil, err
-			}
-		}
-		out = append(out, schemaEntry{o, insp})
+		out = append(out, entry)
 	}
 	return out, nil
+}
+
+func (e *Engine) schemaQueryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if e.opts.QueryTimeout > 0 {
+		return context.WithTimeout(ctx, e.opts.QueryTimeout)
+	}
+	return context.WithCancel(ctx)
+}
+
+type columnName [4]string
+
+func (e *Engine) loadSchemaObject(ctx context.Context, conn *sql.Conn, o TableSchema, comments map[columnName]string) (schemaEntry, error) {
+	q := "SELECT * FROM " + quoteQualified(o)
+	if err := e.rejectDynamicSQL(q); err != nil {
+		return schemaEntry{}, err
+	}
+	cols, err := describe(ctx, conn, o)
+	if err != nil {
+		return schemaEntry{}, err
+	}
+	for i := range cols {
+		cols[i].Comment = comments[columnName{o.Database, o.Schema, o.Name, cols[i].Name}]
+	}
+	o.Columns = cols
+	// For a physical table, this is the inspection without planning its scan.
+	insp := Inspection{
+		StatementType: "SELECT", Database: o.Database, Resolved: true,
+		Tables: []string{o.Qualified()}, Targets: []string{}, Functions: []string{},
+		Databases: []string{o.Database},
+	}
+	if o.Kind == "view" {
+		err = conn.Raw(func(dc any) error {
+			insp, err = e.inspect(ctx, dc.(*duckdb.Conn), duckdb.STATEMENT_TYPE_SELECT, q, nil, o.Database)
+			return err
+		})
+		if err != nil {
+			return schemaEntry{}, err
+		}
+		if _, blocked := listsCatalog(q, insp); blocked {
+			return schemaEntry{}, ErrForbidden
+		}
+	}
+	return schemaEntry{o, insp}, nil
 }
 
 func quoteQualified(t TableSchema) string {
@@ -281,6 +329,11 @@ func (e *Engine) schemaObjects(ctx context.Context, conn *sql.Conn) ([]TableSche
 	// Two statements, not one UNION ALL: DuckDB may run both branches on
 	// parallel threads, and the Iceberg catalog crashes (SIGSEGV) when two
 	// threads list it at once.
+	release, err := e.acquireMetadata(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	var out []TableSchema
 	for _, q := range []string{
 		`SELECT database_name, schema_name, table_name, 'table', comment FROM duckdb_tables() WHERE NOT internal AND NOT temporary`,
@@ -299,6 +352,7 @@ func (e *Engine) schemaObjects(ctx context.Context, conn *sql.Conn) ([]TableSche
 			}
 			if _, ok := e.known[strings.ToLower(t.Database)]; ok { // not memory, temp, system
 				t.Comment = comment.String
+				t.qualified = e.policyName([3]string{t.Database, t.Schema, t.Name})
 				out = append(out, t)
 			}
 		}
@@ -315,32 +369,39 @@ func (e *Engine) schemaObjects(ctx context.Context, conn *sql.Conn) ([]TableSche
 // columnComments maps catalog.schema.table.column to its comment, for the
 // local (DuckDB) databases only: duckdb_columns() over a remote catalog
 // reloads every table (seconds each), and Iceberg columns carry none.
-func (e *Engine) columnComments(ctx context.Context, conn *sql.Conn) (map[string]string, error) {
-	var local []string
-	for _, d := range e.databases {
-		if d.Type == "duckdb" {
-			local = append(local, quoteString(d.Name))
-		}
-	}
-	out := map[string]string{}
-	if len(local) == 0 {
-		return out, nil
-	}
-	rows, err := conn.QueryContext(ctx, `
-		SELECT database_name || '.' || schema_name || '.' || table_name || '.' || column_name, comment
-		FROM duckdb_columns() WHERE comment IS NOT NULL AND database_name IN (`+strings.Join(local, ", ")+`)`)
+func (e *Engine) columnComments(ctx context.Context, conn *sql.Conn) (map[columnName]string, error) {
+	release, err := e.acquireMetadata(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var k, c string
-		if err := rows.Scan(&k, &c); err != nil {
+	defer release()
+	out := map[columnName]string{}
+	for _, d := range e.databases {
+		if d.Type != "duckdb" {
+			continue
+		}
+		rows, err := conn.QueryContext(ctx, `
+			SELECT database_name, schema_name, table_name, column_name, comment
+			FROM system.main.duckdb_columns() WHERE database_name = $1 AND comment IS NOT NULL`, d.Name)
+		if err != nil {
 			return nil, err
 		}
-		out[k] = c
+		for rows.Next() {
+			var k columnName
+			var c string
+			if err := rows.Scan(&k[0], &k[1], &k[2], &k[3], &c); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[k] = c
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // describe returns an object's columns. For remote catalogs this is what
@@ -361,4 +422,24 @@ func describe(ctx context.Context, conn *sql.Conn, t TableSchema) ([]SchemaColum
 		cols = append(cols, SchemaColumn{Name: name, Type: typ, Nullable: null.String != "NO"})
 	}
 	return cols, rows.Err()
+}
+
+// acquireMetadata serializes the catalog scanners used by schema listings
+// and statement verification without serializing unrelated queries.
+func (e *Engine) acquireMetadata(ctx context.Context) (func(), error) {
+	select {
+	case e.metadata <- struct{}{}:
+		return func() { <-e.metadata }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (e *Engine) acquireSchemaBuild(ctx context.Context) (func(), error) {
+	select {
+	case e.schema.build <- struct{}{}:
+		return func() { <-e.schema.build }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }

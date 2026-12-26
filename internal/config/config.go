@@ -3,10 +3,12 @@ package config
 
 import (
 	"fmt"
+	"net/mail"
 	"os"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -102,13 +104,39 @@ type Users struct {
 // claim: an exact value (ana@gmail.com) or a whole e-mail domain
 // (*@example.com). Case-insensitive.
 type Identity struct {
-	Match string   `yaml:"match"`
-	Roles []string `yaml:"roles"`
+	Match  string   `yaml:"match"`
+	Roles  []string `yaml:"roles"`
+	Issuer string   `yaml:"issuer,omitempty"` // exact OIDC issuer, when scoped
 }
 
 // Matches reports whether user matches the identity pattern.
 func (i Identity) Matches(user string) bool {
-	m, u := strings.ToLower(i.Match), strings.ToLower(user)
+	return matchIdentity(strings.ToLower(i.Match), strings.ToLower(user))
+}
+
+// MatchesClaim matches a role grant. A domain grant expects a mailbox, and
+// case folding must keep non-ASCII letters distinct from ASCII names.
+func (i Identity) MatchesClaim(user string) bool {
+	if strings.HasPrefix(i.Match, "*@") {
+		addr, err := mail.ParseAddress(user)
+		if err != nil || addr.Address != user {
+			return false
+		}
+	}
+	return matchIdentity(foldIdentityClaim(i.Match), foldIdentityClaim(user))
+}
+
+func foldIdentityClaim(name string) string {
+	return strings.Map(func(r rune) rune {
+		lower := unicode.ToLower(r)
+		if r > unicode.MaxASCII && lower <= unicode.MaxASCII {
+			return r
+		}
+		return lower
+	}, name)
+}
+
+func matchIdentity(m, u string) bool {
 	if domain, ok := strings.CutPrefix(m, "*@"); ok {
 		at := strings.LastIndexByte(u, '@')
 		return at > 0 && u[at+1:] == domain
@@ -168,8 +196,17 @@ type OIDCProvider struct {
 	RolesClaim           string        `yaml:"roles_claim"`
 	RolePrefix           string        `yaml:"role_prefix"`
 	Skew                 time.Duration `yaml:"skew"`
-	RequireEmailVerified bool          `yaml:"require_email_verified"`
+	RequireEmailVerified *bool         `yaml:"require_email_verified"`
 	HostedDomains        []string      `yaml:"hosted_domains"`
+}
+
+// EmailVerificationRequired reports the configured setting, defaulting to
+// verification when the provider identifies users by email.
+func (p OIDCProvider) EmailVerificationRequired() bool {
+	if p.RequireEmailVerified != nil {
+		return *p.RequireEmailVerified
+	}
+	return p.UserClaim == "email"
 }
 
 // LoadOIDCProviders reads and validates a multi-provider OIDC configuration file.

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"testing"
@@ -96,9 +97,53 @@ func TestSchemaBrokenView(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	got, err := e.Schema(context.Background(), SchemaFilter{}, func(context.Context, TableSchema, Inspection) (bool, error) { return true, nil })
+	var unavailable []string
+	got, err := e.Schema(context.Background(), SchemaFilter{}, func(_ context.Context, table TableSchema, _ Inspection) (bool, error) {
+		if table.Unavailable {
+			unavailable = append(unavailable, table.Qualified())
+		}
+		return true, nil
+	})
 	if err != nil || len(got) != 1 || got[0].Name != "z" || len(got[0].Columns) != 1 {
 		t.Fatalf("%v %+v", err, got)
+	}
+	if len(unavailable) != 1 || unavailable[0] != "x.main.v" {
+		t.Fatalf("catalog lost unavailable relation: %v", unavailable)
+	}
+}
+
+func TestSchemaColumnCommentsHaveStructuredKeys(t *testing.T) {
+	e := newEngine(t, Options{})
+	for _, q := range []string{
+		`CREATE TABLE notes("display.name" VARCHAR)`,
+		`CREATE TABLE "notes.display"(name VARCHAR)`,
+		`COMMENT ON COLUMN notes."display.name" IS 'first fixture comment'`,
+		`COMMENT ON COLUMN "notes.display".name IS 'second fixture comment'`,
+	} {
+		if _, _, err := run(e, Request{SQL: q}, allowAll); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{"notes": "first fixture comment", "notes.display": "second fixture comment"} {
+		got, err := e.Schema(t.Context(), SchemaFilter{Table: name}, func(context.Context, TableSchema, Inspection) (bool, error) { return true, nil })
+		if err != nil || len(got) != 1 || got[0].Columns[0].Comment != want {
+			t.Errorf("metadata for %s: %+v, %v", name, got, err)
+		}
+	}
+}
+
+func TestUncachedSchemaWaitsForActiveLoad(t *testing.T) {
+	e := newEngine(t, Options{MaxConcurrency: 2})
+	release, err := e.acquireSchemaBuild(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = e.schemaSnapshot(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting for load returned %v", err)
 	}
 }
 
@@ -157,5 +202,16 @@ func TestSchemaCache(t *testing.T) {
 			t.Fatal("dropped table still listed")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestCanceledColdSchemaWait(t *testing.T) {
+	e := newEngine(t, Options{SchemaCacheTTL: time.Minute})
+	e.schema.build <- struct{}{}
+	defer func() { <-e.schema.build }()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := e.buildSchema(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("schema wait: %v", err)
 	}
 }

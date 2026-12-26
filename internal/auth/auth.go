@@ -3,15 +3,16 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
+	"encoding/json"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -27,6 +28,11 @@ type Principal struct {
 	Name   string
 	Roles  []string
 	Method string // basic, api_key, jwt
+	// Issuer is the verified OIDC issuer for JWT principals.
+	Issuer string
+	// requireIdentityIssuer is set when JWTs from several issuers are accepted.
+	requireIdentityIssuer bool
+	verifiedEmail         bool // name came from the email claim and was verified by the issuer
 	// Delegation and Attributes come from the API key entry. On a delegated
 	// principal, Actor names that key and Identity is what it asserted;
 	// Caller is the audit-only context a shared key may send instead.
@@ -38,12 +44,26 @@ type Principal struct {
 	// AllowedRoles (delegating keys only) caps the roles an effective
 	// identity may receive (subject_roles ∩ allowed_roles).
 	AllowedRoles []string
+	// RolesBeforeCeiling is set when delegation removes any subject roles.
+	RolesBeforeCeiling []string
 	// ActorMaxConcurrency is the API key's configured max_concurrency (for a
 	// delegating key, enforced across all its delegated identities).
 	ActorMaxConcurrency int64
 	Actor               string
 	Identity            *ExecutionContext
 	Caller              *ExecutionContext
+}
+
+// IdentityKey names a principal in its authentication namespace. Delegated
+// subjects share a per-user identity across delegating keys, separate from
+// the keys themselves. Agent principals already have their own method.
+func (p *Principal) IdentityKey() string {
+	method := p.Method
+	if method == MethodAPIKey && p.Identity != nil {
+		method = "delegated"
+	}
+	key, _ := json.Marshal([3]string{method, p.Issuer, p.Name})
+	return string(key)
 }
 
 // Authentication methods.
@@ -57,8 +77,9 @@ const (
 const APIKeyPrefix = "curral_"
 
 type cacheEntry struct {
-	p       *Principal
-	expires time.Time
+	password [sha256.Size]byte
+	p        *Principal
+	expires  time.Time
 }
 
 // maxAuthCache caps cached password verifications in memory.
@@ -74,14 +95,14 @@ type Authenticator struct {
 	// wrong passwords cannot take every CPU.
 	bcryptSlots chan struct{}
 	ttl         time.Duration
-	cache       sync.Map // [32]byte -> cacheEntry
-	cacheCount  atomic.Int64
+	cacheMu     sync.Mutex
+	cache       map[string]cacheEntry
 	dummy       []byte
 }
 
 func New(users *config.Users, ttl time.Duration) *Authenticator {
 	a := &Authenticator{users: map[string]config.User{}, keys: map[[32]byte]apiKey{}, ids: users.Identities, ttl: ttl,
-		bcryptSlots: make(chan struct{}, runtime.NumCPU())}
+		bcryptSlots: make(chan struct{}, runtime.NumCPU()), cache: make(map[string]cacheEntry)}
 	for _, u := range users.Users {
 		a.users[u.Name] = u
 	}
@@ -104,34 +125,58 @@ func New(users *config.Users, ttl time.Duration) *Authenticator {
 
 // Authenticate returns the principal, or nil if the credentials are wrong.
 func (a *Authenticator) Authenticate(user, pass string) *Principal {
-	key := cacheKey(user, pass)
-	if v, ok := a.cache.Load(key); ok {
-		e := v.(cacheEntry)
-		if time.Now().Before(e.expires) {
-			return e.p
+	p, _ := a.AuthenticateContext(context.Background(), user, pass, nil)
+	return p
+}
+
+// AuthenticateContext verifies a password after obtaining a bcrypt slot.
+// allow rechecks admission at that point. checked is false when verification
+// was skipped.
+func (a *Authenticator) AuthenticateContext(ctx context.Context, user, pass string, allow func() bool) (p *Principal, checked bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	u, known := a.users[user]
+	var password [sha256.Size]byte
+	if known && a.ttl > 0 {
+		password = sha256.Sum256([]byte(pass))
+		a.cacheMu.Lock()
+		e, cached := a.cache[user]
+		if cached && !time.Now().Before(e.expires) {
+			delete(a.cache, user)
+			cached = false
 		}
-		if _, loaded := a.cache.LoadAndDelete(key); loaded {
-			a.cacheCount.Add(-1)
+		a.cacheMu.Unlock()
+		if cached && e.password == password {
+			return e.p, true
 		}
 	}
 
-	a.bcryptSlots <- struct{}{}
+	select {
+	case a.bcryptSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, false
+	}
 	defer func() { <-a.bcryptSlots }()
-	u, ok := a.users[user]
-	if !ok {
+	if ctx.Err() != nil || (allow != nil && !allow()) {
+		return nil, false
+	}
+	if !known {
 		_ = bcrypt.CompareHashAndPassword(a.dummy, []byte(pass))
-		return nil
+		return nil, true
 	}
 	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(pass)) != nil {
-		return nil
+		return nil, true
 	}
-	p := &Principal{Name: u.Name, Roles: u.Roles, Method: MethodBasic}
-	if a.ttl > 0 && a.cacheCount.Load() < maxAuthCache {
-		if _, loaded := a.cache.Swap(key, cacheEntry{p: p, expires: time.Now().Add(a.ttl)}); !loaded {
-			a.cacheCount.Add(1)
+	p = &Principal{Name: u.Name, Roles: u.Roles, Method: MethodBasic}
+	if a.ttl > 0 {
+		a.cacheMu.Lock()
+		if _, cached := a.cache[u.Name]; cached || len(a.cache) < maxAuthCache {
+			a.cache[u.Name] = cacheEntry{password: password, p: p, expires: time.Now().Add(a.ttl)}
 		}
+		a.cacheMu.Unlock()
 	}
-	return p
+	return p, true
 }
 
 // Sweep removes expired entries from the password cache.
@@ -140,14 +185,13 @@ func (a *Authenticator) Sweep() {
 		return
 	}
 	now := time.Now()
-	a.cache.Range(func(k, v any) bool {
-		if !now.Before(v.(cacheEntry).expires) {
-			if _, loaded := a.cache.LoadAndDelete(k); loaded {
-				a.cacheCount.Add(-1)
-			}
+	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
+	for name, entry := range a.cache {
+		if !now.Before(entry.expires) {
+			delete(a.cache, name)
 		}
-		return true
-	})
+	}
 }
 
 type apiKey struct {
@@ -168,13 +212,21 @@ func (a *Authenticator) AuthenticateAPIKey(key string) *Principal {
 	return k.p
 }
 
-// MapIdentity returns p with the roles of every identity entry matching its
-// name added to the roles it already has (e.g. from a token claim). The
-// input is not modified.
+// MapIdentity adds roles from matching identity entries in the principal's
+// issuer scope. The input is not modified.
 func (a *Authenticator) MapIdentity(p *Principal) *Principal {
 	roles := slices.Clone(p.Roles)
 	for _, id := range a.ids {
-		if id.Matches(p.Name) {
+		if id.Issuer != "" && (p.Method != MethodJWT || id.Issuer != p.Issuer) {
+			continue
+		}
+		if id.Issuer == "" && p.Method == MethodJWT && p.requireIdentityIssuer {
+			continue
+		}
+		if p.requireIdentityIssuer && !p.verifiedEmail && strings.HasPrefix(id.Match, "*@") {
+			continue
+		}
+		if id.MatchesClaim(p.Name) {
 			for _, r := range id.Roles {
 				if !slices.Contains(roles, r) {
 					roles = append(roles, r)
@@ -196,16 +248,6 @@ func NewAPIKey() (key, hash string, err error) {
 	key = APIKeyPrefix + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)
 	sum := sha256.Sum256([]byte(key))
 	return key, hex.EncodeToString(sum[:]), nil
-}
-
-func cacheKey(user, pass string) [32]byte {
-	h := sha256.New()
-	h.Write([]byte(user))
-	h.Write([]byte{0})
-	h.Write([]byte(pass))
-	var k [32]byte
-	h.Sum(k[:0])
-	return k
 }
 
 // Hash produces a bcrypt hash for the users file.

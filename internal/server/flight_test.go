@@ -4,6 +4,9 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -26,16 +29,167 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/lucasapassos/curral/internal/auth"
+	"github.com/lucasapassos/curral/internal/config"
 	"github.com/lucasapassos/curral/internal/policy"
 	"github.com/lucasapassos/curral/internal/rls"
 )
+
+func TestFlightMetadataPatternLimit(t *testing.T) {
+	addr, _ := startFlight(t)
+	cl := flightClient(t, addr)
+	ctx := flightLogin(t, cl, "analyst")
+	pattern := strings.Repeat("a", DefaultFlightLimits().PatternBytes+1)
+	info, err := cl.GetTables(ctx, &flightsql.GetTablesOpts{TableNameFilterPattern: &pattern})
+	_, _, err = fetch(ctx, cl, info, err)
+	wantCode(t, err, codes.InvalidArgument)
+	info, err = cl.GetDBSchemas(ctx, &flightsql.GetDBSchemasOpts{DbSchemaFilterPattern: &pattern})
+	_, _, err = fetch(ctx, cl, info, err)
+	wantCode(t, err, codes.InvalidArgument)
+}
+
+func TestFlightRecovery(t *testing.T) {
+	f := &flightServer{s: &Server{Log: slog.New(slog.DiscardHandler)}}
+	recovered := func() (err error) {
+		defer f.recoverCall(context.Background(), "fixture", &err)
+		panic("server-side fixture")
+	}
+	wantCode(t, recovered(), codes.Internal)
+}
+
+func TestFlightUnaryAuthenticatesBeforeDecoding(t *testing.T) {
+	newServer(t)
+	f := &flightServer{s: lastServer}
+	desc := f.serviceDesc()
+	for _, method := range desc.Methods {
+		_, err := method.Handler(nil, context.Background(), func(any) error {
+			t.Fatalf("%s decoded an unauthenticated request", method.MethodName)
+			return nil
+		}, nil)
+		wantCode(t, err, codes.Unauthenticated)
+	}
+}
+
+func TestFlightStatementRechecksReloadedUser(t *testing.T) {
+	newServer(t)
+	f := &flightServer{s: lastServer, sessions: auth.NewSessions(FlightSessionTTL)}
+	header := "Basic " + base64.StdEncoding.EncodeToString([]byte("etl:etl-pw"))
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", header))
+	ctx, err := f.begin(ctx, "DoPut", func(metadata.MD) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.SetAuth(auth.New(&config.Users{}, 0))
+	_, err = f.update(ctx, flightStatement{SQL: "INSERT INTO orders VALUES (8, 2.50)"})
+	wantCode(t, err, codes.Unauthenticated)
+}
+
+func TestFlightHandshakeKeepsCredentialSnapshotAndExpiry(t *testing.T) {
+	newServer(t)
+	f := &flightServer{s: lastServer, sessions: auth.NewSessions(FlightSessionTTL)}
+	a := f.s.currentConfig().auth
+	p := a.Authenticate("analyst", "analyst-pw")
+	header := "Basic " + base64.StdEncoding.EncodeToString([]byte("analyst:analyst-pw"))
+	token, err := f.handshakeBearer(header, a, p)
+	if err != nil || !strings.HasPrefix(token, "Bearer "+auth.SessionPrefix) {
+		t.Fatalf("session token missing: %v", err)
+	}
+	// Repeat the handshake at a later Unix second, so a renewed expiry
+	// would also change the token bytes.
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", token))
+	var repeated string
+	_, err = f.begin(ctx, handshakeMethod, func(md metadata.MD) error {
+		repeated = firstOf(md.Get("authorization"))
+		return nil
+	})
+	if err != nil || repeated != token {
+		t.Fatalf("bearer handshake changed the session token: %v", err)
+	}
+
+	f.s.SetAuth(auth.New(&config.Users{}, 0))
+	_, err = f.handshakeBearer(header, a, p)
+	wantCode(t, err, codes.Unauthenticated)
+}
+
+func TestFlightReaderReleasesQuerySlotAtExecutionDeadline(t *testing.T) {
+	newServer(t)
+	f := &flightServer{s: lastServer, sessions: auth.NewSessions(FlightSessionTTL)}
+	installIsolatedOrders(t, f.s)
+	path := filepath.Join(t.TempDir(), "flight-timeout.rego")
+	if err := os.WriteFile(path, []byte(`package curral
+allow := true
+limits := {"timeout": "500ms"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.Load(context.Background(), "data.curral.allow", []string{path}, "data.curral.limits")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.SetPolicy(pol)
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	header := "Basic " + base64.StdEncoding.EncodeToString([]byte("analyst:analyst-pw"))
+	ctx := metadata.NewIncomingContext(parent, metadata.Pairs("authorization", header))
+	ctx, err = f.begin(ctx, "DoGet", func(metadata.MD) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Delay briefly before each receive. Readers that make progress within
+	// the execution deadline get all rows.
+	_, chunks, err := f.query(ctx, "", flightStatement{SQL: "SELECT i FROM orders CROSS JOIN range(4096) AS t(i)"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows int64
+	for {
+		time.Sleep(20 * time.Millisecond)
+		chunk, ok := <-chunks
+		if !ok {
+			break
+		}
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
+		rows += chunk.Data.NumRows()
+		chunk.Data.Release()
+	}
+	if rows != 4096 {
+		t.Fatalf("slow reader received %d rows", rows)
+	}
+
+	_, chunks, err = f.query(ctx, "", flightStatement{SQL: "SELECT i FROM orders CROSS JOIN range(4096) AS t(i)"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := time.After(3 * time.Second)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if running, _, _ := f.s.Engine.Load(); running == 0 {
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-until:
+			t.Fatal("unread Flight result retained a query slot after the execution deadline")
+		}
+	}
+	chunk := <-chunks
+	wantCode(t, chunk.Err, codes.DeadlineExceeded)
+}
 
 // startFlight serves Flight SQL for a new test server and returns its
 // address, with the server's HTTP API.
 func startFlight(t *testing.T) (string, *httptest.Server) {
 	t.Helper()
+	return startFlightWithLimits(t, DefaultFlightLimits())
+}
+
+func startFlightWithLimits(t *testing.T, limits FlightLimits) (string, *httptest.Server) {
+	t.Helper()
 	ts := newServer(t)
-	g, err := lastServer.Flight(nil)
+	g, err := lastServer.FlightWithLimits(nil, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +200,72 @@ func startFlight(t *testing.T) (string, *httptest.Server) {
 	go g.Serve(lis)
 	t.Cleanup(g.Stop)
 	return lis.Addr().String(), ts
+}
+
+func TestFlightPreparedParameterLimits(t *testing.T) {
+	limits := DefaultFlightLimits()
+	limits.ParameterSets = 1
+	limits.ParameterBytes = 4096
+	addr, _ := startFlightWithLimits(t, limits)
+	cl := flightClient(t, addr)
+	etl := flightLogin(t, cl, "etl")
+
+	up, err := cl.Prepare(etl, "INSERT INTO orders VALUES ($1, $2)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close(etl)
+	bind := func(ids []int32, amounts []string) {
+		b := array.NewRecordBuilder(memory.DefaultAllocator, up.ParameterSchema())
+		defer b.Release()
+		b.Field(0).(*array.Int32Builder).AppendValues(ids, nil)
+		b.Field(1).(*array.StringBuilder).AppendValues(amounts, nil)
+		batch := b.NewRecordBatch()
+		defer batch.Release()
+		up.SetParameters(batch)
+	}
+	bind([]int32{7, 8}, []string{"1.25", "2.50"})
+	_, err = up.ExecuteUpdate(etl)
+	wantCode(t, err, codes.ResourceExhausted)
+	bind([]int32{7}, []string{strings.Repeat("0", int(limits.ParameterBytes))})
+	_, err = up.ExecuteUpdate(etl)
+	wantCode(t, err, codes.ResourceExhausted)
+
+	rows, _, err := query(etl, cl, "SELECT count(*) FROM orders")
+	if err != nil || len(rows) != 1 || rows[0][0] != "2" {
+		t.Fatalf("rows after refused batches: %v %v", rows, err)
+	}
+}
+
+func TestFlightPreparedParameterType(t *testing.T) {
+	addr, _ := startFlight(t)
+	cl := flightClient(t, addr)
+	ctx := flightLogin(t, cl, "analyst")
+	ps, err := cl.Prepare(ctx, "SELECT CAST($1 AS VARCHAR)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Close(ctx)
+	schema := arrow.NewSchema([]arrow.Field{{Name: "p", Type: arrow.ListOf(arrow.PrimitiveTypes.Int32)}}, nil)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer b.Release()
+	list := b.Field(0).(*array.ListBuilder)
+	list.Append(true)
+	list.ValueBuilder().(*array.Int32Builder).Append(1)
+	batch := b.NewRecordBatch()
+	defer batch.Release()
+	ps.SetParameters(batch)
+	_, err = ps.Execute(ctx)
+	wantCode(t, err, codes.InvalidArgument)
+
+	text := array.NewRecordBuilder(memory.DefaultAllocator, ps.ParameterSchema())
+	defer text.Release()
+	text.Field(0).(*array.StringBuilder).Append(string([]byte{0xff}))
+	batch = text.NewRecordBatch()
+	defer batch.Release()
+	ps.SetParameters(batch)
+	_, err = ps.Execute(ctx)
+	wantCode(t, err, codes.InvalidArgument)
 }
 
 func flightClient(t *testing.T, addr string) *flightsql.Client {
@@ -355,6 +575,46 @@ allow if {
 	if err != nil || len(rows) != 1 || rows[0][0] != "logs" {
 		t.Fatalf("restricted catalogs: %v %v", rows, err)
 	}
+	info, err = cl.GetDBSchemas(analyst, &flightsql.GetDBSchemasOpts{})
+	rows, _, err = fetch(analyst, cl, info, err)
+	if err != nil || len(rows) != 1 || rows[0][0] != "logs" {
+		t.Fatalf("restricted schemas: %v %v", rows, err)
+	}
+	for _, selector := range []struct {
+		header string
+		value  func(string) string
+	}{
+		{"database", func(db string) string { return db }},
+		{"cookie", func(db string) string { return catalogCookie + "=" + base64.RawURLEncoding.EncodeToString([]byte(db)) }},
+	} {
+		var want string
+		for _, db := range []string{"sales", "absent"} {
+			ctx := metadata.AppendToOutgoingContext(analyst, selector.header, selector.value(db))
+			_, _, err := query(ctx, cl, "SELECT 1")
+			wantCode(t, err, codes.PermissionDenied)
+			if got := status.Convert(err).Message(); want != "" && want != got {
+				t.Fatalf("different %s refusals: %q and %q", selector.header, want, got)
+			} else {
+				want = got
+			}
+		}
+	}
+	var ticketRefusal string
+	for _, db := range []string{"sales", "absent"} {
+		raw, err := flightsql.CreateStatementQueryTicket((flightStatement{SQL: "SELECT 1", Database: db}).handle())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi := &flight.FlightInfo{Endpoint: []*flight.FlightEndpoint{{Ticket: &flight.Ticket{Ticket: raw}}}}
+		_, _, err = fetch(analyst, cl, fi, nil)
+		wantCode(t, err, codes.PermissionDenied)
+		if got := status.Convert(err).Message(); ticketRefusal != "" && ticketRefusal != got {
+			t.Fatalf("different ticket refusals: %q and %q", ticketRefusal, got)
+		} else {
+			ticketRefusal = got
+		}
+	}
+
 	opts, _ := flight.NewSessionOptionValues(map[string]any{"catalog": "sales"})
 	res, err := cl.SetSessionOptions(analyst, &flight.SetSessionOptionsRequest{SessionOptions: opts})
 	if err != nil || res.Errors["catalog"].GetValue() != flight.SetSessionOptionsResultErrorInvalidValue {
@@ -451,12 +711,21 @@ func TestFlightCancel(t *testing.T) {
 	}
 }
 
-func TestFlightPreparedCache(t *testing.T) {
+func TestFlightPrepareRejectsDirectDynamicSQL(t *testing.T) {
 	addr, _ := startFlight(t)
 	cl := flightClient(t, addr)
 	analyst := flightLogin(t, cl, "analyst")
 
-	// Prepare populates the inspection cache.
+	_, err := cl.Prepare(analyst, "FROM query_table('orders')")
+	wantCode(t, err, codes.PermissionDenied)
+}
+
+func TestFlightPreparedReauthorizes(t *testing.T) {
+	addr, _ := startFlight(t)
+	cl := flightClient(t, addr)
+	analyst := flightLogin(t, cl, "analyst")
+
+	// Prepare describes the statement before parameter binding.
 	ps, err := cl.Prepare(analyst, "SELECT id, amount FROM orders WHERE id >= $1 ORDER BY id")
 	if err != nil {
 		t.Fatal(err)
@@ -468,7 +737,7 @@ func TestFlightPreparedCache(t *testing.T) {
 		b.Release()
 	}
 
-	// 1. Execute with cached inspection -> returns both rows.
+	// The first binding returns both rows.
 	bind(1)
 	info, err := ps.Execute(analyst)
 	rows, _, err := fetch(analyst, cl, info, err)
@@ -476,7 +745,15 @@ func TestFlightPreparedCache(t *testing.T) {
 		t.Fatalf("first exec: rows=%v err=%v", rows, err)
 	}
 
-	// 2. Add RLS rule after prepare -> execution MUST still apply RLS.
+	// Reusing the prepared handle with another binding returns only the matching row.
+	bind(2)
+	info, err = ps.Execute(analyst)
+	rows, _, err = fetch(analyst, cl, info, err)
+	if err != nil || len(rows) != 1 || rows[0][0] != "2" {
+		t.Fatalf("second binding: rows=%v err=%v", rows, err)
+	}
+
+	// Add a row filter after prepare and verify it applies when the statement runs.
 	rlsFile := filepath.Join(t.TempDir(), "rls.yaml")
 	if err := os.WriteFile(rlsFile, []byte("tables:\n  sales.main.orders:\n    rules:\n      - roles: [analyst]\n        where: \"id = 2\"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -494,7 +771,7 @@ func TestFlightPreparedCache(t *testing.T) {
 		t.Fatalf("rls exec: rows=%v err=%v", rows, err)
 	}
 
-	// 3. Restrict policy after prepare -> execution MUST still re-evaluate OPA policy.
+	// Reload the policy after prepare and verify it applies when the statement runs.
 	pf := filepath.Join(t.TempDir(), "deny.rego")
 	if err := os.WriteFile(pf, []byte("package curral\nimport rego.v1\ndefault allow := false\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -509,4 +786,74 @@ func TestFlightPreparedCache(t *testing.T) {
 	info, err = ps.Execute(analyst)
 	_, _, err = fetch(analyst, cl, info, err)
 	wantCode(t, err, codes.PermissionDenied)
+}
+
+func TestProtectedFlightDiagnostics(t *testing.T) {
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	logFile, err := os.Create(filepath.Join(t.TempDir(), "server.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	_, auditWriter := newServerWithAudit(t, auditPath, func(s *Server) {
+		s.Log = slog.New(slog.NewJSONHandler(logFile, nil))
+		installIsolatedOrders(t, s)
+	})
+	defer auditWriter.Close()
+	s := lastServer
+	g, err := s.FlightWithLimits(nil, DefaultFlightLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go g.Serve(lis)
+	defer g.Stop()
+	cl := flightClient(t, lis.Addr().String())
+	ctx := flightLogin(t, cl, "analyst")
+	const querySQL = "SELECT CAST(concat('fixture_parameter_marker', id::VARCHAR) AS INTEGER) FROM orders"
+	info, err := cl.Execute(ctx, querySQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := cl.Client.DoGet(ctx, info.Endpoint[0].Ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, err := stream.Header()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stream.Recv()
+	wantCode(t, err, codes.InvalidArgument)
+	if status.Convert(err).Message() != "protected query failed" || len(header.Get("x-request-id")) == 0 ||
+		strings.Contains(fmt.Sprint(header, stream.Trailer()), diagnosticMarker) {
+		t.Fatalf("stream diagnostics %v %v %v", header, stream.Trailer(), err)
+	}
+	const markerTable = "missing_stage_sequence_fixture_parameter_marker"
+	path := filepath.Join(t.TempDir(), "policy.rego")
+	// A rule with an unresolved function fails during rewritten binding.
+	bad := "package curral\nallow := true\nrow_filters := {\"sales.main.orders\": \"id = " + markerTable + "()\"}"
+	if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.LoadQueries(t.Context(), []string{path}, policy.Queries{Allow: "data.curral.allow", Filters: "data.curral.row_filters"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPolicy(pol)
+	_, err = cl.Prepare(ctx, "SELECT id FROM orders")
+	wantCode(t, err, codes.InvalidArgument)
+	if status.Convert(err).Message() != "protected query failed" {
+		t.Fatal(err)
+	}
+	auditWriter.Close()
+	for _, path := range []string{auditPath, logFile.Name()} {
+		b, err := os.ReadFile(path)
+		if err != nil || strings.Contains(string(b), diagnosticMarker) {
+			t.Fatalf("unsafe Flight diagnostics in %s: %v", path, err)
+		}
+	}
 }

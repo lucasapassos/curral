@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -74,6 +75,10 @@ func (s *Server) searchDocs(w http.ResponseWriter, r *http.Request, p *auth.Prin
 		writeError(w, status, "invalid request body: "+err.Error())
 		return
 	}
+	r, p = s.refreshHTTPPrincipal(w, r, p, surfaceRead)
+	if p == nil {
+		return
+	}
 	var in searchRequest
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
@@ -82,7 +87,12 @@ func (s *Server) searchDocs(w http.ResponseWriter, r *http.Request, p *auth.Prin
 		writeError(w, http.StatusBadRequest, "invalid search request: "+err.Error())
 		return
 	}
+	maxQuestionBytes := s.Docs.Limits().MaxQuestionBytes
 	switch {
+	case maxQuestionBytes > 0 && len(in.Q) > maxQuestionBytes:
+		s.Metrics.ObserveDocsSearch(ranker, strconv.Itoa(http.StatusBadRequest), time.Since(start))
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("q exceeds the limit of %d bytes", maxQuestionBytes))
+		return
 	case len(docs.Tokenize(in.Q)) == 0:
 		s.Metrics.ObserveDocsSearch(ranker, strconv.Itoa(http.StatusBadRequest), time.Since(start))
 		writeError(w, http.StatusBadRequest, "q is required")
@@ -116,6 +126,14 @@ func (s *Server) searchDocs(w http.ResponseWriter, r *http.Request, p *auth.Prin
 		writeSchemaError(w, status, msg)
 		return
 	}
+	// A scoped lookup acquires and releases its own slot before ranking.
+	release, status, msg, _ := s.acquireListingSlot(r.Context(), s.policyFor(r.Context()), p)
+	if status != http.StatusOK {
+		s.Metrics.ObserveDocsSearch(ranker, strconv.Itoa(status), time.Since(start))
+		writeSchemaError(w, status, msg)
+		return
+	}
+	defer release()
 	hit := func(score float64, judged bool, d docs.Doc) searchHit {
 		v, _ := a.view(d, in.Fields == "header")
 		return searchHit{score, judged, d.MatchedTerms(in.Q), v}
@@ -124,7 +142,7 @@ func (s *Server) searchDocs(w http.ResponseWriter, r *http.Request, p *auth.Prin
 
 	if s.Judge == nil {
 		out := searchResponse{Ranker: "bm25", Results: []searchHit{}}
-		for _, h := range s.Docs.Search(in.Q, f, in.Limit) {
+		for _, h := range s.Docs.SearchContext(r.Context(), in.Q, f, in.Limit) {
 			if h.Score > 0 {
 				out.Results = append(out.Results, hit(h.Score, false, h.Doc))
 			}
@@ -141,7 +159,7 @@ func (s *Server) searchDocs(w http.ResponseWriter, r *http.Request, p *auth.Prin
 	if threshold <= 0 {
 		threshold = rerank.DefaultThreshold
 	}
-	hits := s.Docs.Search(in.Q, f, max(shortlist, in.Limit))
+	hits := s.Docs.SearchContext(r.Context(), in.Q, f, max(shortlist, in.Limit))
 	ds := make([]docs.Doc, len(hits))
 	for i, h := range hits {
 		ds[i] = h.Doc

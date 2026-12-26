@@ -23,9 +23,9 @@ In this guide, values in `<...>` are yours. None of them should go into git.
   port publishing, and blocks running the binary
   (`exec /usr/local/bin/curral: operation not permitted`). See
   [Troubleshooting](#troubleshooting).
-- **A domain** (e.g. `curral.example.com`) with an A/AAAA record pointing to
-  the server. If the DNS is on Cloudflare, leave the proxy off (grey cloud) so
-  Let's Encrypt can validate.
+- **A domain** (e.g. `curral.example.com`) with an A record pointing to the
+  server. Remove any AAAA record for this IPv4-only deployment. If the DNS is
+  on Cloudflare, leave the proxy off (grey cloud) so Let's Encrypt can validate.
 - **Ports 80 and 443** free on the host and open for inbound traffic
   (provider firewall / security group).
 - **On R2:** a bucket with Data Catalog enabled and an API token with R2 Data
@@ -223,7 +223,7 @@ services:
 
   caddy:
     image: caddy:2
-    ports: ["80:80", "443:443"]
+    ports: ["0.0.0.0:80:80", "0.0.0.0:443:443"]
     environment:
       CURRAL_DOMAIN: ${CURRAL_DOMAIN:?}
     volumes:
@@ -247,6 +247,9 @@ volumes:
 EOF
 ```
 
+- **IPv4 ports:** bind Caddy's published ports to IPv4 to preserve client IPs
+  for the login rate limiter. Forwarding IPv6 connections to this IPv4-only
+  network can make multiple clients appear to share the Docker gateway's IP.
 - **Fixed Caddy IP:** `CURRAL_TRUSTED_PROXY` trusts `X-Forwarded-For` only
   when it comes from Caddy's IP. Never trust the whole subnet, because it
   includes the Docker gateway. See
@@ -323,8 +326,18 @@ Docker).** A proxy is already running on the host. Find it with
 - Stop the existing proxy.
 - Remove the `caddy` service, publish curral on the host only
   (`ports: ["127.0.0.1:8080:8080"]`) and point the existing proxy at
-  `http://127.0.0.1:8080`. In that case, set `CURRAL_TRUSTED_PROXY` to the
-  network gateway (`docker network inspect curral_curral`).
+  `http://127.0.0.1:8080`. Remove the Caddy IP from `CURRAL_TRUSTED_PROXY`.
+  To use forwarded client IPs when Docker presents the network gateway as
+  the peer, set `CURRAL_TRUSTED_PROXY` to that gateway (see
+  `docker network inspect curral_curral`) only on a host where you trust every
+  local process that can reach the published port. Those processes can also
+  set `X-Forwarded-For` directly. Configure the host proxy to overwrite
+  `X-Forwarded-For` with the client address it observes before forwarding
+  requests. For nginx facing clients directly, add this to the proxy location:
+
+  ```nginx
+  proxy_set_header X-Forwarded-For $remote_addr;
+  ```
 
 **`rego_parse_error: package expected` or invalid YAML.** There is garbage on
 the first line, usually a ```` ``` ```` fence copied along. Check with

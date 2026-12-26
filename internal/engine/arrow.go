@@ -17,10 +17,21 @@ import (
 // (built with -tags duckdb_arrow): Arrow IPC over HTTP, Parquet, and Flight SQL.
 const ArrowAvailable = true
 
+// executionRecordReader lets a streaming sink observe the engine's deadline
+// even when it is blocked delivering a batch instead of calling Next.
+type executionRecordReader struct {
+	array.RecordReader
+	ctx context.Context
+}
+
+func (r executionRecordReader) ExecutionContext() context.Context { return r.ctx }
+
 // queryArrow runs the statement on c and returns its result as Arrow record
 // batches. DuckDB converts whole vectors to Arrow natively, skipping the
 // per-value conversion of the row path.
 func queryArrow(ctx context.Context, c *duckdb.Conn, query string, args []driver.NamedValue) (array.RecordReader, error) {
+	// TODO: Use a supported driver adapter to convert rows from the
+	// authorized prepared statement. Arrow.QueryContext prepares its own SQL.
 	a, err := duckdb.NewArrowFromConn(c)
 	if err != nil {
 		return nil, err
@@ -33,7 +44,7 @@ func queryArrow(ctx context.Context, c *duckdb.Conn, query string, args []driver
 	if err != nil {
 		return nil, &QueryError{err}
 	}
-	return rr, nil
+	return executionRecordReader{RecordReader: rr, ctx: ctx}, nil
 }
 
 // WriteParquet streams rr to w as an Apache Parquet file, enforcing maxRows

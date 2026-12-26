@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	_ "github.com/duckdb/duckdb-go/v2"
@@ -746,6 +747,130 @@ func TestBruteForceLockout(t *testing.T) {
 	}
 }
 
+func TestParallelLoginsShareFailureBudget(t *testing.T) {
+	s := &Server{
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		IPLimiter:   auth.NewLimiter(auth.LimiterConfig{MaxFailures: 2, Window: time.Minute, Lockout: time.Minute}),
+		UserLimiter: auth.NewLimiter(auth.LimiterConfig{MaxFailures: 2, Window: time.Minute, Lockout: time.Minute}),
+	}
+	hash, err := auth.Hash("right")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetAuth(auth.New(&config.Users{Users: []config.User{{Name: "ana", PasswordHash: hash}}}, time.Minute))
+	burst := func(user, pass string, sharedIP, uniqueNames bool) (allowed, rejected, blocked int) {
+		start := make(chan struct{})
+		results := make(chan int, 32)
+		for i := range cap(results) {
+			go func() {
+				req := httptest.NewRequest(http.MethodGet, "/", nil)
+				name := user
+				if uniqueNames {
+					name += strconv.Itoa(i)
+				}
+				req.SetBasicAuth(name, pass)
+				ip := fmt.Sprint(i)
+				if sharedIP {
+					ip = "shared"
+				}
+				<-start
+				p, _, limited := s.login(caller{ctx: t.Context(), addr: ip}, req.Header.Get("Authorization"), nil)
+				switch {
+				case limited:
+					results <- 429
+				case p == nil:
+					results <- 401
+				default:
+					results <- 200
+				}
+			}()
+		}
+		close(start)
+		for range cap(results) {
+			switch <-results {
+			case 429:
+				blocked++
+			case 401:
+				rejected++
+			case 200:
+				allowed++
+			}
+		}
+		return
+	}
+	if ok, denied, blocked := burst("ana", "right", true, false); ok != 32 || denied != 0 || blocked != 0 {
+		t.Fatalf("parallel successes: allowed=%d rejected=%d blocked=%d", ok, denied, blocked)
+	}
+	if ok, denied, blocked := burst("ana", "wrong", false, false); ok != 0 || denied != 2 || blocked != 30 {
+		t.Fatalf("per user: allowed=%d rejected=%d blocked=%d", ok, denied, blocked)
+	}
+	if ok, denied, blocked := burst("unknown", "wrong", true, true); ok != 0 || denied != 2 || blocked != 30 {
+		t.Fatalf("per address: allowed=%d rejected=%d blocked=%d", ok, denied, blocked)
+	}
+}
+
+func TestLoginQueueCapacityAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{
+			Log:            slog.New(slog.DiscardHandler),
+			AuthMaxPending: 1,
+			IPLimiter:      auth.NewLimiter(auth.LimiterConfig{MaxFailures: 1, Window: time.Minute, Lockout: time.Minute}),
+		}
+		held, _, _ := s.IPLimiter.Reserve("shared")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan bool, 1)
+		go func() {
+			p, _, blocked := s.login(caller{ctx: ctx, addr: "shared"}, "", nil)
+			done <- p == nil && !blocked
+		}()
+		synctest.Wait()
+		if _, retry, blocked := s.login(caller{ctx: t.Context(), addr: "other"}, "", nil); !blocked || retry <= 0 {
+			t.Fatal("full authentication queue admitted a request")
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case canceled := <-done:
+			if !canceled {
+				t.Fatal("canceled request did not abandon its wait")
+			}
+		default:
+			t.Fatal("canceled request is still waiting")
+		}
+		held.Settle(false)
+		if _, _, blocked := s.login(caller{ctx: t.Context(), addr: "shared"}, "", nil); blocked {
+			t.Fatal("canceled request consumed a queue slot or failure budget")
+		}
+	})
+}
+
+func TestSameNamedPrincipalsHaveSeparateQuotasAndAudit(t *testing.T) {
+	s := &Server{MaxConcurrencyPerUser: 1}
+	first := &auth.Principal{Name: "ana", Method: auth.MethodJWT, Issuer: "https://first.example"}
+	others := []*auth.Principal{
+		{Name: "ana", Method: auth.MethodJWT, Issuer: "https://second.example"},
+		{Name: "ana", Method: auth.MethodBasic},
+		{Name: "ana", Method: auth.MethodAPIKey},
+		{Name: "ana", Method: auth.MethodAPIKey, Actor: "service", Identity: &auth.ExecutionContext{Subject: "ana"}},
+		{Name: "ana", Method: "agent", Actor: "agent", Identity: &auth.ExecutionContext{Subject: "ana"}},
+	}
+	for _, p := range append([]*auth.Principal{first}, others...) {
+		release, status, _, _ := s.acquireListingSlot(t.Context(), nil, p)
+		if status != http.StatusOK {
+			t.Fatalf("%s (%s): could not acquire independent slot: %d", p.Method, p.Issuer, status)
+		}
+		defer release()
+		ev := s.event(caller{}, "schema", p)
+		if ev.Issuer != p.Issuer || ev.User != p.Name || ev.AuthMethod != p.Method || ev.Actor != p.Actor {
+			t.Fatalf("incorrect event attribution: %+v", ev)
+		}
+	}
+	if _, status, _, _ := s.acquireListingSlot(t.Context(), nil, first); status != http.StatusTooManyRequests {
+		t.Fatalf("same identity acquired a second slot: %d", status)
+	}
+}
+
 func TestConcurrencyPerUser(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	ts, aw := newServerWithAudit(t, path)
@@ -799,10 +924,14 @@ func TestConcurrencyPerUser(t *testing.T) {
 	if r := do(t, ts, "admin", q); r.status != 200 {
 		t.Fatalf("other user blocked: %d", r.status)
 	}
-	if r := do(t, ts, "analyst", `{"sql":"SELECT 1","dry_run":true}`); r.status != 200 || !strings.Contains(r.body, `"max_concurrency":1`) {
-		t.Fatalf("dry run: %d %s", r.status, r.body)
+	dry := `{"sql":"SELECT 1","dry_run":true}`
+	if r := do(t, ts, "analyst", dry); r.status != 429 || r.header.Get("Retry-After") != "1" {
+		t.Fatalf("dry run over quota: %d %s", r.status, r.body)
 	}
 	stop()
+	if r := do(t, ts, "analyst", dry); r.status != 200 || !strings.Contains(r.body, `"max_concurrency":1`) {
+		t.Fatalf("dry run after quota released: %d %s", r.status, r.body)
+	}
 	if r := do(t, ts, "analyst", q); r.status != 200 {
 		t.Fatalf("slot not released: %d", r.status)
 	}
@@ -834,7 +963,7 @@ func TestConcurrencyPerUser(t *testing.T) {
 			throttled++
 		}
 	}
-	if throttled != 3 {
+	if throttled != 4 {
 		t.Fatalf("throttled audit events = %d", throttled)
 	}
 }
@@ -941,6 +1070,181 @@ func names(ts []engine.TableSchema) []string {
 		out = append(out, t.Qualified())
 	}
 	return out
+}
+
+func TestOperatorACLFilter(t *testing.T) {
+	ts, _ := newServerWithAudit(t, "")
+	s := lastServer
+	for _, q := range []string{
+		"CREATE TABLE sales.main.customers AS SELECT * FROM (VALUES ('north'), ('south')) t(region)",
+		"CREATE TABLE sales.main.acl AS SELECT 'analyst' AS usr, 'north' AS region",
+	} {
+		body, _ := json.Marshal(map[string]any{"sql": q})
+		if r := do(t, ts, "admin", string(body)); r.status != 200 {
+			t.Fatalf("%s: %d %s", q, r.status, r.body)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "rls.yaml")
+	if err := os.WriteFile(path, []byte(`tables:
+  sales.main.customers:
+    rules:
+      - roles: [analyst, etl]
+        where: "region IN (SELECT region FROM sales.main.acl WHERE usr = getvariable('curral_user'))"
+  sales.main.acl:
+    rules: [{roles: [analyst, etl], where: "false"}]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := rls.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rules.Each(func(table string, rule rls.Rule) error {
+		return s.Engine.CheckProtection(context.Background(), table, engine.Protection{Filter: rule.Where})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetRowFilters(rules)
+	for user, want := range map[string]string{"analyst": "region\nnorth\n", "etl": "region\n"} {
+		body := `{"sql":"SELECT region FROM customers ORDER BY region","format":"csv"}`
+		if r := do(t, ts, user, body); r.status != 200 || r.body != want {
+			t.Errorf("%s ACL: %d %q", user, r.status, r.body)
+		}
+	}
+	// The trusted rule can read the ACL but that exception does not apply
+	// to the separate reference in the caller's SELECT.
+	if r := do(t, ts, "analyst", `{"sql":"SELECT customers.region FROM customers CROSS JOIN acl","format":"csv"}`); r.status != 200 || r.body != "region\n" {
+		t.Errorf("caller ACL read: %d %q", r.status, r.body)
+	}
+}
+
+func TestMixedCasePolicySpelling(t *testing.T) {
+	ts, _ := newServerWithAudit(t, "")
+	s := lastServer
+	if r := do(t, ts, "admin", `{"sql":"CREATE TABLE sales.main.MixedCase AS SELECT * FROM orders"}`); r.status != 200 {
+		t.Fatalf("create table: %d %s", r.status, r.body)
+	}
+	pf := filepath.Join(t.TempDir(), "p.rego")
+	if err := os.WriteFile(pf, []byte(`package curral
+import rego.v1
+default allow := false
+allow if input.user != "analyst"
+allow if not "sales.main.MixedCase" in input.tables
+masks := {"sales.main.MixedCase": {"amount": "null"}} if "sales.main.MixedCase" in input.tables
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.LoadQueries(context.Background(), []string{pf}, policy.Queries{Allow: "data.curral.allow", Masks: "data.curral.masks"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPolicy(pol)
+	for _, name := range []string{"mixedcase", "MIXEDCASE", `"mIxEdCaSe"`} {
+		body, _ := json.Marshal(map[string]any{"sql": "SELECT amount FROM sales.main." + name + " ORDER BY id", "format": "csv"})
+		if r := do(t, ts, "analyst", string(body)); r.status != 403 {
+			t.Errorf("%s deny: %d %q", name, r.status, r.body)
+		}
+		if r := do(t, ts, "etl", string(body)); r.status != 200 || r.body != "amount\n\n\n" {
+			t.Errorf("%s mask: %d %q", name, r.status, r.body)
+		}
+	}
+	for _, name := range []string{"mixedcase", "MIXEDCASE", "mIxEdCaSe"} {
+		query := "?table=" + name
+		status, schema := getSchema(t, ts, "analyst", query)
+		if status != 200 || len(schema.Tables) != 0 {
+			t.Errorf("schema deny (%s): %d %v", name, status, names(schema.Tables))
+		}
+		status, schema = getSchema(t, ts, "etl", query)
+		gotMask := false
+		for _, table := range schema.Tables {
+			if table.Name == "MixedCase" {
+				for _, col := range table.Columns {
+					gotMask = gotMask || col.Name == "amount" && col.Masked
+				}
+			}
+		}
+		if status != 200 || !gotMask {
+			t.Errorf("schema mask (%s): %d %v", name, status, schema.Tables)
+		}
+	}
+}
+
+func TestUnprotectedStatementsWithConfiguredRules(t *testing.T) {
+	ts, _ := newServerWithAudit(t, "")
+	path := filepath.Join(t.TempDir(), "rls.yaml")
+	if err := os.WriteFile(path, []byte("tables:\n  sales.main.orders:\n    rules: [{roles: [analyst], where: 'id = 1'}]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := rls.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastServer.SetRowFilters(rules)
+	for sql, want := range map[string]string{
+		"SELECT * FROM (VALUES (1)) v(x)": "x\n1\n",
+		"WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT sum(x) AS n FROM r": "n\n6\n",
+	} {
+		body, _ := json.Marshal(map[string]any{"sql": sql, "format": "csv"})
+		if r := do(t, ts, "analyst", string(body)); r.status != 200 || r.body != want {
+			t.Errorf("%s: %d %q", sql, r.status, r.body)
+		}
+	}
+}
+
+func TestProtectionUsesCatalogIdentities(t *testing.T) {
+	ts, aw := newServerWithAudit(t, filepath.Join(t.TempDir(), "audit.jsonl"))
+	defer aw.Close()
+	s := lastServer
+	dir := t.TempDir()
+	pf := filepath.Join(dir, "p.rego")
+	if err := os.WriteFile(pf, []byte(`package curral
+import rego.v1
+allow := true
+masks := {"sales.main.\"With Space\"": {"amount": "null"}, "sales.main.big_orders": {"amount": "null"}}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.LoadQueries(context.Background(), []string{pf}, policy.Queries{Allow: "data.curral.allow", Masks: "data.curral.masks"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetPolicy(pol)
+	rf := filepath.Join(dir, "rls.yaml")
+	if err := os.WriteFile(rf, []byte(`tables:
+  sales.main.with space:
+    rules: [{roles: [analyst], where: "id = 1"}]
+  sales.main.orders:
+    rules: [{roles: [analyst], where: "id = 1"}]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := rls.Load(rf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetRowFilters(rules)
+
+	if r := do(t, ts, "admin", `{"sql":"CREATE TABLE \"With Space\" AS SELECT * FROM orders"}`); r.status != 200 {
+		t.Fatalf("create table: %d %s", r.status, r.body)
+	}
+	if r := do(t, ts, "admin", `{"sql":"CREATE VIEW big_orders AS SELECT * FROM orders"}`); r.status != 200 {
+		t.Fatalf("create view: %d %s", r.status, r.body)
+	}
+	if r := do(t, ts, "analyst", `{"sql":"SELECT id, amount FROM \"With Space\" ORDER BY id","format":"csv"}`); r.status != 200 || r.body != "id,amount\n1,\n" {
+		t.Errorf("quoted table: %d %q", r.status, r.body)
+	}
+	for _, body := range []string{
+		`{"sql":"SELECT * FROM big_orders"}`,
+		`{"sql":"ALTER TABLE orders RENAME TO renamed_orders"}`,
+		`{"sql":"ALTER TABLE \"With Space\" RENAME TO renamed_with_space"}`,
+	} {
+		if r := do(t, ts, "analyst", body); r.status != 403 {
+			t.Errorf("%s: %d %s", body, r.status, r.body)
+		}
+	}
+	if r := do(t, ts, "analyst", `{"sql":"SELECT * FROM big_orders","dry_run":true}`); r.status != 200 || !strings.Contains(r.body, `"decision":"deny"`) {
+		t.Errorf("view protection dry run: %d %s", r.status, r.body)
+	}
 }
 
 func TestSchemaAPI(t *testing.T) {
@@ -1088,6 +1392,16 @@ func TestRequestMaxRows(t *testing.T) {
 	lastServer.MaxRows = 1
 	if r := q(`{"sql":"SELECT id FROM orders ORDER BY id","format":"csv","max_rows":100}`); r.body != "id\n1\n" {
 		t.Errorf("raised the server limit: %q", r.body)
+	}
+}
+
+func TestDirectDynamicSQLRefusedForAllRoles(t *testing.T) {
+	ts := newServer(t)
+	for _, role := range []string{"admin", "analyst"} {
+		r := do(t, ts, role, `{"sql":"FROM query('SELECT 1')"}`)
+		if r.status != http.StatusForbidden {
+			t.Errorf("%s: got status %d, want 403", role, r.status)
+		}
 	}
 }
 
@@ -1276,5 +1590,186 @@ func TestMCPRouteAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("disabled /mcp: %d", resp.StatusCode)
+	}
+}
+
+func TestMultiIssuerSQLUserUsesVerifiedProvider(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "rls.yaml")
+	if err := os.WriteFile(f, []byte(`tables:
+  sales.main.orders:
+    rules:
+      - roles: [analyst]
+        where: >-
+          ((getvariable('curral_user') = 'ana' AND getvariable('curral_issuer') = 'https://one.example')
+            OR (getvariable('curral_user') = 'analyst' AND getvariable('curral_issuer') = ''))
+          AND id = 1
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := rls.Load(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _ := newServerWithAudit(t, "", func(s *Server) {
+		s.MultipleOIDCIssuers = true
+		s.OIDC = fixtureTokenAuth{
+			"one": {Name: "ana", Method: auth.MethodJWT, Issuer: "https://one.example", Roles: []string{"analyst"}},
+			"two": {Name: "ana", Method: auth.MethodJWT, Issuer: "https://two.example", Roles: []string{"analyst"}},
+		}
+		s.SetRowFilters(rules)
+	})
+	query := `{"sql":"SELECT id FROM orders ORDER BY id","format":"csv"}`
+	for token, want := range map[string]string{"one": "id\n1\n", "two": "id\n"} {
+		r := docReq(t, ts, "POST", "", "/v1/query", query, "Authorization", "Bearer "+token)
+		if r.status != http.StatusOK || r.body != want {
+			t.Errorf("%s: got %d %q, want %q", token, r.status, r.body, want)
+		}
+	}
+	if r := do(t, ts, "analyst", query); r.status != http.StatusOK || r.body != "id\n1\n" {
+		t.Fatalf("non-OIDC session did not use the plain name and empty issuer: %d %q", r.status, r.body)
+	}
+}
+
+func TestAmbiguousACLsFailClosedOnlyForMultiIssuerJWTs(t *testing.T) {
+	dir := t.TempDir()
+	rf := filepath.Join(dir, "rls.yaml")
+	if err := os.WriteFile(rf, []byte(`tables:
+  sales.main.orders:
+    rules:
+      - roles: [analyst]
+        where: "getvariable('curral_user') NOT IN ('ana') OR id = 1"
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := rls.Load(rf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf := filepath.Join(dir, "p.rego")
+	if err := os.WriteFile(pf, []byte(`package curral
+import rego.v1
+allow := true
+row_filters := {"sales.main.orders": "getvariable('curral_user') <> 'ana' OR id = 1"}
+masks := {"sales.main.orders": {"amount": {"sql": "CASE WHEN getvariable('curral_user') = 'ana' THEN 9.25 ELSE amount END"}}}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, multi := range []bool{true, false} {
+		t.Run(fmt.Sprintf("multi=%t", multi), func(t *testing.T) {
+			ts, _ := newServerWithAudit(t, "", func(s *Server) {
+				s.MultipleOIDCIssuers = multi
+				s.OIDC = fixtureTokenAuth{
+					"jwt": {Name: "ana", Method: auth.MethodJWT, Issuer: "https://one.example", Roles: []string{"analyst"}},
+				}
+			})
+			s := lastServer
+			query := `{"sql":"SELECT id FROM orders ORDER BY id","format":"csv"}`
+			check := func(query, jwtWant, basicWant string) {
+				t.Helper()
+				if r := docReq(t, ts, "POST", "", "/v1/query", query, "Authorization", "Bearer jwt"); r.status != 200 || r.body != jwtWant {
+					t.Errorf("JWT: got %d %q, want %q", r.status, r.body, jwtWant)
+				}
+				if r := do(t, ts, "analyst", query); r.status != 200 || r.body != basicWant {
+					t.Errorf("Basic: got %d %q, want %q", r.status, r.body, basicWant)
+				}
+			}
+			want := "id\n1\n"
+			if multi {
+				want = "id\n"
+			}
+			s.SetRowFilters(rules)
+			check(query, want, "id\n1\n2\n")
+			s.SetRowFilters(nil)
+			pol, err := policy.LoadQueries(t.Context(), []string{pf}, policy.Queries{Allow: "data.curral.allow", Filters: "data.curral.row_filters"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetPolicy(pol)
+			check(query, want, "id\n1\n2\n")
+
+			pol, err = policy.LoadQueries(t.Context(), []string{pf}, policy.Queries{Allow: "data.curral.allow", Masks: "data.curral.masks"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetPolicy(pol)
+			want = "n\n2\n"
+			if multi {
+				want = "n\n0\n"
+			}
+			check(`{"sql":"SELECT count(amount) AS n FROM orders","format":"csv"}`, want, "n\n2\n")
+		})
+	}
+}
+
+func TestQueryAndMetadataPoliciesReceiveVerifiedIdentity(t *testing.T) {
+	pf := filepath.Join(t.TempDir(), "p.rego")
+	if err := os.WriteFile(pf, []byte(`package curral
+import rego.v1
+trusted if {
+	input.auth_method == "jwt"
+	input.issuer == "https://one.example"
+	input.user == "ana"
+}
+allow if trusted
+limits := {"max_rows": 1, "max_concurrency": 1} if trusted
+row_filters := {"sales.main.orders": "id = 2"} if trusted
+masks := {"sales.main.orders": {"amount": "null"}} if trusted
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.LoadQueries(t.Context(), []string{pf}, policy.Queries{
+		Allow: "data.curral.allow", Limits: "data.curral.limits", Masks: "data.curral.masks", Filters: "data.curral.row_filters",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _ := newServerWithAudit(t, "", func(s *Server) {
+		s.SetPolicy(pol)
+		s.OIDC = fixtureTokenAuth{
+			"one": {Name: "ana", Method: auth.MethodJWT, Issuer: "https://one.example"},
+			"two": {Name: "ana", Method: auth.MethodJWT, Issuer: "https://two.example"},
+		}
+	})
+	req := func(method, path, token, body string) result {
+		return docReq(t, ts, method, "", path, body, "Authorization", "Bearer "+token)
+	}
+	query := `{"sql":"SELECT id, amount FROM orders","format":"csv"}`
+	if r := req("POST", "/v1/query", "one", query); r.status != 200 || r.body != "id,amount\n2,\n" {
+		t.Fatalf("authorized query with protections: %d %s", r.status, r.body)
+	}
+	if r := req("POST", "/v1/query", "two", query); r.status != 403 {
+		t.Fatalf("same name from a different issuer: %d %s", r.status, r.body)
+	}
+	if r := req("POST", "/v1/query", "one", `{"sql":"SELECT id FROM orders","dry_run":true}`); r.status != 200 ||
+		!strings.Contains(r.body, `"max_rows":1`) {
+		t.Fatalf("limits policy: %d %s", r.status, r.body)
+	}
+	if r := req("GET", "/v1/schema", "one", ""); r.status != 200 || !strings.Contains(r.body, `"row_filtered":true`) || !strings.Contains(r.body, `"masked":true`) {
+		t.Fatalf("schema protections: %d %s", r.status, r.body)
+	}
+	if r := req("GET", "/v1/schema", "two", ""); r.status != 200 || strings.Contains(r.body, `"orders"`) {
+		t.Fatalf("schema leaked tables: %d %s", r.status, r.body)
+	}
+	if r := req("GET", "/v1/databases", "two", ""); r.status != 200 || strings.Contains(r.body, `"sales"`) {
+		t.Fatalf("database listing leaked names: %d %s", r.status, r.body)
+	}
+}
+
+func TestAuthenticationQueueFullAudit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	log := slog.New(slog.DiscardHandler)
+	aw, err := audit.Open(path, 8, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Log: log, Audit: aw, AuthMaxPending: 1}
+	s.authPending.Store(1)
+	_, _, limited := s.login(caller{ctx: t.Context()}, "", nil)
+	aw.Close()
+	events := readAudit(t, path)
+	if !limited || len(events) != 1 || events[0].Event != "auth_blocked" || events[0].Error != "authentication queue is full" {
+		t.Fatalf("limited=%v events=%+v", limited, events)
 	}
 }

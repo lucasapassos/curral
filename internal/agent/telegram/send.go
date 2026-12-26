@@ -274,6 +274,6 @@ func (c *Channel) SendProposal(ctx context.Context, t agentapi.Target, proposalI
 	if err != nil {
 		return err
 	}
-	c.proposals.put(msgKey(t.Chat, id), last)
+	c.proposals.put(msgKey(t.Chat, id), proposalMessage{id: proposalID, text: last})
 	return nil
 }

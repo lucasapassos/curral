@@ -5,6 +5,228 @@ notes are taken from its section here.
 
 ## [Unreleased]
 
+## [v0.11.0] - 2026-12-26
+
+Fixes from a security audit of the whole codebase. Several defaults and
+refusals change: read "Before upgrading" and run `curral check` with your own
+configuration first.
+
+### Before upgrading
+
+- **Several OIDC providers:** each `identities:` entry for JWT users needs the
+  exact `issuer`. Entries without one no longer grant roles, and `curral check`
+  warns about them. Domain patterns need a verified e-mail claim.
+- **Row filters with several OIDC providers:** a rule with `users:` needs the
+  `issuer` those people log in with. Without it, a matching JWT user sees zero
+  rows of the table. The same happens with a filter that reads `curral_user`
+  but not the new `curral_issuer` variable; such a mask gives NULL. Compare both
+  with your ACL table. `curral check` names the YAML rules; Rego rules warn when
+  a query uses them, and can compare the new `input.issuer`.
+- **Document writes without a `docs_allow` rule** used to be denied to everyone.
+  Built-in rules now apply: the role `admin` writes any document, and the new
+  role `docs_writer` creates documents and changes its own. To keep documents
+  read-only, add `default docs_allow := false` to the policy. A policy that
+  already defines `docs_allow` is not affected.
+- **Errors for people with a filter or mask:** any failure of their query
+  reads `protected query failed`, with the request id. In the `redacted` and
+  `hash` audit modes, the logs of every query keep the error's category and not
+  its text; `--audit-sql full` keeps the text.
+- **Author-only document policies:** use `input.author_matches`. With several
+  OIDC providers, documents written before this version do not record their
+  author's provider, so only a non-author grant, such as an admin role, can
+  change them.
+- **OIDC e-mail:** providers using `user_claim: email` now require
+  `email_verified`. Set `require_email_verified: false` for a trusted provider
+  that omits the claim. JWTs must carry `exp`, and those above 16 KiB are
+  refused (`--oidc-max-token-bytes`, 0 for no limit).
+- **Listen address:** `curral serve` listens on `127.0.0.1:8080` by default.
+  Set `--listen` or `CURRAL_LISTEN` for remote clients. The Docker images still
+  listen on `:8080`.
+- **Docker Compose:** the `tls` profile binds Caddy's ports 80 and 443 to
+  `127.0.0.1` by default. For remote access, set `CURRAL_TLS_BIND` and
+  `CURRAL_CONFIG_DIR` with your own configuration and credentials, then rerun
+  `docker compose --profile tls up -d`.
+- **Dynamic SQL functions** (`query()`, `query_table()`, `postgres_query()`,
+  `postgres_execute()` and others listed in docs/security.md) return 403 for
+  every role, admin included. So does any statement that names a stored view or
+  macro using one, directly or through another. `curral check` names them.
+- **`COPY ... TO`** is refused for every role, even with external access
+  enabled. Export with a SELECT through the API. `COPY ... FROM` still works.
+- **Row filters and masks** must name physical tables: a rule on a view stops
+  startup. Table names without a catalog inside a rule resolve in the server's
+  default database, and user macros in a rule need their full name. People with
+  a filter or mask cannot use macros or table functions curral cannot verify.
+- **Policies that compare `input.targets`:** an existing local table is now
+  named as in `input.tables`. Names with spaces, accents or other special
+  characters are quoted, as in `sales.main."região"`, and letter case is the
+  catalog's. A deny rule with the old spelling stops matching.
+- **`EXPLAIN`** needs the permissions of the statement it explains.
+- **Semantic documents:** reading them, and the document counts of
+  `/v1/schema`, needs at least one effective role. New limits, each with a flag
+  where 0 means none: 10,000 documents, 256 MiB, 50 SQL examples per document,
+  30 s to validate the SQL of a write, 4 KiB per search question and 16 KiB of
+  each document sent to Jev. A store already above them still loads.
+- **Flight SQL limits**, each with a flag: 64 streams per connection, 4 MiB per
+  message, and for bound parameters 16 MiB and 100,000 rows per update. Nested
+  parameter values are refused: send them as text with a SQL cast. A session
+  ends 12 hours after the password login, even if the client renews it.
+- **Skill scripts** refuse remote `http://` unless `CURRAL_ALLOW_HTTP=1`.
+- **Chat agent:** `max_sessions_per_user` allows 3 live conversations per
+  person by default. A change of roles, policy or row filters starts a new
+  history.
+
+- **Names in the policy input:** lake schemas and tables, which match any letter
+  case, arrive in lower case in `input.tables` and `input.targets`. A policy that
+  compares them with capitals stops matching.
+- **Settings and catalog functions:** `duckdb_settings()`, `duckdb_secrets()`,
+  `which_secret()` and `current_setting()` return 403 for every role, except
+  `current_setting('TimeZone')` and `current_setting('Calendar')`.
+- **Selecting a database** (the `database` field, Flight SQL catalog) needs a
+  database that `/v1/schema` lists for the caller. Any other returns 403,
+  existing or not, also for roles that can only write to it.
+- **Dry runs** count against the concurrency quota (429 when over it). A denied
+  one repeats only the names written in the SQL, and an allowed one leaves out
+  view sources the caller cannot read; `admin` still sees everything.
+- **Quotas of delegated users** are counted per delegating key.
+- **Reload (`SIGHUP`):** a table whose changed row filter does not validate is
+  refused until a reload fixes it, while the new users, keys and policy take
+  effect. Before, the whole reload was discarded.
+- **Browsers:** writes coming from another site return 403. A reverse proxy must
+  keep `Host`, or be in `--trusted-proxy` and send `X-Forwarded-Host` and
+  `X-Forwarded-Proto`. Skill scripts are served over HTTPS or to a loopback
+  address only.
+- **HTTP connections** close after 2 minutes idle, or when a read or write stays
+  blocked for 30 seconds (`--http-idle-timeout`, `--http-progress-timeout`).
+- **Spill files** of queries larger than memory are encrypted. `init_sql` can turn
+  that off with `SET temp_file_encryption = false`.
+
+### Checking production before upgrading
+
+Written so that a person or an agent can follow it. Steps 1, 3 and 4 only read
+files. Run them where the audit log and the configuration are, and stop at any
+result that is not listed as expected.
+
+**1. Search the audit log for what is now refused.** It needs `jq`, and
+`--audit-sql` as `redacted` (the default) or `full`: `hash` keeps no SQL text.
+Set `LOGS` to the current file and the rotated ones, `.gz` included.
+
+```bash
+LOGS="/var/log/curral/audit.jsonl*"
+
+# Functions refused for every role, admin included.
+BLOCKED='query|query_table|duckdb_table_sample|read_duckdb'
+BLOCKED="$BLOCKED|json_execute_serialized_sql|json_serialize_plan"
+BLOCKED="$BLOCKED|mysql_query|mysql_execute|postgres_query|postgres_execute"
+BLOCKED="$BLOCKED|sqlite_query|sqlite_scan|sqlite_attach"
+BLOCKED="$BLOCKED|quack_query|quack_query_by_name"
+BLOCKED="$BLOCKED|ducklake_table_changes|ducklake_table_insertions|ducklake_table_deletions"
+BLOCKED="$BLOCKED|table_changes|table_insertions|table_deletions|__internal_uc_plan_table_scan"
+# Settings and secrets. current_setting('TimeZone') and ('Calendar') still work,
+# but a redacted log shows every argument as ?, so look at each of those.
+BLOCKED="$BLOCKED|current_setting|duckdb_settings|duckdb_secrets|which_secret"
+
+events() { zcat -f $LOGS | jq -rR 'fromjson? | select(.event == "query" or .event == "prepare" or .event == "dry_run")
+  | [.ts, .user, .actor // "-", .status, (.sql // "" | gsub("\\s+"; " "))] | join("\t")'; }
+
+echo "events read:            $(events | wc -l)"
+echo "events without the SQL: $(events | awk -F'\t' '$5 == ""' | wc -l)"
+echo "--- blocked functions"
+events | grep -iP "\b($BLOCKED)\b\"? ?\(" | tail -50
+echo "--- COPY ... TO"
+events | grep -iP "\t(EXPLAIN (ANALYZE )?)?COPY\b.* TO\b" | tail -50
+```
+
+Expected: many events read, none without the SQL, and nothing under the two
+headings. Events without the SQL are statements the log could not redact: this
+search says nothing about them. If "events read" is 0, the path is wrong or
+auditing is off, and the search proves nothing.
+
+**2. Run the new version's `curral check`** with production's flags or `CURRAL_*`
+variables. It opens the databases and runs `init_sql`, and a local `.duckdb` file
+opens in one process at a time, so do not point it at files a running server
+uses: use a copy of them, or a maintenance window. It serves nothing.
+
+```bash
+curral check 2>&1 | tee check.log
+grep -E 'level=(WARN|ERROR)' check.log
+```
+
+Expected: a last line starting with `ok:`. These warnings need action:
+
+- `local catalog definition uses blocked dynamic SQL`: a stored view or macro
+  calls a function from step 1. Create it again with its SQL written directly.
+- Warnings about `identities` or row-filter users without an `issuer`.
+- A row filter or mask that names a view stops the check: name its tables.
+
+**3. Look for these in the configuration.**
+
+| Where | Look for | Do |
+| --- | --- | --- |
+| Users file | `identities:` entries without `issuer`, when there are several OIDC providers | add the exact issuer |
+| Row-filter file | `users:` rules without `issuer`; `getvariable('curral_user')` without `curral_issuer` | add them |
+| OIDC providers | `user_claim: email` and a provider that omits `email_verified` | `require_email_verified: false`, only if trusted |
+| Policy | `input.targets` or `input.tables` compared with capitals, or with names holding spaces or accents | use the new spelling |
+| Policy | documents in use and no `docs_allow` rule | the built-in rules apply: see above |
+| Start command | no `--listen` and remote clients | set it |
+| Reverse proxy | `Host` changed, or `X-Forwarded-Proto` missing | keep `Host`, add `--trusted-proxy` |
+
+**4. Look for the function names of step 1 in saved SQL too:** dashboards, dbt
+projects, scheduled jobs and scripts. A job that runs once a month may not be in
+the logs.
+
+```bash
+grep -rniP "\b($BLOCKED)\b\"?\s*\(" path/to/sql path/to/dashboards
+```
+
+### Security
+
+- Row filters and masks are applied to sources verified in the syntax tree and
+  the final plan. Protected queries take a few milliseconds longer; see
+  docs/authorization.md. They do not list the attached lakes on each request.
+- The tokenizer refuses SQL it cannot split exactly as DuckDB does, and accepts
+  unquoted accented names.
+- Every Flight SQL execution is inspected again with its own parameters, and
+  session variables are set before the statement is prepared.
+- Parallel login attempts count against the lockout before the password is
+  checked, and at most 1,024 checks wait at once (`--auth-max-pending`).
+- Per-user quotas, audit events and document authorship tell apart people with
+  the same name in different providers. Audit events gain `issuer`.
+- A delegating key's `allowed_roles` no longer drops a row filter tied to a
+  role it removes.
+- `isolate: true` on a table of the row-filter file copies the admitted rows,
+  already masked, before the caller's SQL runs, so failures cannot reveal hidden
+  rows. It costs a scan per query: see docs/authorization.md.
+- Flight SQL authenticates before reading a request, validates parameters
+  before using them, checks the user again as each statement starts, frees the
+  query slot of a stalled reader at the timeout, and answers a failed handler
+  with an error without stopping the server.
+- A query or listing that ends in an internal failure is recorded in the audit
+  log and frees its place in the queue.
+- Role grants from JWTs are scoped by issuer. Failed-login tracking and the
+  password cache are bounded.
+- Document writes are validated outside the store lock, checked by the policy
+  before errors that depend on the catalog, and refused with 412 when the
+  document changed meanwhile.
+- The clients, the MCP bridge and the skill scripts refuse redirects, and saved
+  credentials are only sent to the server they were saved for.
+- The chat agent bounds charts, answers, queues and conversations, and binds
+  histories to the person's permissions.
+- Audit metadata is bounded without dropping table names, and pending events
+  are written again after the log recovers. Catalog cache fills no longer race
+  with writes.
+- Users, policy and row filters are replaced together on a reload, and each
+  request uses one version of the three. Credentials are checked again once the
+  request body has arrived.
+- Refused logins share an audit sampler with a `suppressed` count, IPv6 lockouts
+  group addresses by /64, and requests without credentials do not count.
+- Shutdown waits for running requests before closing the audit log.
+- `--mask-salt-file` reads the salt of the `hash` mask from a file.
+- A timeout or a client that leaves interrupts planning, not only execution.
+- With `--docs-scope schema`, a short name that fitted a dropped table does not
+  start to fit another one.
+- Releases are built without shared caches, with pinned actions and Python
+  packages checked by hash.
+
 ## [v0.10.0] - 2026-12-20
 
 An optional built-in chat agent for Slack and Telegram, document writes over

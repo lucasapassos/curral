@@ -138,17 +138,18 @@ type applied struct {
 }
 
 type fakeBackend struct {
-	mu       sync.Mutex
-	known    map[string]bool
-	issued   map[string]agentapi.Session // token -> session
-	revoked  map[string]bool
-	applied  []applied
-	applyErr error            // returned to every approver
-	deny     map[string]error // returned to these subjects only
-	summary  string           // of a successful write; a default when empty
-	calls    int              // ApplyDoc calls, applied or not
-	gate     chan struct{}    // when set, ApplyDoc waits for it to close
-	entered  chan struct{}    // when set, ApplyDoc signals here on entry
+	mu            sync.Mutex
+	known         map[string]bool
+	authorization map[string]string
+	issued        map[string]agentapi.Session // token -> session
+	revoked       map[string]bool
+	applied       []applied
+	applyErr      error            // returned to every approver
+	deny          map[string]error // returned to these subjects only
+	summary       string           // of a successful write; a default when empty
+	calls         int              // ApplyDoc calls, applied or not
+	gate          chan struct{}    // when set, ApplyDoc waits for it to close
+	entered       chan struct{}    // when set, ApplyDoc signals here on entry
 
 	// CanApplyDoc: may lists the subjects the docs policy allows (nil: as
 	// ApplyDoc would decide, by applyErr and deny); checkErr is returned to
@@ -216,6 +217,18 @@ func (b *fakeBackend) Known(subject string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.known[subject]
+}
+
+func (b *fakeBackend) AuthorizationFingerprint(subject string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.known[subject] {
+		return ""
+	}
+	if authz := b.authorization[subject]; authz != "" {
+		return authz
+	}
+	return "initial-access"
 }
 
 func (b *fakeBackend) ApplyDoc(_ context.Context, approver agentapi.Session, p agentapi.DocProposal) (string, error) {
@@ -292,13 +305,14 @@ func testConfig(t *testing.T) *Config {
 		t.Fatal(err)
 	}
 	return &Config{
-		Model:       "fake/model",
-		PiBin:       exe,
-		SessionDir:  filepath.Join(t.TempDir(), "sessions"),
-		IdleTimeout: time.Hour,
-		TurnTimeout: 20 * time.Second,
-		MaxSessions: 8,
-		DocsWrite:   true,
+		Model:              "fake/model",
+		PiBin:              exe,
+		SessionDir:         filepath.Join(t.TempDir(), "sessions"),
+		IdleTimeout:        time.Hour,
+		TurnTimeout:        20 * time.Second,
+		MaxSessions:        8,
+		MaxSessionsPerUser: DefaultMaxSessionsPerUser,
+		DocsWrite:          true,
 		Slack: &SlackConfig{
 			AppToken: "xapp-1", BotToken: "xoxb-1",
 			Users: map[string]string{
@@ -310,7 +324,7 @@ func testConfig(t *testing.T) *Config {
 	}
 }
 
-func newTestManager(t *testing.T, cfg *Config, b *fakeBackend) *Manager {
+func newTestManager(t *testing.T, cfg *Config, b authorizationBackend) *Manager {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if testing.Verbose() {

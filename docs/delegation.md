@@ -34,7 +34,9 @@ api_keys:
   `identities:` maps the subject's roles, Curral keeps only the intersection
   with `allowed_roles`. It never grants roles the subject does not have, and
   requires `delegation: true`. When set, it is exposed as
-  `input.actor.allowed_roles` and in `GET /v1/capabilities`.
+  `input.actor.allowed_roles` and in `GET /v1/capabilities`. Curral intersects
+  row filters selected before and after the ceiling, from both the YAML file
+  and the policy.
 - `max_concurrency` caps simultaneous requests for the API key (for a
   delegating key, across all its effective identities), enforced before
   entering the global DuckDB queue. See [fairness](authorization.md#fairness-between-users).
@@ -171,9 +173,10 @@ masks := {"sales.main.orders": {"customer_email": "redact"}} if {
 }
 ```
 
-Without such rules, a delegating key can assert any subject, including one
-that an `identities:` entry maps to roles for your own OIDC users. Keep those
-entries and your rules scoped to the actor.
+Without such rules, a delegating key can assert a subject that matches an
+unscoped `identities:` entry. Set `issuer` on entries intended only for
+OIDC users. An unscoped domain pattern can match a delegated subject that
+is itself a plain e-mail address. Use exact entries for namespaced subjects.
 
 ## Row filters and masks
 
@@ -194,7 +197,10 @@ inside the SQL instead.
 Filters and SQL masks can read the structured identity from the JSON session
 variable `curral_identity` (empty when not delegated), for example
 `json_extract_string(getvariable('curral_identity'), '$.page.slug')`, next to
-`curral_user` and `curral_roles`. Session variables never outlive the request.
+`curral_user` and `curral_roles`. When a ceiling drops roles, SQL predicates
+keep the subject's original `curral_roles` so they retain their restrictions.
+Authorization and limits use the capped roles. Session variables never
+outlive the request.
 Schema discovery, dry runs, protections and per-user concurrency all use the
 effective identity. Restrictions on views and macros over protected remote
 tables keep failing closed.

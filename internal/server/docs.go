@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,19 +19,22 @@ import (
 	"github.com/lucasapassos/curral/internal/engine"
 )
 
-// Semantic documents: every authenticated user reads them (all of them, or
-// with --docs-scope schema only those about tables they may query); the
-// policy's docs decision says who creates, updates and deletes them.
+// Semantic documents require an effective role to read. The scope determines
+// which documents a caller can read, and the docs policy decides who writes.
+
+const docReadRoleRequired = "reading semantic documents requires at least one effective role"
 
 var (
-	errDocDenied  = errors.New("not allowed to write semantic documents")
-	errDocPolicy  = errors.New("policy evaluation failed")
-	errDocCatalog = errors.New("catalog unavailable: write refused")
+	errDocDenied     = errors.New("not allowed to write semantic documents")
+	errDocPolicy     = errors.New("policy evaluation failed")
+	errDocCatalog    = errors.New("catalog unavailable: write refused")
+	errDocAudit      = errors.New("audit log unavailable: write refused")
+	errDocSQLTimeout = errors.New("document SQL validation exceeded its time limit")
 )
 
 // Values of --docs-scope.
 const (
-	DocsScopeAll    = "all"    // every authenticated user reads every document
+	DocsScopeAll    = "all"    // any caller with a role reads every document
 	DocsScopeSchema = "schema" // documents about tables need a readable table
 )
 
@@ -62,29 +66,79 @@ func ValidDocsSQL(v string) bool {
 }
 
 // docSQLError is a document SQL statement that failed validation in strict mode.
-type docSQLError struct{ msg string }
+type docSQLError struct {
+	msg       string
+	protected *engine.ProtectedQueryError
+}
 
 func (e *docSQLError) Error() string { return e.msg }
 
 // validateDocSQLs checks every SQL example in d against the engine without
 // executing it, according to mode (--docs-validate-sql): off does nothing,
 // warn logs failures and allows the write, strict returns a 400 error.
-func (s *Server) validateDocSQLs(ctx context.Context, mode string, ev *audit.Event, d *docs.Doc) error {
+func (s *Server) validateDocSQLs(ctx context.Context, mode string, ev *audit.Event, d *docs.Doc, principal *auth.Principal, showDetails bool) error {
 	if mode == "" || mode == DocsSQLOff || s.Engine == nil || d == nil || len(d.Context.SQLs) == 0 {
 		return nil
 	}
-	for i, item := range d.Context.SQLs {
-		if err := s.Engine.ValidateSQL(ctx, item.SQL); err != nil {
-			if mode == DocsSQLStrict {
-				return &docSQLError{msg: fmt.Sprintf("context.sqls[%d].sql: %s", i, engine.PublicError(err))}
+	limits := docs.DefaultLimits()
+	if s.Docs != nil {
+		limits = s.Docs.Limits()
+	}
+	validate := s.Engine.ValidateSQL
+	if principal != nil {
+		validate = func(ctx context.Context, sql string) error {
+			run := s.runQuery(ctx, principal, &audit.Event{}, queryCall{sql: sql, dryRun: true, quotaHeld: true})
+			switch {
+			case run.policyE != nil:
+				return errDocPolicy
+			case protectedQueryFailure(run.err):
+				return run.err
+			case errors.Is(run.err, engine.ErrDryRun):
+				return nil
+			case run.allowed, !run.policyCalled:
+				return run.err
+			default:
+				// The request cannot verify an example over unreadable data.
+				return nil
 			}
+		}
+	}
+	return s.validateDocSQLBatch(ctx, limits.SQLValidationTimeout, mode, ev, d, validate, showDetails)
+}
+
+func (s *Server) validateDocSQLBatch(ctx context.Context, timeout time.Duration, mode string, ev *audit.Event, d *docs.Doc, validate func(context.Context, string) error, showDetails bool) error {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, timeout, errDocSQLTimeout)
+		defer cancel()
+	}
+	for i, item := range d.Context.SQLs {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		err := validate(ctx, item.SQL)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err != nil {
 			if s.Log != nil {
 				var reqID, user string
 				if ev != nil {
 					reqID, user = ev.RequestID, ev.User
 				}
 				s.Log.Warn("document sql failed validation",
-					"request_id", reqID, "user", user, "doc", d.ID, "index", i, "err", err)
+					"request_id", reqID, "user", user, "doc", d.ID, "index", i, "err", s.queryLogError(err))
+			}
+			if mode == DocsSQLStrict {
+				message := "validation failed"
+				var protected *engine.ProtectedQueryError
+				var queryErr *engine.QueryError
+				if errors.As(err, &protected) {
+					message = protected.Error()
+				} else if showDetails && errors.As(err, &queryErr) {
+					message = engine.PublicError(err)
+				}
+				return &docSQLError{msg: fmt.Sprintf("context.sqls[%d].sql: %s", i, message), protected: protected}
 			}
 		}
 	}
@@ -92,8 +146,8 @@ func (s *Server) validateDocSQLs(ctx context.Context, mode string, ev *audit.Eve
 }
 
 // ValidateAllDocsSQL validates every SQL example in every stored document
-// according to mode, returning a list of failure descriptions (empty when off
-// or all valid).
+// for the local operator running curral check. It uses the full catalog and
+// returns failure descriptions when validation is enabled.
 func (s *Server) ValidateAllDocsSQL(ctx context.Context, mode string) []string {
 	if mode == "" || mode == DocsSQLOff || s.Engine == nil || s.Docs == nil {
 		return nil
@@ -105,7 +159,7 @@ func (s *Server) ValidateAllDocsSQL(ctx context.Context, mode string) []string {
 				msg := fmt.Sprintf("%s: context.sqls[%d].sql: %s", d.ID, i, engine.PublicError(err))
 				failures = append(failures, msg)
 				if s.Log != nil {
-					s.Log.Warn("document sql failed validation", "doc", d.ID, "index", i, "err", err)
+					s.Log.Warn("document sql failed validation", "doc", d.ID, "index", i, "err", s.queryLogError(err))
 				}
 			}
 		}
@@ -128,16 +182,17 @@ func (s *Server) docCatalog(ctx context.Context, ev *audit.Event) (*docs.Catalog
 	if s.Engine == nil {
 		return docs.NewCatalog(nil), nil
 	}
-	var names []string
+	var names, schemas []string
 	_, err := s.Engine.Schema(ctx, engine.SchemaFilter{}, func(_ context.Context, t engine.TableSchema, _ engine.Inspection) (bool, error) {
-		names = append(names, t.Qualified())
+		names = append(names, documentTableName(t))
+		schemas = append(schemas, t.Database+"."+t.Schema)
 		return false, nil // the names are all that is needed
 	})
 	if err != nil {
 		s.Log.Error("document write refused: catalog unavailable", "request_id", ev.RequestID, "err", err)
 		return nil, errDocCatalog
 	}
-	return docs.NewCatalog(names), nil
+	return docs.NewCatalogWithSchemas(names, schemas), nil
 }
 
 // resolveDocNames rewrites the tables and schemas d names to their
@@ -153,7 +208,7 @@ func (s *Server) resolveDocNames(catalog *docs.Catalog, ev *audit.Event, d *docs
 		return err
 	}
 	if len(unresolved) > 0 {
-		s.Log.Warn("document names not in the catalog", "request_id", ev.RequestID, "user", ev.User, "names", unresolved)
+		s.Log.Warn("document names not in the catalog", "request_id", ev.RequestID, "user", ev.User, "issuer", ev.Issuer, "names", unresolved)
 	}
 	return nil
 }
@@ -174,20 +229,33 @@ func (s *Server) catalogScope(r *http.Request, p *auth.Principal) (*docs.Scope, 
 	if s.Engine == nil {
 		return docs.NewScope(nil, nil), http.StatusOK, ""
 	}
-	var all []string
+	var all, allSchemas []string
 	tables, status, msg := s.listSchema(r.Context(), p, s.newEvent(r, "docs_scope", p), engine.SchemaFilter{},
-		func(t engine.TableSchema) bool { all = append(all, t.Qualified()); return true })
+		func(t engine.TableSchema) bool {
+			all = append(all, documentTableName(t))
+			allSchemas = append(allSchemas, t.Database+"."+t.Schema)
+			return true
+		})
 	if status != http.StatusOK {
 		return nil, status, msg
 	}
-	return docs.NewScope(all, qualifiedNames(tables)), http.StatusOK, ""
+	visibleSchemas := make([]string, 0, len(tables))
+	for _, t := range tables {
+		visibleSchemas = append(visibleSchemas, t.Database+"."+t.Schema)
+	}
+	return docs.NewScopeWithRetiredTables(all, qualifiedNames(tables), allSchemas, visibleSchemas, s.Engine.RetiredTableNames()), http.StatusOK, ""
+}
+
+// Documents already stored on disk use decoded catalog fields.
+func documentTableName(t engine.TableSchema) string {
+	return t.Database + "." + t.Schema + "." + t.Name
 }
 
 // qualifiedNames are the database.schema.table names of tables.
 func qualifiedNames(tables []engine.TableSchema) []string {
 	out := make([]string, len(tables))
 	for i, t := range tables {
-		out[i] = t.Qualified()
+		out[i] = documentTableName(t)
 	}
 	return out
 }
@@ -281,6 +349,9 @@ func (a docAccess) view(d docs.Doc, header bool) (any, *access) {
 // otherwise listed and audited as for the documents themselves. A status
 // other than 200 comes with the message the client may see.
 func (s *Server) countDocs(r *http.Request, p *auth.Principal, tables []engine.TableSchema, scope *docs.Scope) (int, string) {
+	if len(p.Roles) == 0 {
+		return http.StatusForbidden, docReadRoleRequired
+	}
 	var allow func(docs.Doc) bool
 	if s.docsScope() == DocsScopeSchema {
 		if scope == nil {
@@ -347,13 +418,23 @@ func listedNames(values []string) []string {
 }
 
 func (s *Server) docRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/docs", s.authed(s.listDocs))
-	mux.HandleFunc("GET /v1/docs/{id}", s.authed(s.getDoc))
-	mux.HandleFunc("POST /v1/docs/search", s.authed(s.searchDocs))
-	mux.HandleFunc("POST /v1/docs", s.authedOn(surfaceWrite, s.docWriter("create")))
-	mux.HandleFunc("PUT /v1/docs/{id}", s.authedOn(surfaceWrite, s.docWriter("update")))
-	mux.HandleFunc("PATCH /v1/docs/{id}", s.authedOn(surfaceWrite, s.docWriter("update")))
-	mux.HandleFunc("DELETE /v1/docs/{id}", s.authedOn(surfaceWrite, s.docWriter("delete")))
+	mux.HandleFunc("GET /v1/docs", s.authed(docReader(s.listDocs)))
+	mux.HandleFunc("GET /v1/docs/{id}", s.authed(docReader(s.getDoc)))
+	mux.HandleFunc("POST /v1/docs/search", s.authed(docReader(s.searchDocs)))
+	mux.HandleFunc("POST /v1/docs", s.authedOn(surfaceWrite, s.docWriter("create", true)))
+	mux.HandleFunc("PUT /v1/docs/{id}", s.authedOn(surfaceWrite, s.docWriter("update", true)))
+	mux.HandleFunc("PATCH /v1/docs/{id}", s.authedOn(surfaceWrite, s.docWriter("update", true)))
+	mux.HandleFunc("DELETE /v1/docs/{id}", s.authedOn(surfaceWrite, s.docWriter("delete", true)))
+}
+
+func docReader(read handler) handler {
+	return func(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+		if len(p.Roles) == 0 {
+			writeError(w, http.StatusForbidden, docReadRoleRequired)
+			return
+		}
+		read(w, r, p)
+	}
 }
 
 // docSummary is a document without its body and SQL, for ?fields=header.
@@ -479,27 +560,43 @@ func (s *Server) getDoc(w http.ResponseWriter, r *http.Request, p *auth.Principa
 // The built-in chat agent turns some writes into proposals or checks
 // through ag (docAgent, in agent.go); without the agent build tag every
 // method of it is an empty stub the compiler removes.
-func (s *Server) docWriter(action string) handler {
+func (s *Server) docWriter(action string, recheck bool) handler {
 	return func(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 		start := time.Now()
 		ag := s.docAgent(r, p, action)
 		ev := s.newEvent(r, ag.event(action), p)
 		ev.Doc = r.PathValue("id")
-		ev.PolicySHA256 = s.Policy().SHA256
+		ev.PolicySHA256 = s.policyFor(r.Context()).SHA256
+		hideUntilAllowed := len(p.Roles) == 0 && r.Method != http.MethodPost
+		allowed := false
+		var diagnostic string
 		var reservation *audit.Reservation
+		defer func() {
+			if reservation != nil {
+				reservation.Release()
+			}
+		}()
 		finish := func(status int, decision, decidedBy, msg string) {
+			// A roleless caller can learn about an existing document through
+			// a mutation only once a docs policy grant has been established.
+			if hideUntilAllowed && !allowed && status >= http.StatusBadRequest {
+				w.Header().Del("Retry-After")
+				status, decision, decidedBy, msg = http.StatusForbidden, "deny", "policy", errDocDenied.Error()
+			}
+			if s.Audit != nil {
+				ev.Decision, ev.DecidedBy, ev.Status, ev.Error = decision, decidedBy, status, msg
+				if decidedBy == "protection" {
+					ev.Error = diagnostic
+				}
+				ev.TimingMS = map[string]float64{"total": ms(time.Since(start))}
+				if reservation != nil {
+					reservation.Write(ev)
+				} else {
+					s.Audit.Record(ev)
+				}
+			}
 			if msg != "" {
 				writeError(w, status, msg)
-			}
-			if s.Audit == nil {
-				return
-			}
-			ev.Decision, ev.DecidedBy, ev.Status, ev.Error = decision, decidedBy, status, msg
-			ev.TimingMS = map[string]float64{"total": ms(time.Since(start))}
-			if reservation != nil {
-				reservation.Write(ev)
-			} else {
-				s.Audit.Record(ev)
 			}
 		}
 
@@ -523,6 +620,20 @@ func (s *Server) docWriter(action string) handler {
 				finish(status, "error", "request", "invalid request body: "+err.Error())
 				return
 			}
+			if recheck {
+				r, p = s.refreshHTTPPrincipal(w, r, p, surfaceWrite)
+				if p == nil {
+					return
+				}
+				ag = s.docAgent(r, p, action)
+				ev = s.newEvent(r, ag.event(action), p)
+				ev.Doc = r.PathValue("id")
+				hideUntilAllowed = len(p.Roles) == 0 && r.Method != http.MethodPost
+				if status, msg := ag.refused(); status != 0 {
+					finish(status, "deny", "agent", msg)
+					return
+				}
+			}
 		}
 
 		// Under --docs-scope schema a document out of the caller's scope is
@@ -535,9 +646,11 @@ func (s *Server) docWriter(action string) handler {
 		// the store then insists on exactly this version, so a document
 		// changed in between is never written, or read back, unchecked.
 		ifMatch := r.Header.Get("If-Match")
-		if r.Method != http.MethodPost && s.docsScope() == DocsScopeSchema {
+		scopeSchema := s.docsScope() == DocsScopeSchema
+		stale := false
+		if r.Method != http.MethodPost && (scopeSchema || hideUntilAllowed) {
 			cur, tag, err := s.Docs.Get(ev.Doc)
-			if err != nil || !cur.Unscoped() {
+			if scopeSchema && (err != nil || !cur.Unscoped()) {
 				scope, status, msg := s.catalogScope(r, p)
 				if status != http.StatusOK {
 					retryAfter(w, status)
@@ -549,12 +662,29 @@ func (s *Server) docWriter(action string) handler {
 					return
 				}
 			}
-			if !docs.ETagMatches(ifMatch, tag) {
+			if err != nil {
+				finish(http.StatusNotFound, "error", "request", docs.ErrNotFound.Error())
+				return
+			}
+			stale = !docs.ETagMatches(ifMatch, tag)
+			if stale && !hideUntilAllowed {
 				finish(http.StatusPreconditionFailed, "error", "request", docs.ErrPrecondition.Error())
 				return
 			}
+			// Keep the snapshot pinned during policy evaluation, even when
+			// the caller's own precondition cannot be disclosed yet.
 			ifMatch = tag
 		}
+
+		pol := s.policyFor(r.Context())
+		ev.PolicySHA256 = pol.SHA256
+		release, status, msg, decidedBy := s.acquireListingSlot(r.Context(), pol, p)
+		if status != http.StatusOK {
+			retryAfter(w, status)
+			finish(status, "error", decidedBy, msg)
+			return
+		}
+		defer release()
 
 		var catalog *docs.Catalog
 		if r.Method != http.MethodDelete {
@@ -566,20 +696,35 @@ func (s *Server) docWriter(action string) handler {
 			}
 		}
 
-		// The scope lookup reserves its own audit event and the catalog may
-		// take a while to load: both are done before holding a slot for the
-		// write, so no reservation waits on another or on the engine.
-		if s.Audit != nil {
-			var err error
-			if reservation, err = s.Audit.Reserve(time.Second); err != nil {
-				s.Log.Error("document write refused: audit unavailable", "request_id", ev.RequestID, "err", err)
-				w.Header().Set("Retry-After", "1")
-				finish(http.StatusServiceUnavailable, "error", "audit", "audit log unavailable: write refused")
-				return
-			}
+		if s.Audit != nil && s.Audit.Healthy() != nil {
+			retryAfter(w, http.StatusServiceUnavailable)
+			finish(http.StatusServiceUnavailable, "error", "audit", errDocAudit.Error())
+			return
 		}
 
-		pol := s.Policy()
+		// Reserve only when ready to commit. Only one store commit waits for
+		// audit capacity at a time, while index reads can continue.
+		reserve := func() error {
+			if err := r.Context().Err(); err != nil {
+				return err
+			}
+			if s.Audit != nil {
+				var err error
+				if reservation, err = s.Audit.Reserve(time.Second); err != nil {
+					s.Log.Error("document write refused: audit unavailable", "request_id", ev.RequestID, "err", err)
+					return errDocAudit
+				}
+			}
+			return r.Context().Err()
+		}
+
+		reserveAgent := func(agentErr error) error {
+			if err := reserve(); err != nil {
+				return err
+			}
+			return agentErr
+		}
+
 		// The names are resolved first, so the policy sees qualified ones.
 		// The policy sees both versions: a rule scoped to some tables must
 		// check what the document is about now (current) as well as what it
@@ -587,35 +732,53 @@ func (s *Server) docWriter(action string) handler {
 		// A delegated write (docs_write key) carries the identity and the
 		// actor, so the policy can tie what a service may write to its users.
 		check := func(old, next *docs.Doc) error {
+			var namesErr error
 			if next != nil {
-				if err := s.resolveDocNames(catalog, ev, next); err != nil {
-					return err
+				namesErr = s.resolveDocNames(catalog, ev, next)
+			}
+			sqlLimitErr := s.Docs.CheckSQLCount(old, next)
+			if namesErr == nil && sqlLimitErr == nil {
+				if err := ag.beforePolicy(r.Context(), ev, old, next); err != nil {
+					var invalidSQL *docSQLError
+					if errors.As(err, &invalidSQL) || errors.Is(err, errDocSQLTimeout) {
+						return err
+					}
+					return reserveAgent(err)
 				}
 			}
-			if err := ag.beforePolicy(r.Context(), ev, old, next); err != nil {
-				return err
-			}
-			input := map[string]any{"action": action, "user": p.Name, "roles": p.Roles}
-			policyIdentity(input, p)
+			input := s.docsPolicyInput(p, action)
 			if old != nil {
-				input["doc_id"], input["author"], input["current"] = old.ID, old.Header.Author, docPolicyView(old)
+				input["doc_id"], input["current"] = old.ID, docPolicyView(old)
 			}
 			if next != nil {
 				input["doc_id"], input["doc"] = next.ID, docPolicyView(next)
 			}
+			if old != nil {
+				s.docsPolicyAuthor(input, p, old.Header.Author, old.Header.AuthorNamespace)
+			}
 			ok, err := pol.AllowDocs(r.Context(), input)
 			if err != nil {
-				s.Log.Error("docs policy evaluation failed", "request_id", ev.RequestID, "err", err)
+				s.Log.Error("docs policy evaluation failed", "request_id", ev.RequestID, "user", p.Name, "issuer", p.Issuer, "err", err)
 				return errDocPolicy
 			}
 			if !ok {
 				return errDocDenied
 			}
+			allowed = true
+			if stale {
+				return docs.ErrPrecondition
+			}
+			if namesErr != nil {
+				return namesErr
+			}
+			if sqlLimitErr != nil {
+				return sqlLimitErr
+			}
 			if err := ag.afterPolicy(); err != nil {
-				return err
+				return reserveAgent(err)
 			}
 			if next != nil {
-				if err := s.validateDocSQLs(r.Context(), s.DocsValidateSQL, ev, next); err != nil {
+				if err := s.validateDocSQLs(r.Context(), s.DocsValidateSQL, ev, next, p, false); err != nil {
 					return err
 				}
 			}
@@ -631,17 +794,17 @@ func (s *Server) docWriter(action string) handler {
 		case http.MethodPost:
 			var in docs.Doc
 			if in, err = docs.Decode(body); err == nil {
-				d, tag, err = s.Docs.Create(in, p.Name, check)
+				d, tag, err = s.Docs.CreateAs(in, p.Name, docsNamespace(p), check, reserve)
 			}
 		case http.MethodPut:
 			var in docs.Doc
 			if in, err = docs.Decode(body); err == nil {
-				d, tag, err = s.Docs.Replace(ev.Doc, in, p.Name, ifMatch, check)
+				d, tag, err = s.Docs.Replace(ev.Doc, in, p.Name, ifMatch, check, reserve)
 			}
 		case http.MethodPatch:
-			d, tag, err = s.Docs.Patch(ev.Doc, body, p.Name, ifMatch, check)
+			d, tag, err = s.Docs.Patch(ev.Doc, body, p.Name, ifMatch, check, reserve)
 		case http.MethodDelete:
-			err = s.Docs.Delete(ev.Doc, ifMatch, check)
+			err = s.Docs.Delete(ev.Doc, ifMatch, check, reserve)
 		}
 
 		if ag.handled(w, r, ev, err, finish) {
@@ -649,23 +812,35 @@ func (s *Server) docWriter(action string) handler {
 		}
 		var invalid *docs.ValidationError
 		var invalidSQL *docSQLError
+		var limit *docs.LimitError
 		switch {
+		case errors.As(err, &invalidSQL) && invalidSQL.protected != nil:
+			diagnostic = invalidSQL.protected.SafeClass()
+			finish(http.StatusBadRequest, "error", "protection", invalidSQL.Error())
 		case errors.As(err, &invalid), errors.As(err, &invalidSQL):
 			finish(http.StatusBadRequest, "error", "request", err.Error())
+		case errors.As(err, &limit):
+			finish(http.StatusUnprocessableEntity, "error", "request", err.Error())
+		case errors.Is(err, errDocSQLTimeout):
+			retryAfter(w, http.StatusServiceUnavailable)
+			finish(http.StatusServiceUnavailable, "error", "validation", err.Error())
 		case errors.Is(err, docs.ErrNotFound):
 			finish(http.StatusNotFound, "error", "request", err.Error())
 		case errors.Is(err, docs.ErrPrecondition):
 			finish(http.StatusPreconditionFailed, "error", "request", err.Error())
 		case errors.Is(err, errDocDenied):
 			finish(http.StatusForbidden, "deny", "policy", err.Error())
+		case errors.Is(err, errDocAudit):
+			retryAfter(w, http.StatusServiceUnavailable)
+			finish(http.StatusServiceUnavailable, "error", "audit", err.Error())
 		case errors.Is(err, errDocPolicy):
 			finish(http.StatusInternalServerError, "error", "policy", err.Error())
 		case err != nil:
 			s.Log.Error("document write failed", "request_id", ev.RequestID, "err", err)
 			finish(http.StatusInternalServerError, "error", "docs", "could not save the document")
 		case r.Method == http.MethodDelete:
-			w.WriteHeader(http.StatusNoContent)
 			finish(http.StatusNoContent, "allow", "policy", "")
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			status := http.StatusOK
 			if r.Method == http.MethodPost {
@@ -674,8 +849,8 @@ func (s *Server) docWriter(action string) handler {
 			}
 			ev.Doc = d.ID
 			w.Header().Set("ETag", tag)
-			writeJSON(w, status, d)
 			finish(status, "allow", "policy", "")
+			writeJSON(w, status, d)
 		}
 	}
 }
@@ -687,21 +862,21 @@ func (s *Server) DryRunDocsForPrincipal(ctx context.Context, p *auth.Principal, 
 	if p.Identity != nil && !p.DocsWrite {
 		return "deny", "delegation", "delegating key lacks docs_write", nil
 	}
-	input := map[string]any{"action": action, "user": p.Name, "roles": p.Roles}
-	policyIdentity(input, p)
+	input := s.docsPolicyInput(p, action)
 	if docID != "" {
 		input["doc_id"] = docID
 	}
-	if author != "" {
-		input["author"] = author
-	}
 	if current != nil {
-		input["current"] = current
+		input["current"] = maps.Clone(current)
 	}
 	if doc != nil {
-		input["doc"] = doc
+		input["doc"] = maps.Clone(doc)
 	}
-	ok, err := s.Policy().AllowDocs(ctx, input)
+	if author != "" {
+		namespace, _ := current["author_namespace"].(docs.AuthorNamespace)
+		s.docsPolicyAuthor(input, p, author, namespace)
+	}
+	ok, err := s.policyFor(ctx).AllowDocs(ctx, input)
 	if err != nil {
 		return "error", "policy", "", err
 	}
@@ -711,10 +886,45 @@ func (s *Server) DryRunDocsForPrincipal(ctx context.Context, p *auth.Principal, 
 	return "deny", "policy", "", nil
 }
 
+func docsNamespace(p *auth.Principal) docs.AuthorNamespace {
+	return docs.AuthorNamespace{Method: p.Method, Issuer: p.Issuer, Actor: p.Actor}
+}
+
+func (s *Server) docsPolicyInput(p *auth.Principal, action string) map[string]any {
+	input := map[string]any{"action": action, "user": p.Name, "roles": p.Roles, "user_namespace": docsNamespace(p)}
+	policyIdentity(input, p)
+	return input
+}
+
+func (s *Server) docsPolicyAuthor(input map[string]any, p *auth.Principal, author string, namespace docs.AuthorNamespace) {
+	legacy := namespace == (docs.AuthorNamespace{})
+	sameName := p.Name == author
+	matches := sameName && (namespace == docsNamespace(p) && !legacy || legacy && !s.MultipleOIDCIssuers)
+	input["author_name"], input["author_matches"] = author, matches
+	if !legacy {
+		input["author_namespace"] = namespace
+	}
+	// Keep legacy name comparisons from claiming another principal's
+	// authorship. Policies can still read the original name explicitly.
+	if strings.EqualFold(p.Name, author) && !matches {
+		for _, field := range []string{"doc", "current"} {
+			if view, ok := input[field].(map[string]any); ok {
+				delete(view, "author")
+			}
+		}
+	} else {
+		input["author"] = author
+	}
+}
+
 // docPolicyView is the part of a document the docs policy sees.
 func docPolicyView(d *docs.Doc) map[string]any {
-	return map[string]any{
+	view := map[string]any{
 		"title": d.Header.Title, "author": d.Header.Author,
 		"tables": nonNil(d.Context.Tables), "schemas": nonNil(d.Context.Schemas),
 	}
+	if d.Header.AuthorNamespace != (docs.AuthorNamespace{}) {
+		view["author_namespace"] = d.Header.AuthorNamespace
+	}
+	return view
 }

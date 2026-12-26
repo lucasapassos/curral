@@ -37,11 +37,17 @@ With `Authorization: Basic ...` (or a bearer token, see
 - **`database`**: catalog used for unqualified names. The default comes from the catalog's `default` field.
 - **`max_rows`**: row limit for this response. It can only **lower** the limit in effect: the smallest of `--max-rows`, the role's `max_rows` in the policy and the request wins. No `LIMIT` is added to the SQL: the server stops reading the result when the limit is reached and signals the cut (`X-Curral-Max-Rows`, trailer `X-Curral-Error: row limit reached`, `error` field in JSON). Queries with `ORDER BY`, aggregation or window functions compute everything before the first row; for cheap samples, put a `LIMIT` in the SQL itself.
 - **Blocked catalog functions**: `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`, `duckdb_schemas()` and similar, the `information_schema.*`, `pg_catalog.*` and `sqlite_master` views, plus `SHOW TABLES` and `PRAGMA show_tables`, respond 403 for every role. They walk every attached catalog, and two of them running at once over an Iceberg catalog crash the process (a DuckDB bug). To list the catalog, use `/v1/schema`. `DESCRIBE table` and `SHOW table` work for the tables the caller may read, protected ones included.
+- **Blocked dynamic SQL functions.** Direct calls to `query()`, `query_table()`, and the SQL passthrough and relation readers in the [security inventory](security.md#direct-dynamic-sql) return HTTP 403 for every role, including admin. Literal arguments are also blocked. So are statements that name a stored view or macro using them. Write the SQL directly, combine named tables with `UNION ALL BY NAME`, and reference attached tables by name. For SQL that must run on a remote database, create a view in that database and query the view through its attachment.
 - **JSON response**: `{"columns":[{"name","type"}],"data":[{...}],"row_count":N}`.
 - **Types converted to strings**: DECIMAL, HUGEINT and UUID, so no precision is lost.
-- **Error mid-stream**: once the 200 status has been sent, the error goes in the `X-Curral-Error` trailer. In JSON it also appears as an `"error"` field. The `X-Curral-Row-Count` trailer carries the total row count.
+- **Protected query errors** use HTTP 400 before streaming and the fixed message `protected query failed`. Use `X-Request-Id` to correlate the failure with operational logs.
+- **Error mid-stream**: once the 200 status has been sent, a failure aborts the connection, so the client sees an incomplete body and not a short result that looks complete. In JSON the error also appears as an `"error"` field before the cut. The row limit is not a failure: it ends cleanly, with `X-Curral-Error: row limit reached` in the trailer and the count sent in `X-Curral-Row-Count`.
 - **Errors before the stream**: `{"error": "..."}` with 400 (invalid SQL), 401, 403, 499 (client disconnected), 503 (queue full) or 504 (timeout).
 - **No metadata leaks**: DuckDB's hints in errors ("Did you mean...?", "Candidate bindings: ...") can name tables and columns the user cannot read, because the binder runs before the policy. They are therefore stripped from the response but kept in the log and the audit trail. The way to discover names is `/v1/schema`. `DESCRIBE`/`SHOW` of a table goes through the policy as a read of that table.
+
+An explicit query database must be visible to the caller in the database
+listing. Flight SQL uses the same rule for the database header, catalog
+cookie and statement handles. An unavailable selection returns 403.
 
 ## `GET /v1/schema`
 
@@ -102,6 +108,10 @@ of every object and filters it per user in memory on each call:
   catalog show up within `--schema-cache-ttl`.
 - **Policy and RLS:** changes apply immediately, without waiting for the
   cache, because the filtering runs on every call.
+- **Unavailable objects** are omitted from results when inspection or
+  description fails. Their names still count for document
+  scope and name validation. `--query-timeout` applies to each object's
+  metadata load and separately to catalog enumeration.
 
 ## Semantic documents: `/v1/docs`
 
@@ -131,7 +141,12 @@ people) to read before writing queries. Each one is a JSON file,
 - **Server-set:** `id`, `author` (who created it), `created_at`, `updated_at`
   and `updated_by` (who changed it last). Values sent for them are ignored, so
   a document from a `GET` can be sent back as is. Unknown fields are a 400.
-- **Reading:** every authenticated user. `GET /v1/docs` lists full documents,
+- **Reading:** the caller needs at least one effective role after identity
+  mapping and any delegation role cap. A caller with no effective roles
+  receives 403 for document listings, lookups, and searches. With documents
+  enabled, this also applies to `/v1/schema`, which includes document counts.
+  MCP reports these refusals as tool errors with the HTTP status.
+  `GET /v1/docs` lists full documents,
   most recently updated first; `?table=`, `?schema=` (the same name, or
   either the last parts of the other, so `orders` finds a document about
   `sales.main.orders` and `sales.main.orders` one about `orders`) and `?q=`
@@ -158,11 +173,18 @@ people) to read before writing queries. Each one is a JSON file,
   table in one of them. Names match as in the filters (a qualified name
   exactly, a shorter one by its last parts); a short name that fits several
   objects counts only when the caller may query all of them, and one that
-  fits nothing in the catalog never counts. The decision is the one of
+  fits nothing in the catalog never counts. An unavailable table still
+  counts when resolving a short name. After a table is dropped
+  through curral, a short name that fitted it does not start to fit another
+  table, until the server restarts. A table created again under the same full
+  name takes its documents back, so jobs that rebuild tables keep them. Whoever
+  can create a table under the full name of a dropped one can therefore read
+  the documents about it: review those before granting such a role. The decision is the one of
   `/v1/schema`, audited as a `docs_scope` event. An out-of-scope id answers
   404 on `GET`, `PUT`, `PATCH` and `DELETE` alike, so a write never reads
-  the document back. Documents naming no table or schema reach everyone.
-  The default, `all`, serves every document to every authenticated user.
+  the document back. Documents naming no table or schema are available to
+  any caller with an effective role.
+  The default, `all`, serves every document to callers with an effective role.
   `GET /v1/capabilities` reports the mode in `docs.scope` (and the search
   ranker in `docs.ranker`).
 - **Searching:** `POST /v1/docs/search` returns the documents that best fit a
@@ -181,8 +203,9 @@ people) to read before writing queries. Each one is a JSON file,
   entry of `context.tables` and `context.schemas` to one catalog object
   (by its qualified name, or by its last parts when only one object fits)
   and saves the qualified name, so scopes, filters and clients match it
-  exactly; a name fitting nothing or several objects is a 400 naming it
-  (not the objects it fits).
+  exactly. When a name fits nothing or several objects, the policy checks
+  the names as submitted. An allowed writer receives a 400 naming the
+  unresolved entry. A denied writer receives 403.
   `warn` qualifies what resolves and keeps the rest as written, logging it;
   `off`, the default, saves names as written. The policy sees the resolved
   names. The catalog is read whole for this, not through the writer's
@@ -191,14 +214,28 @@ people) to read before writing queries. Each one is a JSON file,
   `Retry-After`).
 - **Concurrent edits:** `GET` returns an `ETag`; send it back in `If-Match` on
   `PUT`, `PATCH` or `DELETE` and the write fails with 412 if someone else
-  changed the document in between.
+  changed the document in between. A change during write validation also
+  returns 412, including when no `If-Match` was supplied.
 - **Cached listings:** `GET /v1/docs` returns an `ETag` for the collection it
   shows (the documents passing the filters and the caller's scope, their
   versions, their accessible tables when annotated, and the view) and
   answers 304 to a matching `If-None-Match`. It changes when one of them is
   created, changed or removed, and when the caller's scope changes the set
   or the split.
-- **Size:** request bodies are capped by `--max-body`.
+- **SQL validation:** in strict mode, a failed check returns 400 and
+  identifies the example by index. Validation details go to the server log.
+  The entire batch for one write has a 30-second deadline by default
+  (`--docs-sql-validation-timeout`). A batch that exceeds it returns 503.
+- **Concurrency:** writes use the caller’s configured user, actor and policy
+  concurrency limits. A request over a configured limit returns 429.
+- **Size:** request bodies are capped by `--max-body`. The default storage
+  limits are 10,000 documents, 256 MiB of document JSON files in total,
+  and 50 SQL examples per document. A write exceeding a limit returns 422.
+  Existing data over a limit still loads with a warning. The count limit
+  applies to creates. An update can keep or reduce the file size if the
+  byte limit is already exceeded, and can keep or reduce a document's
+  SQL example count if it already exceeds the example limit. Deletes
+  remain available to authorized writers.
 - **Audit:** writes produce `doc_create`, `doc_update` and `doc_delete` events
   with the document id in `doc`, and the chat agent's proposals
   `doc_propose_create`, `doc_propose_update` and `doc_propose_delete` (and,
@@ -218,8 +255,10 @@ curl -u poet:poet-pw -X PATCH -H 'If-Match: "<etag>"' \
 ### Searching documents
 
 `POST /v1/docs/search` takes a question in plain words and returns the
-documents most likely to help answer it, best first. Any authenticated user
-may search.
+documents most likely to help answer it, best first. A caller with an effective
+role may search.
+Questions over the configured UTF-8 byte limit (4 KiB by default) return
+400, including in MCP tool errors.
 
 ```sh
 curl -u analyst:analyst-pw -d '{"q":"monthly revenue per customer","limit":3}' localhost:8080/v1/docs/search
@@ -240,6 +279,8 @@ curl -u analyst:analyst-pw -d '{"q":"monthly revenue per customer","limit":3}' l
   listing; always on under `--docs-scope schema`). The filters apply
   before ranking, so documents outside them take no place in the Jev
   shortlist or the limit.
+- **Concurrency:** searches use the caller's configured user, actor and
+  policy concurrency limits. A request over a configured limit returns 429.
 - **Ranking:** words are matched without case or accents, identifiers split
   on `_` and `.`, and a plural `s` is ignored. Matches in the title count
   most, then `used_for`, `tables`/`schemas`, the description, and the body and
@@ -258,7 +299,10 @@ curl -u analyst:analyst-pw -d '{"q":"monthly revenue per customer","limit":3}' l
   `"below_threshold": true`; treat them as weak matches. Below the floor
   they are left out, so a question no document fits gets an empty list. A
   document Jev could not rate in time keeps its BM25 place after
-  the judged ones, with `"judged": false`.
+  the judged ones, with `"judged": false`. Jev shares its eight concurrent
+  requests across searches, and the batch timeout includes time waiting
+  for a slot. By default at most 16 KiB of encoded JSON per document is
+  sent to Jev. Text excerpts are cut at Unicode character boundaries.
 - **Without Jev:** `"ranker": "bm25"` and `score` is the BM25 score, useful only
   for ordering. `GET /v1/capabilities` says which in `docs.ranker`, before
   any search.
@@ -274,13 +318,17 @@ curl -u analyst:analyst-pw -d '{"sql":"DELETE FROM orders WHERE id = 1","dry_run
 ```json
 {"dry_run":true,"decision":"deny","decided_by":"policy","statement_type":"DELETE",
  "database":"sales","tables":["sales.main.orders"],"targets":["sales.main.orders"],
- "functions":[],"databases":["sales"],"resolved":true,"policy_sha256":"..."}
+ "functions":[],"databases":[],"resolved":false,"policy_sha256":"..."}
 ```
 
 - **Engine denials** (ATTACH, `UPDATE EXTENSIONS`...) show up as `"decided_by":"engine"`.
 - **Protection denials** show up as `"decided_by":"protection"` with a `reason`: the policy allows the statement, but its row filters or masks cannot be applied to it (a protected table read through a view, `EXPLAIN`, a write that reads it), so the run would be refused with 403.
-- **Invalid SQL** still responds 400.
-- **Scope:** the dry run evaluates the policy for the authenticated user themselves. It is audited as a `dry_run` event but kept out of the query metrics.
+- **Source names.** Policy denials report names from the submitted SQL.
+  Allowed dry runs show visible sources. The audit event retains the
+  inspected sources, including any view expansion.
+- **Invalid SQL** still responds 400. A dry run over its concurrency quota
+  returns 429 with `Retry-After: 1`.
+- **Scope:** the dry run evaluates the policy for the authenticated caller. It is audited as a `dry_run` event and excluded from query duration metrics.
 
 ## Command-line client
 
@@ -321,9 +369,9 @@ log and the metrics. The TLS certificate (`--tls-cert`) also covers the
 Flight port.
 
 - **Logging in:** with user and password, the client's handshake gets a
-  session token for its later calls (12 h, signed with a key that lives in
-  memory: a restart, a password change or the user's removal ends it). API
-  keys and JWTs go as a bearer token on every call (JDBC: `token=`).
+  session token for its later calls. It expires 12 hours after the password
+  login. A restart, password change or user removal can end it sooner. API
+  keys and JWTs go as a bearer token on every call (JDBC uses `token=`).
 - **Listing:** catalogs are the attached databases. Schemas, tables and
   columns come from the same listing as `GET /v1/schema`: only what the
   user could query, audited as `schema` events. Primary and foreign keys and
@@ -338,11 +386,17 @@ Flight port.
   parameter and result types. Running it is authorized again (a `query`
   event). Each statement read through a prepared statement, as JDBC does for
   all of them, is thus inspected twice; with lake catalogs, set `cache_ttl`.
-  `DECIMAL` parameters are sent as text.
+  Bindings accept scalar Arrow values and dictionaries of scalar values.
+  Send nested values as text with an explicit SQL cast. `DECIMAL` parameters
+  are sent as text. A prepared query accepts one parameter row. A prepared
+  update accepts multiple rows within the [Flight limits](configuration.md#flags).
 - **No transactions:** each statement runs in its own transaction, as over
   HTTP; clients see autocommit.
 - **Row limit:** a cut result ends cleanly with the trailer
   `x-curral-error: row limit reached`.
+- **Execution deadline:** sending each result batch observes the query and
+  policy timeouts. A stalled stream releases its query slot once the
+  execution deadline expires.
 
 ### JDBC: DBeaver and DataGrip
 
