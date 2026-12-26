@@ -40,6 +40,9 @@ type Options struct {
 	// SchemaCacheTTL is how long a schema listing (Schema) is reused before
 	// it is reloaded in the background; 0 loads it on every call.
 	SchemaCacheTTL time.Duration
+	// TableHistory is the file that remembers dropped and replaced table
+	// names across restarts; empty keeps them in memory.
+	TableHistory string
 }
 
 var (
@@ -87,7 +90,7 @@ type Engine struct {
 	macros         macroCache
 	waiting        atomic.Int64 // requests waiting for a slot
 	schema         schemaCache
-	retired        retiredTables
+	history        tableHistory
 	stored         storedDynamicSQL
 	log            *slog.Logger
 }
@@ -133,6 +136,10 @@ func Open(ctx context.Context, cat *config.Catalog, opts Options, log *slog.Logg
 	}
 	cat, err = e.startCaches(cat)
 	if err != nil {
+		e.Close()
+		return nil, err
+	}
+	if err := e.history.load(opts.TableHistory); err != nil {
 		e.Close()
 		return nil, err
 	}
@@ -389,6 +396,7 @@ type Request struct {
 	Roles        []string
 	IdentityJSON string
 	MaskSalt     string
+	Identity     string // who runs it, to tell rebuilt tables from other ones
 }
 
 // Description is what a statement takes and returns, read without running
@@ -609,6 +617,7 @@ func (e *Engine) Query(ctx context.Context, req Request,
 	var ddl bool // committed changes invalidate the schema cache
 	var mayChangeMacros bool
 	var dropped []string
+	var change tableChange
 	defer func() { cancelExec() }()
 	err = conn.Raw(func(dc any) (err error) {
 		c := dc.(*duckdb.Conn)
@@ -679,6 +688,9 @@ func (e *Engine) Query(ctx context.Context, req Request,
 			if !ddl {
 				dropped = nil
 			}
+		}
+		if ddl {
+			change = tableChangeOf(req.SQL, insp.Targets)
 		}
 		err = authorize(ctx, insp)
 		lap(&tm.Authorize)
@@ -780,7 +792,7 @@ func (e *Engine) Query(ctx context.Context, req Request,
 	if mayChangeMacros {
 		defer e.macros.change()()
 	}
-	if err := e.commitWithRetiredTables(execCtx, conn, req.SQL, dropped); err != nil {
+	if err := e.commit(execCtx, conn, change, req.Identity); err != nil {
 		if protected {
 			return safeProtectedError(execCtx, "commit", err)
 		}

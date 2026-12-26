@@ -5,6 +5,25 @@ notes are taken from its section here.
 
 ## [Unreleased]
 
+## [v0.11.1] - 2026-12-26
+
+### Added
+
+- **Policy names in `curral check`:** it warns about table and schema names in
+  the policy and data files that are spelled in another way (letter case or
+  quotes) than `input.tables` and `input.targets` spell them. A rule comparing
+  the text would not match them.
+
+### Security
+
+- **Documents of a replaced table:** when a table is dropped and someone else
+  creates another one under its name, documents about the old table are hidden
+  from everyone but admins until an admin saves them again. Tables rebuilt by
+  the same user or key keep their documents. Dropped names now survive a
+  restart, in `.table-history` in `--docs-dir`.
+- **Computed `nextval`:** `nextval` with anything but a quoted sequence name
+  returns 403 for every role. Write the name directly.
+
 ## [v0.11.0] - 2026-12-26
 
 Fixes from a security audit of the whole codebase. Several defaults and

@@ -1725,3 +1725,54 @@ docs_allow if {
 		t.Fatalf("the author could not delete: %+v", r)
 	}
 }
+
+// A table that someone else creates under a dropped name is another table.
+func TestDocsOfReplacedTable(t *testing.T) {
+	store, err := docs.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _, err := store.Create(docs.Doc{Header: docs.Header{Title: "Orders"},
+		Context: docs.Context{Tables: []string{"sales.main.orders"}, Body: "fixture"}}, "admin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.LoadQueries(t.Context(), []string{"../../examples/policy.rego", "../../examples/roles.json"},
+		policy.Queries{Allow: "data.curral.allow", Docs: policy.DefaultDocsQuery})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _ := newServerWithAudit(t, "", func(s *Server) {
+		s.Docs, s.DocsScope = store, DocsScopeSchema
+		s.SetPolicy(pol)
+	})
+	query := func(sql string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]string{"sql": sql})
+		if r := docReq(t, ts, "POST", "admin", "/v1/query", string(payload)); r.status != 200 {
+			t.Fatalf("%s: %d %s", sql, r.status, r.body)
+		}
+	}
+	want := func(step, user string, status int) {
+		t.Helper()
+		if r := docReq(t, ts, "GET", user, "/v1/docs/"+doc.ID, ""); r.status != status {
+			t.Fatalf("%s, as %s: %d, want %d", step, user, r.status, status)
+		}
+	}
+	want("before", "analyst", 200)
+	query("DROP TABLE orders")
+	query("CREATE TABLE orders(id INT)")
+	want("rebuilt by the same user", "analyst", 200)
+
+	query("DROP TABLE orders")
+	if err := lastServer.Engine.Query(t.Context(), engine.Request{SQL: "CREATE TABLE orders(id INT)", Identity: "someone else"},
+		func(context.Context, engine.Inspection) error { return nil }, func([]engine.Column, engine.Rows) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	want("replaced", "analyst", 404)
+	want("replaced", "admin", 200)
+	if r := docReq(t, ts, "PATCH", "admin", "/v1/docs/"+doc.ID, `{"header":{"description":"about the new one"}}`, "If-Match", "*"); r.status != 200 {
+		t.Fatalf("save again: %d %s", r.status, r.body)
+	}
+	want("saved again", "analyst", 200)
+}

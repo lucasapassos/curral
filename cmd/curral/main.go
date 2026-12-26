@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -583,7 +584,12 @@ func runServe(args []string, checkOnly bool) error {
 			return err
 		}
 	}
+	tableHistory := ""
+	if f.docsDir != "" {
+		tableHistory = filepath.Join(f.docsDir, ".table-history") // not *.json: the store ignores it
+	}
 	eng, err := engine.Open(ctx, cat, engine.Options{
+		TableHistory:   tableHistory,
 		MaxConcurrency: f.maxConcurrency,
 		QueueTimeout:   f.queueTimeout,
 		QueryTimeout:   f.queryTimeout,
@@ -638,6 +644,7 @@ func runServe(args []string, checkOnly bool) error {
 		return err
 	}
 	if checkOnly {
+		warnPolicyNames(ctx, f.policies, eng, log)
 		checkSrv := &server.Server{
 			MultipleOIDCIssuers: len(issuers) > 1,
 			Engine:              eng,
