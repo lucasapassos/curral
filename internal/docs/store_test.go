@@ -1,13 +1,178 @@
 package docs
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestStoreCountLimit(t *testing.T) {
+	s, err := OpenWithLimits(t.TempDir(), Limits{MaxCount: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both creates reach the commit concurrently, and only one fits.
+	atCommit := make(chan struct{}, 2)
+	resume := make(chan struct{})
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, _, err := s.Create(sample("orders"), "ana", func(_, _ *Doc) error {
+				atCommit <- struct{}{}
+				<-resume
+				return nil
+			})
+			results <- err
+		}()
+	}
+	for range 2 {
+		select {
+		case <-atCommit:
+		case <-time.After(2 * time.Second):
+			close(resume)
+			t.Fatal("creates did not reach validation concurrently")
+		}
+	}
+	close(resume)
+	var succeeded int
+	for range 2 {
+		if err := <-results; err == nil {
+			succeeded++
+		} else {
+			var limit *LimitError
+			if !errors.As(err, &limit) {
+				t.Fatalf("unexpected create error: %v", err)
+			}
+		}
+	}
+	if succeeded != 1 || s.Len() != 1 {
+		t.Fatalf("%d creates succeeded, store has %d documents", succeeded, s.Len())
+	}
+	d := s.List(Filter{})[0]
+	if err := s.Delete(d.ID, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Create(sample("room after delete"), "ana", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreByteLimit(t *testing.T) {
+	dir := t.TempDir()
+	now := func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+	document := sample("orders")
+	document.Context.Body = strings.Repeat("orders ", 20) + "rows"
+	open := func(limits Limits) *Store {
+		t.Helper()
+		s, err := OpenWithLimits(dir, limits, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.now = now
+		return s
+	}
+	s := open(Limits{})
+	d, _, err := s.Create(document, "ana", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(s.path(d.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(d.ID, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	s = open(Limits{MaxBytes: info.Size()})
+	d, _, err = s.Create(document, "ana", nil)
+	if err != nil {
+		t.Fatalf("create at the exact byte limit: %v", err)
+	}
+	if _, _, err := s.Create(sample("another"), "ana", nil); err == nil {
+		t.Fatal("create grew the store beyond the byte limit")
+	}
+	if _, _, err := s.Replace(d.ID, document, "ana", "", nil); err == nil {
+		t.Fatal("update grew the store beyond the byte limit through its metadata")
+	}
+	if err := s.Delete(d.ID, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Create(document, "ana", nil); err != nil {
+		t.Fatalf("delete did not free bytes: %v", err)
+	}
+}
+
+func TestStoreLoadsAndRepairsOversizedDocuments(t *testing.T) {
+	dir := t.TempDir()
+	unlimited, err := OpenWithLimits(dir, Limits{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := sample("oversized")
+	in.Context.Body = strings.Repeat("orders ", 200) + "rows"
+	in.Context.SQLs = []SQL{{SQL: "SELECT 1"}, {SQL: "SELECT 2"}}
+	d, _, err := unlimited.Create(in, "ana", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := unlimited.Create(sample("another"), "ana", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	s, err := OpenWithLimits(dir, Limits{MaxCount: 1, MaxBytes: 1024, MaxSQLs: 1}, slog.New(slog.NewTextHandler(&log, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+	checkWarning := func() {
+		t.Helper()
+		for _, field := range []string{"documents=2", "max_documents=1", "bytes=", "max_bytes=1024", "largest_sql_count=2", "max_sqls=1"} {
+			if !strings.Contains(log.String(), field) {
+				t.Errorf("warning lacks %q: %s", field, log.String())
+			}
+		}
+	}
+	checkWarning()
+	log.Reset()
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	checkWarning()
+	if _, _, err := s.Create(sample("refused"), "ana", nil); err == nil {
+		t.Fatal("create on an already oversized store succeeded")
+	}
+	if _, _, err := s.Replace(d.ID, in, "ana", "", nil); err == nil {
+		t.Fatal("a write grew the file while already above the byte limit")
+	}
+	// Shrinking the file is allowed even if the store and the example count
+	// remain above their limits.
+	in.Context.Body = strings.Repeat("orders ", 120) + "rows"
+	if _, _, err := s.Replace(d.ID, in, "ana", "", nil); err != nil {
+		t.Fatalf("shrinking an oversized file without adding examples: %v", err)
+	}
+	if _, _, err := s.Replace(d.ID, in, "ana", "", nil); err != nil {
+		t.Fatalf("editing an oversized file without growing it: %v", err)
+	}
+	in.Context.Body = "short"
+	in.Context.SQLs = append(in.Context.SQLs, SQL{SQL: "SELECT 3"})
+	var limit *LimitError
+	if _, _, err := s.Replace(d.ID, in, "ana", "", nil); !errors.As(err, &limit) || !strings.Contains(err.Error(), "SQL examples") {
+		t.Fatalf("growing the oversized SQL list: %v", err)
+	}
+	in.Context.SQLs = in.Context.SQLs[:1]
+	if _, _, err := s.Replace(d.ID, in, "ana", "", nil); err != nil {
+		t.Fatalf("reduce to exactly one example: %v", err)
+	}
+	if err := s.Delete(second.ID, "", nil); err != nil {
+		t.Fatalf("delete in oversized store: %v", err)
+	}
+}
 
 func sample(title string) Doc {
 	return Doc{
@@ -245,6 +410,59 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestUpdateCheckDoesNotBlockStore(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _, err := s.Create(sample("original"), "ana", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checking := make(chan struct{})
+	resume := make(chan struct{})
+	defer func() {
+		if resume != nil {
+			close(resume)
+		}
+	}()
+	finished := make(chan error, 1)
+	check := func(old, next *Doc) error {
+		close(checking)
+		<-resume
+		return nil
+	}
+	go func() {
+		_, _, err := s.Patch(d.ID, []byte(`{"header":{"title":"stale"}}`), "ana", "", check)
+		finished <- err
+	}()
+	<-checking
+	updated := make(chan error, 1)
+	go func() {
+		_, tag, err := s.Get(d.ID)
+		if err == nil {
+			_, _, err = s.Replace(d.ID, sample("concurrent"), "bia", tag, nil)
+		}
+		updated <- err
+	}()
+	select {
+	case err := <-updated:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("store blocked while the patch was being checked")
+	}
+	close(resume)
+	if err := <-finished; !errors.Is(err, ErrPrecondition) {
+		t.Errorf("stale write: %v, want ErrPrecondition", err)
+	}
+	resume = nil
+	if got, _, _ := s.Get(d.ID); got.Header.Title != "concurrent" {
+		t.Errorf("stored title = %q, want concurrent", got.Header.Title)
+	}
+}
+
 func TestStoreCount(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {
@@ -345,5 +563,15 @@ func TestStoreEdges(t *testing.T) {
 		if _, _, err := s.Get(a.ID); err != nil {
 			t.Error("a document the store could not remove is gone")
 		}
+	}
+}
+
+func TestDecodeDiscardsSubmittedAuthorNamespace(t *testing.T) {
+	d, err := Decode([]byte(`{"header":{"title":"Example","author_namespace":{"auth_method":"jwt","issuer":"https://other.example","actor":"someone"}},"context":{"body":"Content"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Header.AuthorNamespace != (AuthorNamespace{}) {
+		t.Fatalf("client namespace reached decoded document: %+v", d.Header.AuthorNamespace)
 	}
 }

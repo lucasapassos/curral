@@ -39,6 +39,14 @@ c.delete_doc(d["id"])
 - **Mid-stream failures:** the server aborts the connection, so reading
   raises an exception instead of returning a short result.
 - **Custom CA:** use `cafile=` for a server with its own CA.
+- **Redirects** raise `CurralError` with the redirect status. Pass the final
+  server URL to `Client`.
+
+Run the redirect test with the standard library and a loopback fixture.
+
+```sh
+python -m unittest discover -s clients/python -p test_redirects.py -v
+```
 
 Tests (need a running curral with the example config):
 

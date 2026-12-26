@@ -13,11 +13,16 @@
 #   docker compose up --build
 #   docker compose kill -s HUP curral   # reload users/policy/cert, reopen audit log
 #
-# HTTPS: docker compose --profile tls up --build
+# Local HTTPS: docker compose --profile tls up --build
+#   The example passwords and API key are public. For remote access set
+#   CURRAL_CONFIG_DIR and CURRAL_TLS_BIND as described in docs/authentication.md.
 #   Caddy terminates TLS (CURRAL_DOMAIN, default localhost with a local CA)
 #   and forwards to curral, which trusts X-Forwarded-For only from Caddy's
 #   fixed address (CURRAL_PROXY_IP in CURRAL_SUBNET, default 172.31.247.0/24).
 #   curl -u analyst:analyst-pw -d '{"sql":"SELECT 1"}' localhost:8080/v1/query
+
+# Check only an explicit bind override, even when Compose reads inactive profiles.
+x-tls-config: ${CURRAL_TLS_BIND:+${CURRAL_CONFIG_DIR:?set CURRAL_CONFIG_DIR to your own configuration directory before setting CURRAL_TLS_BIND}}
 
 services:
   curral:
@@ -51,7 +56,7 @@ services:
       R2_SCHEMA: ${R2_SCHEMA:?set R2_SCHEMA (Iceberg namespace)}
       R2_CACHE_TTL: ${R2_CACHE_TTL:-30s}
     volumes:
-      - ./examples:/etc/curral:ro
+      - ${CURRAL_CONFIG_DIR:-./examples}:/etc/curral:ro
       - audit:/var/log/curral
     # Writable paths: DuckDB's spill directory (tmpfs) and the audit volume.
     read_only: true
@@ -67,8 +72,8 @@ services:
     profiles: [tls]
     image: caddy:2
     ports:
-      - "80:80"
-      - "443:443"
+      - "${CURRAL_TLS_BIND:-127.0.0.1}:80:80"
+      - "${CURRAL_TLS_BIND:-127.0.0.1}:443:443"
     environment:
       CURRAL_DOMAIN: ${CURRAL_DOMAIN:-localhost}
     volumes:

@@ -2,6 +2,30 @@ package docs
 
 import "testing"
 
+func TestScopeKeepsTableAndSchemaVisibilitySeparate(t *testing.T) {
+	all := []string{"sales.main.salaries", "sales.main.salaries.x"}
+	hidden := Doc{Context: Context{Tables: []string{"sales.main.salaries"}}}
+	for _, scope := range []*Scope{
+		NewScope(all, all[1:]),
+		NewScopeWithSchemas(all, all[1:], []string{"sales.main"}, []string{"sales.main"}),
+	} {
+		if scope.Readable(hidden) {
+			t.Error("a readable table with a dotted name made a hidden table visible")
+		}
+		accessible, _ := scope.Split(hidden)
+		if len(accessible) != 0 {
+			t.Errorf("hidden table marked accessible: %v", accessible)
+		}
+	}
+	scope := NewScopeWithSchemas(all, all[1:], []string{"sales.main"}, []string{"sales.main"})
+	if !scope.Readable(Doc{Context: Context{Schemas: []string{"sales.main"}}}) {
+		t.Error("the real schema of the dotted table is hidden")
+	}
+	if scope.Readable(Doc{Context: Context{Schemas: []string{"sales.main.salaries"}}}) {
+		t.Error("a dotted table name created a synthetic visible schema")
+	}
+}
+
 func TestScopeReadable(t *testing.T) {
 	// Two databases share a salaries table; the reader may query only one
 	// of them, plus orders. An unqualified "main" and the bare catalog of

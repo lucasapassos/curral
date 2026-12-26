@@ -3,12 +3,14 @@ package engine
 import (
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type tokKind int
 
 const (
-	tokWord   tokKind = iota // bare word, Text upper-cased in Up
+	tokWord   tokKind = iota // bare identifier or keyword
 	tokQuoted                // "quoted identifier"
 	tokString                // 'string'
 	tokPunct                 // single char
@@ -19,7 +21,7 @@ const (
 type token struct {
 	kind tokKind
 	text string // identifier text (unquoted) or punct char
-	up   string // upper-cased text for bare words
+	up   string // upper-cased text for ASCII bare words only
 	pos  int    // byte offset of the token start
 	end  int    // byte offset just past the token
 }
@@ -29,19 +31,28 @@ type token struct {
 // keywords inside them are never matched.
 //
 // ok is false when the input uses lexical constructs this lexer does not model
-// exactly like DuckDB's parser (dollar-quoted strings, nested block comments,
-// E” escape strings, unterminated literals). Those could make it see a
-// different statement than DuckDB executes, so callers must fail closed.
+// exactly like DuckDB's parser (such as dollar-quoted strings, lone CR in
+// a line comment, or Unicode whitespace outside quotes and comments). Those
+// could make it see a different statement than DuckDB executes, so callers
+// must fail closed.
 func tokenize(s string) (out []token, ok bool) {
-	ok = true
+	if !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 {
+		return nil, false
+	}
 	for i := 0; i < len(s); {
 		c := s[i]
 		switch {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f':
 			i++
 		case c == '-' && i+1 < len(s) && s[i+1] == '-':
-			for i < len(s) && s[i] != '\n' {
+			for i < len(s) && s[i] != '\n' && s[i] != '\r' {
 				i++
+			}
+			if i < len(s) && s[i] == '\r' {
+				if i+1 >= len(s) || s[i+1] != '\n' {
+					return out, false
+				}
+				i += 2
 			}
 		case c == '/' && i+1 < len(s) && s[i+1] == '*':
 			end := strings.Index(s[i+2:], "*/")
@@ -52,18 +63,27 @@ func tokenize(s string) (out []token, ok bool) {
 				return out, false // nested comment
 			}
 			i += end + 4
-		case c == '$' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9':
-			// Positional parameter $1: not a literal.
+		case c == '$':
+			// Only positional and ASCII named parameters are supported.
 			start := i
-			for i++; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
+			i++
+			if i == len(s) || !isWordByte(s[i]) && !isDigit(s[i]) {
+				return out, false
+			}
+			named := isWordByte(s[i])
+			for i < len(s) && (isDigit(s[i]) || named && isWordByte(s[i])) {
+				i++
+			}
+			if i < len(s) && (s[i] == '$' || isWordByte(s[i]) || s[i] >= utf8.RuneSelf) {
+				return out, false
 			}
 			out = append(out, token{kind: tokOther, text: s[start:i], pos: start, end: i})
-		case c == '$' && dollarQuote(s[i:]):
+		case (c == 'u' || c == 'U') && i+2 < len(s) && s[i+1] == '&' && (s[i+2] == '\'' || s[i+2] == '"'):
 			return out, false
 		case c == '\'' || c == '"':
 			if c == '\'' && len(out) > 0 {
 				// E'...' strings honour backslash escapes.
-				if prev := out[len(out)-1]; prev.kind == tokWord && prev.up == "E" && prev.pos+1 == i {
+				if prev := out[len(out)-1]; prev.kind == tokWord && prev.up == "E" && prev.end == i {
 					return out, false
 				}
 			}
@@ -93,42 +113,76 @@ func tokenize(s string) (out []token, ok bool) {
 				k = tokString
 			}
 			out = append(out, token{kind: k, text: b.String(), pos: start, end: i})
-		case isWordByte(c):
+		case isWordByte(c) || c >= utf8.RuneSelf:
 			start := i
-			for i < len(s) && (isWordByte(s[i]) || (s[i] >= '0' && s[i] <= '9') || s[i] == '$') {
-				i++
+			ascii := true
+		word:
+			for i < len(s) {
+				b := s[i]
+				switch {
+				case isWordByte(b) || isDigit(b) || b == '$':
+					i++
+				case b >= utf8.RuneSelf:
+					r, size := utf8.DecodeRuneInString(s[i:])
+					if !isUnicodeWordRune(r) {
+						return out, false
+					}
+					ascii = false
+					i += size
+				default:
+					break word
+				}
 			}
 			w := s[start:i]
-			out = append(out, token{kind: tokWord, text: w, up: strings.ToUpper(w), pos: start, end: i})
-		case c >= '0' && c <= '9' || (c == '.' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9'):
+			t := token{kind: tokWord, text: w, pos: start, end: i}
+			if ascii {
+				t.up = strings.ToUpper(w)
+			}
+			out = append(out, t)
+		case isDigit(c) || (c == '.' && i+1 < len(s) && isDigit(s[i+1])):
 			start := i
 			i = scanNumber(s, i)
 			out = append(out, token{kind: tokNumber, text: s[start:i], pos: start, end: i})
 		case strings.IndexByte("().,;", c) >= 0:
 			out = append(out, token{kind: tokPunct, text: string(c), pos: i, end: i + 1})
 			i++
-		default:
+		case strings.IndexByte("[]{}+-*/%<>=!~^|&:#@?", c) >= 0:
+			// Their contents are opaque to the statement-prefix parser.
 			out = append(out, token{kind: tokOther, text: string(c), pos: i, end: i + 1})
 			i++
+		default:
+			return out, false
 		}
 	}
-	return out, ok
+	return out, true
 }
 
 // scanNumber returns the end of the numeric literal starting at i:
-// digits, an optional fraction, an optional exponent, and _ separators.
+// decimal digits with an optional fraction and exponent, or a base-prefixed
+// integer, all with optional _ separators.
 func scanNumber(s string, i int) int {
 	digits := func() {
-		for i < len(s) && (s[i] >= '0' && s[i] <= '9' || s[i] == '_') {
+		for i < len(s) && (isDigit(s[i]) || s[i] == '_') {
 			i++
 		}
 	}
-	if strings.HasPrefix(s[i:], "0x") || strings.HasPrefix(s[i:], "0X") {
-		i += 2
-		for i < len(s) && strings.IndexByte("0123456789abcdefABCDEF_", s[i]) >= 0 {
-			i++
+	if s[i] == '0' && i+1 < len(s) {
+		var digits string
+		switch s[i+1] {
+		case 'x', 'X':
+			digits = "0123456789abcdefABCDEF_"
+		case 'o', 'O':
+			digits = "01234567_"
+		case 'b', 'B':
+			digits = "01_"
 		}
-		return i
+		if digits != "" {
+			i += 2
+			for i < len(s) && strings.IndexByte(digits, s[i]) >= 0 {
+				i++
+			}
+			return i
+		}
 	}
 	digits()
 	if i < len(s) && s[i] == '.' {
@@ -140,7 +194,7 @@ func scanNumber(s string, i int) int {
 		if j < len(s) && (s[j] == '+' || s[j] == '-') {
 			j++
 		}
-		if j < len(s) && s[j] >= '0' && s[j] <= '9' {
+		if j < len(s) && isDigit(s[j]) {
 			i = j
 			digits()
 		}
@@ -176,25 +230,19 @@ func RedactSQL(q string) (string, bool) {
 	return strings.TrimSpace(b.String()), true
 }
 
-// dollarQuote reports whether s starts a dollar-quoted string: $$ or $tag$.
-// A plain $name parameter does not.
-func dollarQuote(s string) bool {
-	for j := 1; j < len(s); j++ {
-		switch c := s[j]; {
-		case c == '$':
-			return true
-		case isWordByte(c) || (j > 1 && c >= '0' && c <= '9'):
-			continue
-		default:
-			return false
-		}
-	}
-	return false
+func isWordByte(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-func isWordByte(c byte) bool {
-	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80
+func isUnicodeWordRune(r rune) bool {
+	// Hangul fillers, variation selectors and other default-ignorable
+	// characters can be classified as letters or marks.
+	return (unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsDigit(r)) &&
+		!unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) &&
+		!unicode.Is(unicode.Variation_Selector, r)
 }
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 type cursor struct {
 	toks []token
@@ -223,6 +271,30 @@ func (c *cursor) accept(words ...string) bool {
 	return false
 }
 
+func (c *cursor) punct(text string) bool {
+	if t := c.peek(); t.kind == tokPunct && t.text == text {
+		c.i++
+		return true
+	}
+	return false
+}
+
+func (c *cursor) identifier() bool {
+	t := c.peek()
+	if t.kind != tokWord && t.kind != tokQuoted {
+		return false
+	}
+	c.i++
+	return true
+}
+
+func (c *cursor) end() bool {
+	if c.i == len(c.toks) {
+		return true
+	}
+	return c.i == len(c.toks)-1 && c.punct(";")
+}
+
 // name reads a dotted identifier (1-3 parts).
 func (c *cursor) name() ([]string, bool) {
 	var parts []string
@@ -245,8 +317,8 @@ func (c *cursor) name() ([]string, bool) {
 	return parts, true
 }
 
-// stripExplain removes EXPLAIN [ANALYZE] [(options)] and reports whether
-// ANALYZE (which executes the statement) was present.
+// stripExplain recognizes the supported EXPLAIN prefixes and returns the
+// original statement suffix and whether the wrapper executes it.
 func stripExplain(q string) (inner string, analyze, ok bool) {
 	toks, lexOK := tokenize(q)
 	if !lexOK {
@@ -256,36 +328,40 @@ func stripExplain(q string) (inner string, analyze, ok bool) {
 	if !c.accept("EXPLAIN") {
 		return "", false, false
 	}
-	if c.accept("ANALYZE", "ANALYSE") {
-		analyze = true
-	}
-	if p := c.peek(); p.kind == tokPunct && p.text == "(" {
-		depth := 0
-		for ; c.i < len(c.toks); c.i++ {
-			t := c.toks[c.i]
-			if t.kind == tokWord && t.up == "ANALYZE" {
+	analyze = c.accept("ANALYZE", "ANALYSE")
+	if !analyze && c.punct("(") {
+		format := false
+		for {
+			switch {
+			case !analyze && c.accept("ANALYZE", "ANALYSE"):
 				analyze = true
+			case !format && c.accept("FORMAT") && c.accept("JSON"):
+				format = true
+			default:
+				return "", false, false
 			}
-			if t.kind == tokPunct && t.text == "(" {
-				depth++
+			if c.punct(")") {
+				break
 			}
-			if t.kind == tokPunct && t.text == ")" {
-				depth--
-				if depth == 0 {
-					c.i++
-					break
-				}
+			if !c.punct(",") {
+				return "", false, false
 			}
 		}
 	}
-	if c.i >= len(c.toks) {
-		return "", false, false
+	t := c.peek()
+	switch t.up {
+	case "SELECT", "WITH", "VALUES", "FROM", "TABLE", "SHOW", "DESCRIBE", "DESC", "SUMMARIZE", "PIVOT", "UNPIVOT",
+		"INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "DROP", "ALTER", "COPY", "COMMENT":
+		return q[t.pos:], analyze, true
 	}
-	return q[c.toks[c.i].pos:], analyze, true
+	return "", false, false
 }
 
 // secretMark tags a secret name so qualify renders it as "secret:<name>".
 const secretMark = "\x00secret"
+
+// schemaMark distinguishes a schema target from a table named "*".
+const schemaMark = "\x00schema"
 
 var objectKinds = []string{"TABLE", "VIEW", "SCHEMA", "SEQUENCE", "MACRO", "FUNCTION", "TYPE", "INDEX", "SECRET"}
 
@@ -297,30 +373,74 @@ func writeTargets(q string) (verb string, targets, reads [][]string, ok bool) {
 	if !lexOK {
 		return "", nil, nil, false
 	}
-	// The verb is the first statement keyword outside parentheses, which
-	// skips over a WITH clause's CTE bodies.
-	depth, start := 0, -1
-	for i, t := range toks {
-		if t.kind == tokPunct && t.text == "(" {
-			depth++
-		} else if t.kind == tokPunct && t.text == ")" {
-			depth--
-		} else if depth == 0 && t.kind == tokWord {
-			switch t.up {
-			case "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "DROP", "ALTER", "COPY", "COMMENT":
-				start = i
-			}
-		}
-		if start >= 0 {
-			break
-		}
-	}
-	if start < 0 {
+	c := &cursor{toks: toks}
+	if !c.skipWith() {
 		return "", nil, nil, false
 	}
-	verb = toks[start].up
-	t, r, ok := parseTarget(&cursor{toks: toks, i: start})
-	return verb, t, r, ok
+	verb = c.peek().up
+	targets, reads, ok = parseTarget(c)
+	if !ok {
+		return "", nil, nil, false
+	}
+	return verb, targets, reads, true
+}
+
+func (c *cursor) skipWith() bool {
+	if !c.accept("WITH") {
+		return true
+	}
+	c.accept("RECURSIVE")
+	for {
+		if !c.identifier() || (c.punct("(") && !c.columnList()) || !c.accept("AS") {
+			return false
+		}
+		if c.accept("NOT") {
+			if !c.accept("MATERIALIZED") {
+				return false
+			}
+		} else {
+			c.accept("MATERIALIZED")
+		}
+		if !c.skipParenthesized() {
+			return false
+		}
+		if !c.punct(",") {
+			return true
+		}
+	}
+}
+
+// columnList consumes identifier [, identifier] ... and the closing paren.
+func (c *cursor) columnList() bool {
+	for c.identifier() {
+		if !c.punct(",") {
+			return c.punct(")")
+		}
+	}
+	return false
+}
+
+func (c *cursor) skipParenthesized() bool {
+	if !c.punct("(") || c.punct(")") {
+		return false
+	}
+	depth := 1
+	for c.i < len(c.toks) {
+		switch {
+		case c.punct("("):
+			depth++
+		case c.punct(")"):
+			depth--
+			if depth == 0 {
+				return true
+			}
+		case c.punct(";"):
+			return false
+		default:
+			c.i++
+		}
+	}
+	return false
 }
 
 // Statement verbs answered with a count (or nothing) rather than rows.
@@ -386,44 +506,43 @@ func ReturnsRows(q string) bool {
 	return false
 }
 
+// targetName rejects bare words that could be modifiers or delimiters in a
+// write prefix. Quoted names and components after a qualification dot are
+// unambiguous here.
+func (c *cursor) targetName() ([]string, bool) {
+	switch c.peek().up {
+	case "AS", "IF", "FROM", "INTO", "ONLY", "SET", "TABLE":
+		return nil, false
+	}
+	return c.name()
+}
+
 func parseTarget(c *cursor) (targets, reads [][]string, ok bool) {
-	one := func() ([][]string, [][]string, bool) {
-		n, ok := c.name()
-		if !ok {
+	switch c.peek().up {
+	case "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE":
+		verb := c.peek().up
+		c.i++
+		switch verb {
+		case "INSERT":
+			if c.accept("OR") && !c.accept("REPLACE", "IGNORE") || !c.accept("INTO") {
+				return nil, nil, false
+			}
+		case "DELETE":
+			if !c.accept("FROM") {
+				return nil, nil, false
+			}
+		case "MERGE":
+			if !c.accept("INTO") {
+				return nil, nil, false
+			}
+		case "TRUNCATE":
+			c.accept("TABLE")
+		}
+		n, ok := c.targetName()
+		if !ok || !dmlTargetFollower(c, verb) {
 			return nil, nil, false
 		}
 		return [][]string{n}, nil, true
-	}
-
-	switch c.peek().up {
-	case "INSERT":
-		c.i++
-		if c.accept("OR") {
-			c.accept("REPLACE", "IGNORE")
-		}
-		if !c.accept("INTO") {
-			return nil, nil, false
-		}
-		return one()
-	case "UPDATE":
-		c.i++
-		return one()
-	case "DELETE":
-		c.i++
-		if !c.accept("FROM") {
-			return nil, nil, false
-		}
-		return one()
-	case "MERGE":
-		c.i++
-		if !c.accept("INTO") {
-			return nil, nil, false
-		}
-		return one()
-	case "TRUNCATE":
-		c.i++
-		c.accept("TABLE")
-		return one()
 	case "ALTER":
 		c.i++
 		if !c.accept("TABLE", "VIEW", "SEQUENCE") {
@@ -432,19 +551,25 @@ func parseTarget(c *cursor) (targets, reads [][]string, ok bool) {
 		if c.accept("IF") && !c.accept("EXISTS") {
 			return nil, nil, false
 		}
-		n, ok := c.name()
+		n, ok := c.targetName()
 		if !ok {
 			return nil, nil, false
 		}
 		targets = [][]string{n}
 		// RENAME TO creates an object under the new name, in the same
 		// catalog and schema. (RENAME COLUMN/CONSTRAINT do not.)
-		if c.accept("RENAME") && c.accept("TO") {
-			to, ok := c.name()
-			if !ok || len(to) != 1 {
+		if c.accept("RENAME") {
+			if c.accept("TO") {
+				to, ok := c.targetName()
+				if !ok || len(to) != 1 || !c.end() {
+					return nil, nil, false
+				}
+				targets = append(targets, append(slices.Clone(n[:len(n)-1]), to[0]))
+			} else if !(c.accept("COLUMN", "CONSTRAINT") && c.identifier() && c.accept("TO") && c.identifier() && c.end()) {
 				return nil, nil, false
 			}
-			targets = append(targets, append(slices.Clone(n[:len(n)-1]), to[0]))
+		} else if !c.accept("ADD", "DROP", "ALTER", "SET", "RESET", "RESTART") {
+			return nil, nil, false
 		}
 		return targets, nil, true
 	case "COMMENT":
@@ -456,8 +581,8 @@ func parseTarget(c *cursor) (targets, reads [][]string, ok bool) {
 		if !c.accept("TABLE", "VIEW", "SEQUENCE", "MACRO", "COLUMN") {
 			return nil, nil, false // e.g. INDEX: its table is not in the statement
 		}
-		n, ok := c.name()
-		if !ok {
+		n, ok := c.targetName()
+		if !ok || !c.accept("IS") {
 			return nil, nil, false
 		}
 		if kind == "COLUMN" {
@@ -483,7 +608,7 @@ func parseTarget(c *cursor) (targets, reads [][]string, ok bool) {
 		if c.accept("IF") && !(c.accept("NOT") && c.accept("EXISTS")) {
 			return nil, nil, false
 		}
-		n, ok := c.name()
+		n, ok := c.targetName()
 		if !ok {
 			return nil, nil, false
 		}
@@ -493,11 +618,37 @@ func parseTarget(c *cursor) (targets, reads [][]string, ok bool) {
 			if !c.accept("ON") {
 				return nil, nil, false
 			}
-			return one()
+			table, ok := c.targetName()
+			if !ok || !c.punct("(") {
+				return nil, nil, false
+			}
+			return [][]string{table}, nil, true
 		case "SECRET":
+			if len(n) != 1 || !c.punct("(") {
+				return nil, nil, false
+			}
 			return [][]string{{secretMark, n[len(n)-1]}}, nil, true
 		case "SCHEMA":
-			return [][]string{append(n, "*")}, nil, true
+			if !c.end() {
+				return nil, nil, false
+			}
+			return [][]string{append(n, schemaMark)}, nil, true
+		case "TABLE", "VIEW":
+			if !(c.punct("(") || c.accept("AS")) {
+				return nil, nil, false
+			}
+		case "MACRO", "FUNCTION":
+			if !c.punct("(") {
+				return nil, nil, false
+			}
+		case "TYPE":
+			if !c.accept("AS") {
+				return nil, nil, false
+			}
+		case "SEQUENCE":
+			if !c.end() && !c.accept("AS", "START", "INCREMENT", "MINVALUE", "MAXVALUE", "NO", "CYCLE") {
+				return nil, nil, false
+			}
 		}
 		if temp && len(n) == 1 {
 			n = []string{"temp", "main", n[0]}
@@ -513,7 +664,7 @@ func parseTarget(c *cursor) (targets, reads [][]string, ok bool) {
 			return nil, nil, false
 		}
 		for {
-			n, ok := c.name()
+			n, ok := c.targetName()
 			if !ok {
 				return nil, nil, false
 			}
@@ -521,12 +672,15 @@ func parseTarget(c *cursor) (targets, reads [][]string, ok bool) {
 			case "SECRET":
 				n = []string{secretMark, n[len(n)-1]}
 			case "SCHEMA":
-				n = append(n, "*")
+				n = append(n, schemaMark)
 			}
 			targets = append(targets, n)
-			if p := c.peek(); p.kind == tokPunct && p.text == "," {
-				c.i++
+			if c.punct(",") {
 				continue
+			}
+			c.accept("CASCADE", "RESTRICT")
+			if !c.end() {
+				return nil, nil, false
 			}
 			return targets, nil, true
 		}
@@ -534,17 +688,11 @@ func parseTarget(c *cursor) (targets, reads [][]string, ok bool) {
 		c.i++
 		if p := c.peek(); p.kind == tokPunct && p.text == "(" {
 			// COPY (query) TO ...: the query's reads come from the plan.
-			return nil, nil, true
+			return nil, nil, c.skipParenthesized() && c.accept("TO")
 		}
-		n, ok := c.name()
-		if !ok {
+		n, ok := c.targetName()
+		if !ok || (c.punct("(") && !c.columnList()) {
 			return nil, nil, false
-		}
-		if p := c.peek(); p.kind == tokPunct && p.text == "(" {
-			for c.i < len(c.toks) && !(c.peek().kind == tokPunct && c.peek().text == ")") {
-				c.i++
-			}
-			c.i++
 		}
 		switch {
 		case c.accept("FROM"):
@@ -554,4 +702,35 @@ func parseTarget(c *cursor) (targets, reads [][]string, ok bool) {
 		}
 	}
 	return nil, nil, false
+}
+
+func dmlTargetFollower(c *cursor, verb string) bool {
+	switch verb {
+	case "INSERT":
+		if c.accept("AS") && !c.identifier() || c.accept("BY") && !c.accept("NAME", "POSITION") {
+			return false
+		}
+		return c.punct("(") || c.accept("VALUES", "SELECT", "WITH", "FROM", "TABLE", "DEFAULT")
+	case "UPDATE", "DELETE", "MERGE":
+		if c.dmlTail(verb) {
+			return true
+		}
+		c.accept("AS")
+		return c.identifier() && c.dmlTail(verb)
+	case "TRUNCATE":
+		return c.end()
+	}
+	return false
+}
+
+func (c *cursor) dmlTail(verb string) bool {
+	switch verb {
+	case "UPDATE":
+		return c.accept("SET")
+	case "DELETE":
+		return c.end() || c.accept("USING", "WHERE", "RETURNING")
+	case "MERGE":
+		return c.accept("USING")
+	}
+	return false
 }

@@ -40,6 +40,8 @@ func TestExamplePolicy(t *testing.T) {
 		{"analyst select", input([]string{"analyst"}, "SELECT", []string{"sales.main.orders", "logs.main.events"}, none, true), true},
 		{"analyst constant select", input([]string{"analyst"}, "SELECT", none, none, true), true},
 		{"analyst denied table", input([]string{"analyst"}, "SELECT", []string{"sales.main.salaries"}, none, true), false},
+		{"analyst denied quoted table", input([]string{"analyst"}, "SELECT", []string{`sales.main."SALARIES"`}, none, true), false},
+		{"write role cannot override a deny", input([]string{"analyst", "etl"}, "INSERT", none, []string{"sales.MAIN.SALARIES"}, true), false},
 		{"analyst unknown db", input([]string{"analyst"}, "SELECT", []string{"lake.ns.t"}, none, true), false},
 		{"analyst unresolved", input([]string{"analyst"}, "SELECT", []string{"sales.main.orders"}, none, false), false},
 		{"analyst insert", input([]string{"analyst"}, "INSERT", none, []string{"sales.main.orders"}, true), false},
@@ -229,5 +231,67 @@ func TestDocsAllow(t *testing.T) {
 	// Without a docs query, every write is denied.
 	if got, _ := load(t).AllowDocs(ctx, map[string]any{"roles": []string{"admin"}}); got {
 		t.Error("docs write allowed without a docs query")
+	}
+}
+
+func TestDefaultDocsRules(t *testing.T) {
+	ctx := context.Background()
+	loadWith := func(query, body string, extra ...string) *Policy {
+		t.Helper()
+		f := filepath.Join(t.TempDir(), "p.rego")
+		if err := os.WriteFile(f, []byte("package curral\nallow := true\n"+body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := LoadQueries(ctx, append(extra, f), Queries{Allow: "data.curral.allow", Docs: query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := loadWith(DefaultDocsQuery, "")
+	if !p.DefaultDocs {
+		t.Fatal("built-in rules not in effect")
+	}
+	for _, tc := range []struct {
+		role, action string
+		author, want bool
+	}{
+		{"admin", "create", false, true},
+		{"admin", "update", false, true},
+		{"admin", "delete", false, true},
+		{"docs_writer", "create", false, true},
+		{"docs_writer", "update", true, true},
+		{"docs_writer", "delete", true, true},
+		{"docs_writer", "update", false, false},
+		{"docs_writer", "delete", false, false},
+		{"docs_writer", "other", true, false},
+		{"analyst", "create", false, false},
+		{"analyst", "update", true, false},
+	} {
+		in := map[string]any{"action": tc.action, "user": "u", "roles": []string{tc.role}}
+		if tc.action != "create" {
+			in["author_matches"] = tc.author
+		}
+		if got, err := p.AllowDocs(ctx, in); err != nil || got != tc.want {
+			t.Errorf("%+v: got %v, %v", tc, got, err)
+		}
+	}
+
+	// Anything the policy says about docs_allow replaces the built-in rules,
+	// and so does another decision name, even one that is not defined.
+	admin := map[string]any{"action": "create", "user": "u", "roles": []string{"admin"}}
+	data := filepath.Join(t.TempDir(), "data.json")
+	if err := os.WriteFile(data, []byte(`{"curral": {"docs_allow": false}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string]*Policy{
+		"default false": loadWith(DefaultDocsQuery, "default docs_allow := false"),
+		"other role":    loadWith(DefaultDocsQuery, `docs_allow if "poet" in input.roles`),
+		"data file":     loadWith(DefaultDocsQuery, "", data),
+		"other query":   loadWith("data.curral.other", ""),
+	} {
+		if got, err := p.AllowDocs(ctx, admin); err != nil || got || p.DefaultDocs {
+			t.Errorf("%s: got %v, %v, default %v", name, got, err, p.DefaultDocs)
+		}
 	}
 }

@@ -17,7 +17,9 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -115,6 +117,7 @@ func (l *listFlag) Set(v string) error {
 
 type serveFlags struct {
 	listen            string
+	listenExplicit    bool
 	catalog           string
 	users             string
 	policies          listFlag
@@ -127,6 +130,8 @@ type serveFlags struct {
 	docsScope         string
 	docsNames         string
 	docsSQL           string
+	docsLimits        docs.Limits
+	jevMaxDocBytes    int
 	maskSalt          string
 	mcpEnabled        bool
 	policyTests       string
@@ -153,17 +158,20 @@ type serveFlags struct {
 	allowedPaths      listFlag
 	schemaTTL         time.Duration
 	authCacheTTL      time.Duration
+	authMaxPending    int
 	auditLog          string
 	auditSQL          string
 	auditQueue        int
 	metricsListen     string
 	flightListen      string
+	flightLimits      server.FlightLimits
 	serveSkill        string
 	oidcIssuer        string
 	oidcProviders     string
 	oidcAudience      string
 	oidcUserClaim     string
 	oidcRolesClaim    string
+	oidcMaxTokenBytes int
 	oidcSkew          time.Duration
 	oidcVerified      bool
 	oidcDomains       listFlag
@@ -177,12 +185,24 @@ type serveFlags struct {
 	logLevel          string
 	logFormat         string
 	agent             string
+
+	httpIdleTimeout      time.Duration
+	httpProgressTimeout  time.Duration
+	shutdownTimeout      time.Duration
+	shutdownDrainTimeout time.Duration
+	maskSaltFile         string
+	authAuditInterval    time.Duration
+	authAuditBurst       int
 }
 
 func parseFlags(args []string) (*serveFlags, error) {
 	f := &serveFlags{}
 	fs := flag.NewFlagSet("curral serve", flag.ContinueOnError)
-	fs.StringVar(&f.listen, "listen", ":8080", "HTTP listen address")
+	fs.StringVar(&f.listen, "listen", "127.0.0.1:8080", "HTTP listen address")
+	fs.DurationVar(&f.httpIdleTimeout, "http-idle-timeout", 2*time.Minute, "public HTTP keep-alive idle timeout")
+	fs.DurationVar(&f.httpProgressTimeout, "http-progress-timeout", server.DefaultHTTPProgressTimeout, "public HTTP timeout for a blocked body read, write or flush")
+	fs.DurationVar(&f.shutdownTimeout, "shutdown-timeout", 30*time.Second, "time to allow listeners to shut down gracefully")
+	fs.DurationVar(&f.shutdownDrainTimeout, "shutdown-drain-timeout", 5*time.Second, "additional time to drain canceled requests and close the audit log")
 	fs.StringVar(&f.catalog, "catalog", "", "catalog file: extensions, secrets, databases to ATTACH (required)")
 	fs.StringVar(&f.users, "users", "", "users file with bcrypt password hashes and roles (required)")
 	fs.Var(&f.policies, "policy", "Rego policy file, or JSON/YAML data file exposed as data.* (repeatable, required)")
@@ -190,20 +210,28 @@ func parseFlags(args []string) (*serveFlags, error) {
 	fs.StringVar(&f.policyQuery, "policy-query", "data.curral.allow", "Rego decision that must evaluate to true")
 	fs.StringVar(&f.masksQuery, "policy-masks-query", "", "optional Rego rule with column masks per table, e.g. data.curral.masks")
 	fs.StringVar(&f.docsDir, "docs-dir", "", "directory of semantic documents served at /v1/docs, one JSON file each; empty disables. Reloaded on SIGHUP")
-	fs.StringVar(&f.docsQuery, "policy-docs-query", "data.curral.docs_allow", "Rego decision allowing writes to /v1/docs (undefined = deny); used with --docs-dir")
-	fs.StringVar(&f.docsScope, "docs-scope", server.DocsScopeAll, "who reads which documents: all (every authenticated user reads every document) or schema (a document about tables or schemas is served only to callers who may query one of them, as in /v1/schema); needs --docs-dir")
+	fs.StringVar(&f.docsQuery, "policy-docs-query", policy.DefaultDocsQuery, "Rego decision allowing writes to /v1/docs; if the policy does not define the default one, built-in rules let the role admin write any document and docs_writer its own (undefined = deny otherwise); used with --docs-dir")
+	fs.StringVar(&f.docsScope, "docs-scope", server.DocsScopeAll, "reads require an effective role: all serves every document, schema serves scoped documents only to callers who may query a referenced table or a table in a referenced schema as in /v1/schema; needs --docs-dir")
 	fs.StringVar(&f.docsNames, "docs-validate-names", server.DocsNamesOff, "what document writes do with context.tables and context.schemas: off (saved as written), warn (names resolving to one catalog object are qualified, the rest logged) or strict (a name not resolving to exactly one object is refused with 400); needs --docs-dir")
 	fs.StringVar(&f.docsSQL, "docs-validate-sql", server.DocsSQLOff, "what document writes (and curral check) do with context.sqls[].sql: off, warn (prepare and log failures) or strict (refuse invalid SQL with 400); needs --docs-dir")
+	docsDefaults := docs.DefaultLimits()
+	fs.IntVar(&f.docsLimits.MaxCount, "docs-max-count", docsDefaults.MaxCount, "maximum stored semantic documents (0 = no limit)")
+	fs.Int64Var(&f.docsLimits.MaxBytes, "docs-max-bytes", docsDefaults.MaxBytes, "maximum total bytes of stored document JSON files (0 = no limit)")
+	fs.IntVar(&f.docsLimits.MaxSQLs, "docs-max-sqls", docsDefaults.MaxSQLs, "maximum SQL examples per semantic document (0 = no limit)")
+	fs.DurationVar(&f.docsLimits.SQLValidationTimeout, "docs-sql-validation-timeout", docsDefaults.SQLValidationTimeout, "time for SQL validation of one document write, including the entire batch (0 = no batch limit)")
+	fs.IntVar(&f.docsLimits.MaxQuestionBytes, "docs-search-max-question-bytes", docsDefaults.MaxQuestionBytes, "maximum UTF-8 bytes per document search question (0 = no limit)")
 	fs.StringVar(&f.maskSalt, "mask-salt", "", "secret salt for the hash column mask preset (prefer CURRAL_MASK_SALT)")
+	fs.StringVar(&f.maskSaltFile, "mask-salt-file", "", "read the hash mask salt from this file (one final newline is ignored)")
 	fs.BoolVar(&f.mcpEnabled, "mcp", false, "enable the Streamable HTTP MCP endpoint at POST /mcp")
 	fs.StringVar(&f.policyTests, "policy-tests", "", "YAML file of declarative policy test cases to run in curral check")
 	fs.StringVar(&f.jevKey, "jev-key", "", "TypeSafe API key: /v1/docs/search asks Jev which documents fit the question (sends their content to TypeSafe); empty ranks by BM25 alone. Prefer CURRAL_JEV_KEY")
 	fs.Float64Var(&f.jevThreshold, "jev-threshold", rerank.DefaultThreshold, "minimum Jev probability (0-1) for a document to match a search")
 	fs.Float64Var(&f.jevFloor, "jev-floor", rerank.DefaultFloor, "when no document reaches --jev-threshold, return those at or above this as weak matches (below_threshold); 0 returns the best whatever their probability")
 	fs.DurationVar(&f.jevTimeout, "jev-timeout", 5*time.Second, "time a search waits for Jev; documents not judged by then keep their BM25 place")
+	fs.IntVar(&f.jevMaxDocBytes, "jev-max-document-bytes", rerank.DefaultMaxDocumentBytes, "maximum encoded bytes per document sent to Jev (0 = no total cap)")
 	fs.IntVar(&f.shortlist, "search-shortlist", 20, "best BM25 candidates a search hands to Jev")
 	fs.StringVar(&f.rowFilters, "row-filters", "", "row-level security file (per table, which rows matching users see); reloaded on SIGHUP")
-	fs.StringVar(&f.rowFiltersMissing, "row-filters-missing", "strict", "what to do when a table in --row-filters does not exist yet: strict (abort boot/reload) or warn (log and keep the rule)")
+	fs.StringVar(&f.rowFiltersMissing, "row-filters-missing", "strict", "what to do when a table in --row-filters does not exist yet: strict (abort boot) or warn (log and keep rules for missing tables); reload denies access if validation fails")
 	fs.StringVar(&f.limitsQuery, "policy-limits-query", "", "optional Rego rule with per-request limits {timeout, max_rows}, e.g. data.curral.limits")
 	fs.IntVar(&f.maxConcurrency, "max-concurrency", 8, "queries executing at the same time")
 	fs.Int64Var(&f.perUserConc, "max-concurrency-per-user", 0, "queries one user may run at once when the policy sets no max_concurrency (0 = no limit)")
@@ -220,18 +248,28 @@ func parseFlags(args []string) (*serveFlags, error) {
 	fs.BoolVar(&f.externalAccess, "external-access", false, "keep enable_external_access on (lets queries read files/URLs)")
 	fs.Var(&f.allowedPaths, "allowed-path", "path or URL prefix still reachable with external access off (repeatable)")
 	fs.DurationVar(&f.schemaTTL, "schema-cache-ttl", 10*time.Minute, "reuse the /v1/schema listing for this long, then reload it in the background; DDL through curral reloads it at once (0 = load on every request)")
+	fs.IntVar(&f.authMaxPending, "auth-max-pending", server.DefaultAuthMaxPending, "maximum concurrent credential checks including queued logins")
 	fs.DurationVar(&f.authCacheTTL, "auth-cache-ttl", 5*time.Minute, "cache successful password checks for this long (0 = off)")
+	fs.DurationVar(&f.authAuditInterval, "auth-audit-interval", server.DefaultAuthAuditInterval, "time between new anonymous authentication audit samples after the burst")
+	fs.IntVar(&f.authAuditBurst, "auth-audit-burst", server.DefaultAuthAuditBurst, "maximum burst of rejected authentication audit events")
 	fs.StringVar(&f.auditLog, "audit-log", "", "audit log file (JSON lines), '-' for stdout; empty disables auditing. Queries are refused while it cannot be written; SIGHUP reopens it")
 	fs.StringVar(&f.auditSQL, "audit-sql", server.AuditSQLRedacted, "SQL text in audit events: redacted (literals become ?), full or hash")
 	fs.IntVar(&f.auditQueue, "audit-queue", 4096, "audit events buffered in memory")
 	fs.StringVar(&f.metricsListen, "metrics-listen", "", "serve Prometheus /metrics on this separate address (e.g. 127.0.0.1:9090); empty disables")
 	fs.StringVar(&f.serveSkill, "serve-skill", server.SkillDocs, "how much of the agent skill to serve, unauthenticated, at GET / and GET /skill/...: docs (SKILL.md and the API reference; the scripts come from the repository at this version), all (also the scripts, over TLS or to loopback only) or off")
 	fs.StringVar(&f.flightListen, "flight-listen", "", "serve Arrow Flight SQL (JDBC/ADBC clients such as DBeaver and DataGrip) on this address, e.g. :31337, with the same users, policy, TLS and audit as HTTP; empty disables")
+	f.flightLimits = server.DefaultFlightLimits()
+	fs.IntVar(&f.flightLimits.PatternBytes, "flight-max-pattern-bytes", f.flightLimits.PatternBytes, "maximum bytes in a Flight SQL metadata filter pattern")
+	fs.Int64Var(&f.flightLimits.ParameterBytes, "flight-max-parameter-bytes", f.flightLimits.ParameterBytes, "maximum bytes per Flight SQL parameter stream, also applied separately to decoded parameters")
+	fs.IntVar(&f.flightLimits.ParameterSets, "flight-max-parameter-sets", f.flightLimits.ParameterSets, "maximum parameter sets in a Flight SQL prepared update")
+	fs.IntVar(&f.flightLimits.MessageBytes, "flight-max-message-bytes", f.flightLimits.MessageBytes, "maximum bytes in an incoming Flight SQL message")
+	fs.UintVar(&f.flightLimits.Streams, "flight-max-streams", f.flightLimits.Streams, "maximum concurrent streams per Flight SQL connection")
 	fs.StringVar(&f.oidcIssuer, "oidc-issuer", "", "accept bearer JWTs from this OIDC issuer (discovery + JWKS); empty disables")
 	fs.StringVar(&f.oidcProviders, "oidc-providers", "", "YAML file listing multiple OIDC providers (mutually exclusive with --oidc-issuer)")
 	fs.StringVar(&f.oidcAudience, "oidc-audience", "", "required audience (aud) of JWTs")
 	fs.StringVar(&f.oidcUserClaim, "oidc-user-claim", "sub", "JWT claim used as the user name (e.g. email, preferred_username)")
 	fs.StringVar(&f.oidcRolesClaim, "oidc-roles-claim", "roles", "JWT claim with the roles; dotted paths allowed (realm_access.roles)")
+	fs.IntVar(&f.oidcMaxTokenBytes, "oidc-max-token-bytes", 16*1024, "maximum JWT size in bytes before OIDC parsing (0 = no limit)")
 	fs.DurationVar(&f.oidcSkew, "oidc-skew", 30*time.Second, "clock skew tolerated when validating JWT times")
 	fs.BoolVar(&f.oidcVerified, "oidc-require-email-verified", true, "with --oidc-user-claim email, reject tokens without email_verified=true (disable for providers that never send it, e.g. Entra ID)")
 	fs.Var(&f.oidcDomains, "oidc-hosted-domain", "only accept Google tokens whose hd claim is this Workspace domain (repeatable)")
@@ -252,6 +290,12 @@ func parseFlags(args []string) (*serveFlags, error) {
 	if err := applyEnv(fs); err != nil {
 		return nil, err
 	}
+	_, f.listenExplicit = os.LookupEnv("CURRAL_LISTEN")
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "listen" {
+			f.listenExplicit = true
+		}
+	})
 	// Before the required flags: a build without the agent says so first.
 	if err := agentBuilt(f.agent); err != nil {
 		return nil, err
@@ -275,6 +319,9 @@ func parseFlags(args []string) (*serveFlags, error) {
 	if f.oidcProviders != "" && f.oidcIssuer != "" {
 		return nil, fmt.Errorf("--oidc-providers and --oidc-issuer are mutually exclusive")
 	}
+	if f.oidcMaxTokenBytes < 0 {
+		return nil, fmt.Errorf("--oidc-max-token-bytes must be >= 0")
+	}
 	if !server.ValidDocsScope(f.docsScope) {
 		return nil, fmt.Errorf("--docs-scope must be %s or %s", server.DocsScopeAll, server.DocsScopeSchema)
 	}
@@ -293,6 +340,24 @@ func parseFlags(args []string) (*serveFlags, error) {
 	if f.docsSQL != server.DocsSQLOff && f.docsDir == "" {
 		return nil, fmt.Errorf("--docs-validate-sql %s needs --docs-dir", f.docsSQL)
 	}
+	if f.authAuditBurst <= 0 {
+		return nil, fmt.Errorf("--auth-audit-burst must be positive")
+	}
+	for _, limit := range []struct {
+		name  string
+		value int64
+	}{
+		{"docs-max-count", int64(f.docsLimits.MaxCount)},
+		{"docs-max-bytes", f.docsLimits.MaxBytes},
+		{"docs-max-sqls", int64(f.docsLimits.MaxSQLs)},
+		{"docs-sql-validation-timeout", int64(f.docsLimits.SQLValidationTimeout)},
+		{"docs-search-max-question-bytes", int64(f.docsLimits.MaxQuestionBytes)},
+		{"jev-max-document-bytes", int64(f.jevMaxDocBytes)},
+	} {
+		if limit.value < 0 {
+			return nil, fmt.Errorf("--%s must be >= 0", limit.name)
+		}
+	}
 	if f.jevThreshold <= 0 || f.jevThreshold > 1 {
 		return nil, fmt.Errorf("--jev-threshold must be above 0 and at most 1")
 	}
@@ -308,6 +373,23 @@ func parseFlags(args []string) (*serveFlags, error) {
 	if f.perActorConc < 0 {
 		return nil, fmt.Errorf("--max-concurrency-per-actor must be >= 0")
 	}
+	if f.authMaxPending <= 0 {
+		return nil, fmt.Errorf("--auth-max-pending must be positive")
+	}
+	for _, limit := range []struct {
+		name  string
+		value time.Duration
+	}{
+		{"http-idle-timeout", f.httpIdleTimeout},
+		{"http-progress-timeout", f.httpProgressTimeout},
+		{"shutdown-timeout", f.shutdownTimeout},
+		{"shutdown-drain-timeout", f.shutdownDrainTimeout},
+		{"auth-audit-interval", f.authAuditInterval},
+	} {
+		if limit.value <= 0 {
+			return nil, fmt.Errorf("--%s must be positive", limit.name)
+		}
+	}
 	switch f.rowFiltersMissing {
 	case "strict", "warn":
 	default:
@@ -322,6 +404,23 @@ func parseFlags(args []string) (*serveFlags, error) {
 	case server.AuditSQLRedacted, server.AuditSQLFull, server.AuditSQLHash:
 	default:
 		return nil, fmt.Errorf("--audit-sql must be redacted, full or hash")
+	}
+	if f.maskSaltFile != "" {
+		if f.maskSalt != "" {
+			return nil, fmt.Errorf("--mask-salt-file and --mask-salt are mutually exclusive")
+		}
+		data, err := os.ReadFile(f.maskSaltFile)
+		if err != nil {
+			return nil, fmt.Errorf("--mask-salt-file: %w", err)
+		}
+		salt := strings.TrimSuffix(string(data), "\n")
+		if len(salt) < len(data) {
+			salt = strings.TrimSuffix(salt, "\r")
+		}
+		if salt == "" {
+			return nil, fmt.Errorf("--mask-salt-file: empty salt")
+		}
+		f.maskSalt = salt
 	}
 	return f, nil
 }
@@ -367,6 +466,76 @@ func newLogger(level, format string) (*slog.Logger, error) {
 		return slog.New(slog.NewJSONHandler(os.Stderr, opts)), nil
 	}
 	return slog.New(slog.NewTextHandler(os.Stderr, opts)), nil
+}
+
+func loadOIDCProviders(path string, domains []string, log *slog.Logger) ([]config.OIDCProvider, error) {
+	providers, err := config.LoadOIDCProviders(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(domains) > 0 {
+		log.Warn("--oidc-hosted-domain is ignored with --oidc-providers; set hosted_domains in the providers file", "file", path)
+	}
+	for _, p := range providers {
+		if p.UserClaim == "email" && !p.EmailVerificationRequired() {
+			log.Warn("OIDC provider accepts email claims without checking email_verified; set require_email_verified: true to require verification", "issuer", p.Issuer)
+		}
+	}
+	return providers, nil
+}
+
+func warnOIDCProviderChanges(path string, active []config.OIDCProvider, log *slog.Logger) {
+	current, err := config.LoadOIDCProviders(path)
+	if err != nil {
+		log.Warn("could not check OIDC providers file; active providers are loaded at startup", "file", path, "err", err)
+	} else if !reflect.DeepEqual(current, active) {
+		log.Warn("OIDC providers file changed; restart required to apply changes", "file", path)
+	}
+}
+
+func warnOIDCIdentityMappings(users *config.Users, providers []config.OIDCProvider, log *slog.Logger) {
+	if len(providers) <= 1 {
+		return
+	}
+	userClaims := make(map[string]string, len(providers))
+	for _, p := range providers {
+		userClaims[p.Issuer] = p.UserClaim
+	}
+	type entries struct {
+		count   int
+		matches []string
+	}
+	var unscoped, unknownIssuer, nonEmailDomain entries
+	for _, id := range users.Identities {
+		var affected *entries
+		switch claim, known := userClaims[id.Issuer]; {
+		case id.Issuer == "":
+			affected = &unscoped
+		case !known:
+			affected = &unknownIssuer
+		case strings.HasPrefix(id.Match, "*@") && claim != "email":
+			affected = &nonEmailDomain
+		default:
+			continue
+		}
+		affected.count++
+		const maxMatches, maxMatchBytes = 5, 128
+		if len(affected.matches) < maxMatches {
+			match := id.Match
+			if len(match) > maxMatchBytes {
+				match = strings.ToValidUTF8(match[:maxMatchBytes], "") + "…"
+			}
+			affected.matches = append(affected.matches, match)
+		}
+	}
+	warn := func(message string, affected entries) {
+		if affected.count > 0 {
+			log.Warn(message, "count", affected.count, "match_patterns", affected.matches)
+		}
+	}
+	warn("OIDC identity mappings without issuer grant no JWT roles; set issuer to the intended provider's exact issuer URL", unscoped)
+	warn("OIDC identity mappings reference an unknown issuer; set issuer to an active provider's exact issuer URL", unknownIssuer)
+	warn("OIDC domain identity mappings need an email user claim; use an exact match or set user_claim: email and require verified addresses", nonEmailDomain)
 }
 
 func runServe(args []string, checkOnly bool) error {
@@ -430,9 +599,14 @@ func runServe(args []string, checkOnly bool) error {
 	if err != nil {
 		return err
 	}
-	defer eng.Close()
-	// The catalog's credentials now live inside DuckDB; keep them out of the
-	// process environment so nothing that can read it later finds them.
+	closeEngine := true
+	defer func() {
+		if closeEngine {
+			eng.Close()
+		}
+	}()
+	// Keep catalog credentials out of subsequent environment lookups and
+	// child processes. Linux procfs still exposes the initial environment.
 	for _, name := range cat.EnvRefs {
 		os.Unsetenv(name)
 	}
@@ -444,32 +618,44 @@ func runServe(args []string, checkOnly bool) error {
 	for _, d := range eng.Databases() {
 		dbs = append(dbs, d.Name)
 	}
-	rowRules, err := loadRowFilters(ctx, f.rowFilters, eng, f.rowFiltersMissing, log)
+	var oidcProviders []config.OIDCProvider
+	if f.oidcProviders != "" {
+		oidcProviders, err = loadOIDCProviders(f.oidcProviders, f.oidcDomains, log)
+		if err != nil {
+			return err
+		}
+		warnOIDCIdentityMappings(users, oidcProviders, log)
+	}
+	issuers := make([]string, 0, len(oidcProviders))
+	for _, provider := range oidcProviders {
+		issuers = append(issuers, provider.Issuer)
+	}
+	if f.oidcIssuer != "" {
+		issuers = append(issuers, f.oidcIssuer)
+	}
+	rowRules, err := loadRowFilters(ctx, f.rowFilters, eng, f.rowFiltersMissing, issuers, log, false, nil)
 	if err != nil {
 		return err
 	}
 	if checkOnly {
-		if f.oidcProviders != "" {
-			if _, err := config.LoadOIDCProviders(f.oidcProviders); err != nil {
-				return err
-			}
-		}
 		checkSrv := &server.Server{
-			Engine:          eng,
-			Log:             log,
-			MaxRows:         f.maxRows,
-			MaxBody:         f.maxBody,
-			MaskSalt:        f.maskSalt,
-			DocsValidateSQL: f.docsSQL,
-			Version:         version,
+			MultipleOIDCIssuers: len(issuers) > 1,
+			Engine:              eng,
+			Log:                 log,
+			MaxRows:             f.maxRows,
+			MaxBody:             f.maxBody,
+			MaskSalt:            f.maskSalt,
+			DocsValidateSQL:     f.docsSQL,
+			Version:             version,
 		}
 		checkSrv.SetAuth(auth.New(users, 0))
 		checkSrv.SetPolicy(pol)
 		checkSrv.SetRowFilters(rowRules)
 		if f.docsDir != "" {
-			if checkSrv.Docs, err = docs.Open(f.docsDir); err != nil {
+			if checkSrv.Docs, err = docs.OpenWithLimits(f.docsDir, f.docsLimits, log); err != nil {
 				return err
 			}
+			log.Info("semantic documents", "docs", checkSrv.Docs.Len(), "policy_query", docsRules(pol, f.docsQuery))
 			if errs := checkSrv.ValidateAllDocsSQL(ctx, f.docsSQL); len(errs) > 0 {
 				for _, e := range errs {
 					fmt.Fprintln(os.Stderr, "docs-sql:", e)
@@ -587,13 +773,9 @@ func runServe(args []string, checkOnly bool) error {
 
 	var oidc auth.TokenAuthenticator
 	if f.oidcProviders != "" {
-		ps, err := config.LoadOIDCProviders(f.oidcProviders)
-		if err != nil {
-			return err
-		}
-		cfgs := make([]auth.OIDCConfig, len(ps))
-		issuers := make([]string, len(ps))
-		for i, p := range ps {
+		cfgs := make([]auth.OIDCConfig, len(oidcProviders))
+		issuers := make([]string, len(oidcProviders))
+		for i, p := range oidcProviders {
 			skew := p.Skew
 			if skew == 0 {
 				skew = 30 * time.Second
@@ -605,7 +787,7 @@ func runServe(args []string, checkOnly bool) error {
 				RolesClaim:           p.RolesClaim,
 				RolePrefix:           p.RolePrefix,
 				Skew:                 skew,
-				RequireEmailVerified: p.RequireEmailVerified,
+				RequireEmailVerified: p.EmailVerificationRequired(),
 				HostedDomains:        p.HostedDomains,
 			}
 			issuers[i] = p.Issuer
@@ -631,28 +813,31 @@ func runServe(args []string, checkOnly bool) error {
 	}
 
 	srv := &server.Server{
-		OIDC:       oidc,
-		Metrics:    mtr,
-		Engine:     eng,
-		Log:        log,
-		MaxRows:    f.maxRows,
-		MaxBody:    f.maxBody,
-		Audit:      aw,
-		AuditSQL:   f.auditSQL,
-		Version:    version,
-		ServeSkill: f.serveSkill,
-		MaskSalt:   f.maskSalt,
-		MCPEnabled: f.mcpEnabled,
+		MultipleOIDCIssuers: len(issuers) > 1,
+		OIDC:                auth.LimitJWTSize(oidc, f.oidcMaxTokenBytes),
+		Metrics:             mtr,
+		Engine:              eng,
+		Log:                 log,
+		MaxRows:             f.maxRows,
+		MaxBody:             f.maxBody,
+		Audit:               aw,
+		AuditSQL:            f.auditSQL,
+		AuthAuditInterval:   f.authAuditInterval,
+		AuthAuditBurst:      f.authAuditBurst,
+		Version:             version,
+		ServeSkill:          f.serveSkill,
+		MaskSalt:            f.maskSalt,
+		MCPEnabled:          f.mcpEnabled,
 	}
 	if f.docsDir != "" {
-		if srv.Docs, err = docs.Open(f.docsDir); err != nil {
+		if srv.Docs, err = docs.OpenWithLimits(f.docsDir, f.docsLimits, log); err != nil {
 			return err
 		}
 		srv.DocsScope, srv.DocsValidateNames, srv.DocsValidateSQL = f.docsScope, f.docsNames, f.docsSQL
-		log.Info("semantic documents enabled", "dir", f.docsDir, "docs", srv.Docs.Len(), "policy_query", f.docsQuery, "scope", f.docsScope, "validate_names", f.docsNames, "validate_sql", f.docsSQL)
+		log.Info("semantic documents enabled", "dir", f.docsDir, "docs", srv.Docs.Len(), "policy_query", docsRules(pol, f.docsQuery), "scope", f.docsScope, "validate_names", f.docsNames, "validate_sql", f.docsSQL)
 		srv.SearchThreshold, srv.SearchFloor, srv.SearchShortlist = f.jevThreshold, f.jevFloor, f.shortlist
 		if f.jevKey != "" {
-			srv.Judge = &rerank.Jev{Key: f.jevKey, Timeout: f.jevTimeout}
+			srv.Judge = &rerank.Jev{Key: f.jevKey, Timeout: f.jevTimeout, MaxDocumentBytes: f.jevMaxDocBytes}
 			log.Info("document search ranked by Jev", "threshold", f.jevThreshold, "floor", f.jevFloor, "shortlist", f.shortlist)
 		}
 	}
@@ -675,7 +860,11 @@ func runServe(args []string, checkOnly bool) error {
 		unsetAgentEnv(agentCfg)
 		// Covers the early returns below; after a normal shutdown it is a
 		// no-op. Runs before eng.Close.
-		defer func() { <-stopAgent(context.Background(), agentRT, 5*time.Second) }()
+		defer func() {
+			if closeEngine {
+				<-stopAgent(context.Background(), agentRT, f.shutdownDrainTimeout)
+			}
+		}()
 	}
 
 	var certs *server.CertLoader
@@ -691,8 +880,21 @@ func runServe(args []string, checkOnly bool) error {
 	// locked into DuckDB at boot and needs a restart.
 	hup := make(chan os.Signal, 1)
 	notifyReload(hup)
+	defer signal.Stop(hup)
+	reloadCtx, stopReload := context.WithCancel(context.Background())
+	defer stopReload()
+	reloadDone := make(chan struct{})
 	go func() {
-		for range hup {
+		defer close(reloadDone)
+		for {
+			select {
+			case <-reloadCtx.Done():
+				return
+			case <-hup:
+			}
+			if f.oidcProviders != "" {
+				warnOIDCProviderChanges(f.oidcProviders, oidcProviders, log)
+			}
 			if aw != nil {
 				if err := aw.Reopen(); err != nil {
 					log.Error("audit log reopen failed", "err", err)
@@ -708,17 +910,17 @@ func runServe(args []string, checkOnly bool) error {
 			users, err := config.LoadUsers(f.users)
 			var newPol *policy.Policy
 			if err == nil {
-				newPol, err = loadPolicy(context.Background())
+				newPol, err = loadPolicy(reloadCtx)
 			}
 			var newRules *rls.Rules
 			if err == nil {
-				newRules, err = loadRowFilters(context.Background(), f.rowFilters, eng, f.rowFiltersMissing, log)
+				newRules, err = loadRowFilters(reloadCtx, f.rowFilters, eng, f.rowFiltersMissing, issuers, log, true, srv.RowFilters())
 			}
 			if err != nil {
-				srv.Reload(nil, nil, err) // users, policy and row filters all stay as they were
+				srv.ReloadConfig(nil, nil, nil, err) // users, policy and row filters all stay as they were
 			} else {
-				srv.SetRowFilters(newRules)
-				srv.Reload(auth.New(users, f.authCacheTTL), newPol, nil)
+				srv.ReloadConfig(auth.New(users, f.authCacheTTL), newPol, newRules, nil)
+				warnOIDCIdentityMappings(users, oidcProviders, log)
 			}
 			// After the users file, so unknown subjects are judged against
 			// the new identities.
@@ -748,6 +950,7 @@ func runServe(args []string, checkOnly bool) error {
 	limiterCfg := func(n int) auth.LimiterConfig {
 		return auth.LimiterConfig{MaxFailures: n, Window: f.failWindow, Lockout: f.lockout}
 	}
+	srv.AuthMaxPending = f.authMaxPending
 	srv.IPLimiter = auth.NewLimiter(limiterCfg(f.ipMaxFail))
 	srv.UserLimiter = auth.NewLimiter(limiterCfg(f.userMaxFail))
 	go func() {
@@ -765,7 +968,7 @@ func runServe(args []string, checkOnly bool) error {
 		if certs != nil {
 			tlsConf = certs.TLSConfig()
 		}
-		if flightSrv, err = srv.Flight(tlsConf); err != nil {
+		if flightSrv, err = srv.FlightWithLimits(tlsConf, f.flightLimits); err != nil {
 			return err
 		}
 		lis, err := net.Listen("tcp", f.flightListen)
@@ -783,11 +986,7 @@ func runServe(args []string, checkOnly bool) error {
 		agentRT.serve(errc)
 	}
 
-	httpSrv := &http.Server{
-		Addr:              f.listen,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	httpSrv := publicHTTPServer(f, srv.Handler())
 	if certs != nil {
 		httpSrv.TLSConfig = certs.TLSConfig()
 		go func() { errc <- httpSrv.ListenAndServeTLS("", "") }()
@@ -795,35 +994,89 @@ func runServe(args []string, checkOnly bool) error {
 		go func() { errc <- httpSrv.ListenAndServe() }()
 		log.Warn("serving plain HTTP: credentials travel unencrypted unless a TLS proxy is in front (--tls-cert/--tls-key)")
 	}
-	log.Info("curral listening", "addr", f.listen, "tls", certs != nil, "trusted_proxies", f.trustedProxies, "databases", dbs, "max_concurrency", f.maxConcurrency,
+	listenLog := log
+	if !f.listenExplicit {
+		listenLog = log.With("hint", "the default HTTP address is loopback; set --listen or CURRAL_LISTEN to accept connections on another interface")
+	}
+	listenLog.Info("curral listening", "addr", f.listen, "tls", certs != nil, "trusted_proxies", f.trustedProxies, "databases", dbs, "max_concurrency", f.maxConcurrency,
 		"version", version, "policy_sha256", pol.SHA256)
 
 	select {
 	case err = <-errc:
-		if flightSrv != nil {
-			flightSrv.Stop()
-		}
-		<-stopAgent(context.Background(), agentRT, 5*time.Second)
 	case <-ctx.Done():
 		log.Info("shutting down")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		flightDone := stopGRPC(shutCtx, flightSrv)
-		agentDone := stopAgent(shutCtx, agentRT, 0)
-		err = httpSrv.Shutdown(shutCtx)
-		<-flightDone
-		<-agentDone
 	}
+	stopReload()
+	shutCtx, cancel := context.WithTimeout(context.Background(), f.shutdownTimeout)
+	defer cancel()
+	flightDone := stopGRPC(shutCtx, flightSrv)
+	agentDone := stopAgent(shutCtx, agentRT, 0)
+	if shutdownErr := httpSrv.Shutdown(shutCtx); shutdownErr != nil {
+		httpSrv.Close()
+		err = errors.Join(err, shutdownErr)
+	}
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), f.shutdownDrainTimeout)
+	defer cancelDrain()
+	drained := srv.DrainRequests()
 	if metricsSrv != nil {
 		metricsSrv.Close()
 	}
-	// After HTTP and Flight shutdown no handler can still write events.
+	if !waitForShutdown(drainCtx, drained, flightDone, agentDone, reloadDone) {
+		// Still-active handlers may need the engine and audit sink.
+		closeEngine = false
+		log.Error("shutdown deadline expired with requests or reload still active")
+		srv.FlushAuthAudit()
+		if aw != nil { // write what is queued; later events are counted as dropped
+			closed := make(chan struct{})
+			go func() { defer close(closed); _ = aw.Close() }()
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+			}
+		}
+		return errors.Join(err, drainCtx.Err())
+	}
+	srv.FlushAuthAudit()
 	if aw != nil {
-		if cerr := aw.Close(); cerr != nil {
-			log.Error("audit log close", "err", cerr)
+		auditDone := make(chan struct{})
+		go func() {
+			defer close(auditDone)
+			if cerr := aw.Close(); cerr != nil {
+				log.Error("audit log close", "err", cerr)
+			}
+		}()
+		if !waitForShutdown(drainCtx, auditDone) {
+			log.Error("shutdown deadline expired while flushing audit log")
+			err = errors.Join(err, drainCtx.Err())
 		}
 	}
+
 	return err
+}
+
+func publicHTTPServer(f *serveFlags, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              f.listen,
+		Handler:           server.WithHTTPProgress(h, f.httpProgressTimeout),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       f.httpIdleTimeout,
+	}
+}
+
+func waitForShutdown(ctx context.Context, groups ...<-chan struct{}) bool {
+	for _, done := range groups {
+		select {
+		case <-done:
+			continue
+		default:
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
 }
 
 // stopGRPC lets g's running calls finish, cutting them when ctx ends; the
@@ -854,10 +1107,20 @@ var (
 	commit  = "unknown"
 )
 
+// docsRules names the rules that decide document writes, for the log.
+func docsRules(p *policy.Policy, query string) string {
+	if p.DefaultDocs {
+		return "built-in (admin writes any document, docs_writer its own)"
+	}
+	return query
+}
+
 // loadRowFilters reads the RLS file and prepares every rule against its
-// table, so a typo fails startup (or a reload) instead of every query. When
-// missing is "warn", tables that do not exist yet are logged and kept.
-func loadRowFilters(ctx context.Context, path string, eng *engine.Engine, missing string, log *slog.Logger) (*rls.Rules, error) {
+// table. At startup, warn allows missing tables to be provisioned later.
+// On reload, a table whose rules changed and do not validate is disabled until
+// the next good reload. Rules equal to the live ones stay in force: they were
+// valid, and a lake that is down while logs rotate must not disable a table.
+func loadRowFilters(ctx context.Context, path string, eng *engine.Engine, missing string, issuers []string, log *slog.Logger, reload bool, live *rls.Rules) (*rls.Rules, error) {
 	if path == "" {
 		return nil, nil
 	}
@@ -865,13 +1128,46 @@ func loadRowFilters(ctx context.Context, path string, eng *engine.Engine, missin
 	if err != nil {
 		return nil, err
 	}
-	err = r.Each(func(table string, rule rls.Rule) error {
-		err := eng.CheckProtection(ctx, table, engine.Protection{Filter: rule.Where})
-		if err != nil && missing == "warn" && strings.Contains(err.Error(), "does not exist") {
+	skippedTables := make(map[string]bool)
+	validate := func(table string, protection engine.Protection) error {
+		if skippedTables[table] {
+			return nil
+		}
+		err := eng.CheckProtection(ctx, table, protection)
+		if err != nil && missing == "warn" && (errors.Is(err, engine.ErrProtectionTableMissing) ||
+			(!reload && strings.Contains(err.Error(), "does not exist"))) {
+			skippedTables[table] = true
 			log.Warn("row filter table does not exist yet; keeping rule", "table", table, "err", err)
 			return nil
 		}
+		if err != nil && reload {
+			skippedTables[table] = true
+			if r.SameRules(live, table) {
+				log.Warn("row filter could not be checked; keeping the unchanged rule", "file", path, "table", table, "err", err)
+				return nil
+			}
+			r.MarkUnavailable(table)
+			log.Error("row filter validation failed; denying access to table until a successful reload", "file", path, "table", table, "err", err)
+			return nil
+		}
 		return err
+	}
+	for _, table := range r.IsolatedTables() {
+		if err := validate(table, engine.Protection{Isolate: true}); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	err = r.Each(func(table string, rule rls.Rule) error {
+		if len(issuers) > 1 && rls.AmbiguousUserExpression(rule.Where) {
+			log.Warn("row filter uses an ambiguous session user and denies matching JWT callers; compare curral_issuer with the ACL issuer as well as curral_user with the ACL user", "file", path, "table", table)
+		}
+		switch {
+		case rule.Issuer == "" && len(rule.Users) > 0 && len(issuers) > 1:
+			log.Warn("row filter users without an issuer deny matching JWT users; set issuer to the intended provider's exact issuer URL", "file", path, "table", table, "users", rule.Users)
+		case rule.Issuer != "" && !slices.Contains(issuers, rule.Issuer):
+			log.Warn("row filter references an unknown OIDC issuer", "file", path, "table", table, "issuer", rule.Issuer)
+		}
+		return validate(table, engine.Protection{Filter: rule.Where})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)

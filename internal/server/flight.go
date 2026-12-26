@@ -13,8 +13,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +28,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql/schema_ref"
+	flightpb "github.com/apache/arrow-go/v18/arrow/flight/gen/flight"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/arrow/util"
 	"google.golang.org/grpc"
@@ -46,18 +49,47 @@ import (
 // before the client has to log in again.
 const FlightSessionTTL = 12 * time.Hour
 
+// FlightLimits bounds work performed while admitting Flight SQL requests.
+type FlightLimits struct {
+	PatternBytes   int
+	ParameterBytes int64
+	ParameterSets  int
+	MessageBytes   int
+	Streams        uint
+}
+
+func DefaultFlightLimits() FlightLimits {
+	return FlightLimits{
+		PatternBytes: 64 << 10, ParameterBytes: 16 << 20, ParameterSets: 100_000,
+		MessageBytes: 4 << 20, Streams: 64,
+	}
+}
+
 // Flight returns a gRPC server answering Flight SQL, to Serve on a
 // listener; tlsConf nil serves plaintext. Results are Arrow record batches,
 // so the build needs -tags duckdb_arrow.
 func (s *Server) Flight(tlsConf *tls.Config) (*grpc.Server, error) {
+	return s.FlightWithLimits(tlsConf, DefaultFlightLimits())
+}
+
+func (s *Server) FlightWithLimits(tlsConf *tls.Config, limits FlightLimits) (*grpc.Server, error) {
 	if !engine.ArrowAvailable {
 		return nil, errors.New("flight sql needs a build with -tags duckdb_arrow")
 	}
+	if limits.PatternBytes <= 0 {
+		return nil, errors.New("--flight-max-pattern-bytes must be positive")
+	}
+	if limits.ParameterBytes <= 0 || limits.ParameterSets <= 0 {
+		return nil, errors.New("--flight-max-parameter-bytes and --flight-max-parameter-sets must be positive")
+	}
+	if limits.MessageBytes <= 0 || limits.Streams == 0 || limits.Streams > math.MaxUint32 {
+		return nil, errors.New("--flight-max-message-bytes must be positive and --flight-max-streams must be between 1 and 4294967295")
+	}
 	f := &flightServer{
-		s:         s,
-		sessions:  auth.NewSessions(FlightSessionTTL),
-		active:    map[string]activeFlight{},
-		inspCache: newInspCache(256, 30*time.Second),
+		s:        s,
+		sessions: auth.NewSessions(FlightSessionTTL),
+		active:   map[string]activeFlight{},
+		limits:   limits,
 	}
 	for id, v := range map[flightsql.SqlInfo]any{
 		flightsql.SqlInfoFlightSqlServerName:         "curral",
@@ -88,6 +120,8 @@ func (s *Server) Flight(tlsConf *tls.Config) (*grpc.Server, error) {
 	opts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(f.unary),
 		grpc.ChainStreamInterceptor(f.stream),
+		grpc.MaxConcurrentStreams(uint32(limits.Streams)),
+		grpc.MaxRecvMsgSize(limits.MessageBytes),
 		// Stop returns once handlers are done, so none can still write to
 		// an audit log being closed.
 		grpc.WaitForHandlers(true),
@@ -96,17 +130,38 @@ func (s *Server) Flight(tlsConf *tls.Config) (*grpc.Server, error) {
 		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsConf)))
 	}
 	g := grpc.NewServer(opts...)
-	flight.RegisterFlightServiceServer(g, flightsql.NewFlightServer(f))
+	desc := f.serviceDesc()
+	g.RegisterService(&desc, &flightRPC{FlightServer: flightsql.NewFlightServer(f), sql: f})
 	return g, nil
+}
+
+// grpc-go calls the method descriptor with a decoder that has not received
+// the request yet. Admit unary calls here so authentication runs before that
+// read, while preserving the generated unary handlers and wire protocol.
+func (f *flightServer) serviceDesc() grpc.ServiceDesc {
+	desc := flightpb.FlightService_ServiceDesc
+	desc.Methods = slices.Clone(desc.Methods)
+	for i, method := range desc.Methods {
+		fullMethod := "/" + desc.ServiceName + "/" + method.MethodName
+		desc.Methods[i].Handler = func(srv any, ctx context.Context, decode func(any) error, interceptor grpc.UnaryServerInterceptor) (_ any, retErr error) {
+			defer f.recoverCall(ctx, fullMethod, &retErr)
+			callCtx, err := f.begin(ctx, fullMethod, func(md metadata.MD) error { return grpc.SetHeader(ctx, md) })
+			if err != nil {
+				return nil, err
+			}
+			return method.Handler(srv, callCtx, decode, interceptor)
+		}
+	}
+	return desc
 }
 
 type flightServer struct {
 	flightsql.BaseServer
-	s         *Server
-	sessions  *auth.Sessions
-	mu        sync.Mutex
-	active    map[string]activeFlight
-	inspCache *inspCache
+	s        *Server
+	sessions *auth.Sessions
+	mu       sync.Mutex
+	active   map[string]activeFlight
+	limits   FlightLimits
 }
 
 type activeFlight struct {
@@ -115,97 +170,13 @@ type activeFlight struct {
 	cancel context.CancelFunc
 }
 
-type inspCacheKey struct {
-	sql      string
-	database string
-}
-
-type inspCacheEntry struct {
-	insp    engine.Inspection
-	gen     uint64
-	expires time.Time
-}
-
-// inspCache is a short-lived bounded cache of resolved engine.Inspection
-// values from CreatePreparedStatement so DoGetPreparedStatement can skip a
-// duplicate EXPLAIN. Policy, RLS, masks, and limits are ALWAYS re-evaluated on
-// every execution; DDL invalidates the cache via both clear() and SchemaGen().
-type inspCache struct {
-	mu      sync.Mutex
-	max     int
-	ttl     time.Duration
-	entries map[inspCacheKey]inspCacheEntry
-}
-
-func newInspCache(max int, ttl time.Duration) *inspCache {
-	return &inspCache{max: max, ttl: ttl, entries: map[inspCacheKey]inspCacheEntry{}}
-}
-
-func (c *inspCache) get(sql, database string, gen uint64) (*engine.Inspection, bool) {
-	if c == nil {
-		return nil, false
-	}
-	k := inspCacheKey{sql: sql, database: database}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[k]
-	if !ok {
-		return nil, false
-	}
-	if e.gen != gen || time.Now().After(e.expires) {
-		delete(c.entries, k)
-		return nil, false
-	}
-	cp := e.insp
-	return &cp, true
-}
-
-func (c *inspCache) put(sql, database string, insp engine.Inspection, gen uint64) {
-	if c == nil || c.max <= 0 {
-		return
-	}
-	now := time.Now()
-	k := inspCacheKey{sql: sql, database: database}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, exists := c.entries[k]; !exists && len(c.entries) >= c.max {
-		// Evict expired entries first; if still full, evict one entry.
-		for ek, ev := range c.entries {
-			if now.After(ev.expires) {
-				delete(c.entries, ek)
-			}
-		}
-		if len(c.entries) >= c.max {
-			for ek := range c.entries {
-				delete(c.entries, ek)
-				break
-			}
-		}
-	}
-	c.entries[k] = inspCacheEntry{insp: insp, gen: gen, expires: now.Add(c.ttl)}
-}
-
-func (c *inspCache) clear() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	clear(c.entries)
-	c.mu.Unlock()
-}
-
-func isDDLStatement(stmtType string) bool {
-	switch strings.ToUpper(stmtType) {
-	case "CREATE", "DROP", "ALTER":
-		return true
-	}
-	return false
-}
-
 // flightCall is an authenticated Flight SQL call.
 type flightCall struct {
 	caller caller
 	p      *auth.Principal
+	// basicAuth is the snapshot that verified password credentials, when
+	// the caller supplied them. Only a reload requires checking them again.
+	basicAuth *auth.Authenticator
 	// The catalog for unqualified names: the one the client picked for its
 	// session (catalogCookie), else the "database" header.
 	database string
@@ -225,16 +196,22 @@ const handshakeMethod = "/arrow.flight.protocol.FlightService/Handshake"
 // response headers: the request ID and, on a handshake, the bearer token
 // for the calls that follow (a session token after a password login).
 func (f *flightServer) begin(ctx context.Context, method string, setHeader func(metadata.MD) error) (context.Context, error) {
+	ctx = f.s.pinConfig(ctx)
 	md, _ := metadata.FromIncomingContext(ctx)
 	remote := ""
 	if pr, ok := peer.FromContext(ctx); ok && pr.Addr != nil {
 		remote = pr.Addr.String()
 	}
 	xff := md.Get("x-forwarded-for")
-	c := caller{requestID: newRequestID(), addr: f.s.clientAddr(remote, xff), forwardedFor: firstOf(xff)}
+	c := caller{ctx: ctx, requestID: newRequestID(), addr: f.s.clientAddr(remote, xff), forwardedFor: firstOf(xff)}
 	authz := firstOf(md.Get("authorization"))
 	out := metadata.Pairs("x-request-id", c.requestID)
 
+	var basicAuth *auth.Authenticator
+	scheme, _, _ := strings.Cut(authz, " ")
+	if strings.EqualFold(scheme, "Basic") {
+		basicAuth = f.s.configFor(ctx).auth
+	}
 	p, _, blocked := f.s.login(c, authz, f.sessions)
 	switch {
 	case blocked:
@@ -248,7 +225,7 @@ func (f *flightServer) begin(ctx context.Context, method string, setHeader func(
 	if method == handshakeMethod {
 		on = surfaceIntro
 	}
-	effective, err := f.s.executionPrincipal(p, md.Get(executionContextHeader), md.Get(callerContextHeader), on)
+	effective, err := f.s.executionPrincipal(ctx, p, md.Get(executionContextHeader), md.Get(callerContextHeader), on)
 	if err != nil {
 		f.s.delegationDenied(c, p)
 		_ = setHeader(out)
@@ -257,9 +234,10 @@ func (f *flightServer) begin(ctx context.Context, method string, setHeader func(
 	p = effective
 	out.Set(strings.ToLower(effectiveSubjectHeader), p.Name)
 	if method == handshakeMethod {
-		bearer := authz
-		if token, ok := f.sessions.Issue(f.s.authn.Load(), p); ok {
-			bearer = "Bearer " + token
+		bearer, err := f.handshakeBearer(authz, basicAuth, p)
+		if err != nil {
+			_ = setHeader(metadata.Pairs("x-request-id", c.requestID))
+			return nil, err
 		}
 		out.Set("authorization", bearer)
 	}
@@ -270,18 +248,70 @@ func (f *flightServer) begin(ctx context.Context, method string, setHeader func(
 	if picked := sessionCatalog(md); picked != "" {
 		database = picked
 	}
-	return context.WithValue(ctx, flightCallKey{}, &flightCall{caller: c, p: p, database: database}), nil
+	return context.WithValue(ctx, flightCallKey{}, &flightCall{caller: c, p: p, basicAuth: basicAuth, database: database}), nil
 }
 
-func (f *flightServer) unary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	callCtx, err := f.begin(ctx, info.FullMethod, func(md metadata.MD) error { return grpc.SetHeader(ctx, md) })
-	if err != nil {
-		return nil, err
+func (f *flightServer) handshakeBearer(authz string, basicAuth *auth.Authenticator, p *auth.Principal) (string, error) {
+	if basicAuth == nil {
+		// A bearer handshake keeps the original token and its expiry.
+		return authz, nil
 	}
-	return handler(callCtx, req)
+	// A reload can replace the authenticator while login waits for bcrypt.
+	if basicAuth != f.s.currentConfig().auth {
+		return "", status.Error(codes.Unauthenticated, "credentials changed during login; retry")
+	}
+	if token, ok := f.sessions.Issue(basicAuth, p); ok {
+		return "Bearer " + token, nil
+	}
+	return authz, nil
 }
 
-func (f *flightServer) stream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+// statementPrincipal rechecks credentials and resolves delegation against the
+// current users file. Streams can sit open between authentication and a
+// statement, or execute several parameter sets while a reload takes place.
+func (f *flightServer) statementPrincipal(ctx context.Context, c *flightCall) (*auth.Principal, error) {
+	current := f.s.configFor(ctx).auth
+	if c.basicAuth != nil && current == c.basicAuth {
+		return c.p, nil
+	}
+	md, _ := metadata.FromIncomingContext(ctx)
+	p, _, _, _ := f.s.authenticate(ctx, firstOf(md.Get("authorization")), f.sessions, nil)
+	if p == nil {
+		return nil, status.Error(codes.Unauthenticated, "invalid credentials")
+	}
+	effective, err := f.s.executionPrincipal(ctx, p, md.Get(executionContextHeader), md.Get(callerContextHeader), surfaceRead)
+	if current != f.s.currentConfig().auth {
+		return nil, status.Error(codes.Unauthenticated, "credentials changed during login; retry")
+	}
+	if err != nil {
+		f.s.delegationDenied(c.caller, p)
+		return nil, status.Error(codes.PermissionDenied, "execution identity refused")
+	}
+	return effective, nil
+}
+
+func (f *flightServer) panicError(ctx context.Context, method string) error {
+	attrs := []any{"method", method, "stack", string(debug.Stack())}
+	if c := callOf(ctx); c != nil {
+		attrs = append(attrs, "request_id", c.caller.requestID)
+	}
+	f.s.Log.Error("Flight SQL panic", attrs...)
+	return status.Error(codes.Internal, "internal server error")
+}
+
+func (f *flightServer) recoverCall(ctx context.Context, method string, err *error) {
+	if recover() != nil {
+		*err = f.panicError(ctx, method)
+	}
+}
+
+func (f *flightServer) unary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (_ any, retErr error) {
+	defer f.recoverCall(ctx, info.FullMethod, &retErr)
+	return handler(ctx, req)
+}
+
+func (f *flightServer) stream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (retErr error) {
+	defer f.recoverCall(ss.Context(), info.FullMethod, &retErr)
 	ctx, err := f.begin(ss.Context(), info.FullMethod, ss.SetHeader)
 	if err != nil {
 		return err
@@ -453,26 +483,6 @@ func (st flightStatement) args() ([]any, error) {
 	return out, nil
 }
 
-// readParams reads the parameter sets bound to a prepared statement: one
-// per row of the record batches sent.
-func readParams(rdr flight.MessageReader) ([][]flightParam, error) {
-	var sets [][]flightParam
-	for rdr.Next() {
-		rec := rdr.RecordBatch()
-		for row := range int(rec.NumRows()) {
-			set := make([]flightParam, rec.NumCols())
-			for i, col := range rec.Columns() {
-				set[i] = paramOf(col, row)
-			}
-			sets = append(sets, set)
-		}
-	}
-	if err := rdr.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return nil, status.Errorf(codes.InvalidArgument, "reading parameters: %v", err)
-	}
-	return sets, nil
-}
-
 func paramOf(col arrow.Array, i int) flightParam {
 	if col.IsNull(i) {
 		return flightParam{Type: "null"}
@@ -623,19 +633,27 @@ func (f *flightServer) CancelFlightInfo(ctx context.Context, req *flight.CancelF
 // query runs st for the call and streams the result. Its schema is only
 // known once the statement runs, so this returns when the first result
 // arrives or the statement fails.
-func (f *flightServer) query(ctx context.Context, activeKey string, st flightStatement, cached *engine.Inspection) (*arrow.Schema, <-chan flight.StreamChunk, error) {
+func (f *flightServer) query(ctx context.Context, activeKey string, st flightStatement) (*arrow.Schema, <-chan flight.StreamChunk, error) {
 	c := callOf(ctx)
 	args, err := st.args()
 	if err != nil {
 		return nil, nil, err
 	}
-	ev := f.s.event(c.caller, "query", c.p)
+	ctx = context.WithValue(ctx, accessConfigKey{}, f.s.currentConfig())
+	p, err := f.statementPrincipal(ctx, c)
+	if err != nil {
+		return nil, nil, err
+	}
+	ev := f.s.event(callerAt(c.caller, ctx), "query", p)
 	f.s.setSQL(ev, st.SQL)
 	ev.ParamsCount, ev.Database = len(args), st.Database
 
+	if !f.s.requests.begin() {
+		return nil, nil, status.Error(codes.Unavailable, "server is shutting down")
+	}
 	qctx, cancel := context.WithCancel(ctx)
 	runID := newRequestID()
-	f.registerActive(activeKey, c.p.Name, runID, cancel)
+	f.registerActive(activeKey, p.Name, runID, cancel)
 
 	type start struct {
 		schema *arrow.Schema
@@ -644,29 +662,48 @@ func (f *flightServer) query(ctx context.Context, activeKey string, st flightSta
 	first := make(chan start, 1)
 	chunks := make(chan flight.StreamChunk)
 	go func() {
+		defer f.s.requests.end()
+		started := false
+		sendError := func(err error) {
+			if !started {
+				first <- start{err: err}
+				return
+			}
+			select {
+			case chunks <- flight.StreamChunk{Err: err}:
+			case <-ctx.Done():
+			}
+		}
 		defer func() {
+			defer close(chunks)
 			f.unregisterActive(activeKey, runID)
 			cancel()
-			close(chunks)
+			if recover() != nil {
+				sendError(f.panicError(ctx, "DoGet query"))
+			}
 		}()
-		started := false
-		run := f.s.runQuery(qctx, c.p, ev, queryCall{
+		run := f.s.runQuery(qctx, p, ev, queryCall{
 			sql: st.SQL, params: args, database: st.Database, format: "flight",
-			cachedInsp: cached,
 			sink: resultSink{
-				records: func(_ engine.Inspection, maxRows int64, rr array.RecordReader) (int64, int64, error) {
+				records: func(_ engine.Inspection, maxRows int64, rr array.RecordReader) (_, _ int64, retErr error) {
+					defer f.recoverCall(ctx, "DoGet records", &retErr)
+					execCtx := rr.(interface{ ExecutionContext() context.Context }).ExecutionContext()
+					schema := rr.Schema()
 					started = true
-					first <- start{schema: rr.Schema()}
+					first <- start{schema: schema}
 					var bytes int64
 					n, err := eachRecord(rr, maxRows, func(rec arrow.RecordBatch) error {
+						if err := execCtx.Err(); err != nil {
+							return err
+						}
 						bytes += util.TotalRecordSize(rec)
 						rec.Retain() // the reader reuses its batch; DoGet releases ours
 						select {
 						case chunks <- flight.StreamChunk{Data: rec}:
 							return nil
-						case <-qctx.Done():
+						case <-execCtx.Done():
 							rec.Release()
-							return qctx.Err()
+							return execCtx.Err()
 						}
 					})
 					return n, bytes, err
@@ -682,10 +719,7 @@ func (f *flightServer) query(ctx context.Context, activeKey string, st flightSta
 			// over HTTP, with the reason in a trailer.
 			_ = grpc.SetTrailer(ctx, metadata.Pairs("x-curral-error", engine.ErrMaxRows.Error()))
 		case run.err != nil:
-			select {
-			case chunks <- flight.StreamChunk{Err: flightError(run)}:
-			case <-ctx.Done():
-			}
+			sendError(flightError(run))
 		}
 	}()
 	s := <-first
@@ -703,15 +737,21 @@ func (f *flightServer) update(ctx context.Context, st flightStatement) (int64, e
 	if err != nil {
 		return 0, err
 	}
-	ev := f.s.event(c.caller, "query", c.p)
+	ctx = context.WithValue(ctx, accessConfigKey{}, f.s.currentConfig())
+	p, err := f.statementPrincipal(ctx, c)
+	if err != nil {
+		return 0, err
+	}
+	ev := f.s.event(callerAt(c.caller, ctx), "query", p)
 	f.s.setSQL(ev, st.SQL)
 	ev.ParamsCount, ev.Database = len(args), st.Database
 
 	var count int64
-	run := f.s.runQuery(ctx, c.p, ev, queryCall{
+	run := f.s.runQuery(ctx, p, ev, queryCall{
 		sql: st.SQL, params: args, database: st.Database, format: "flight",
 		sink: resultSink{
-			rows: func(_ engine.Inspection, _ int64, cols []engine.Column, rs engine.Rows) (int64, int64, error) {
+			rows: func(_ engine.Inspection, _ int64, cols []engine.Column, rs engine.Rows) (_, _ int64, retErr error) {
+				defer f.recoverCall(ctx, "DoPut rows", &retErr)
 				vals := make([]driver.Value, len(cols))
 				if err := rs.Next(vals); err != nil {
 					if errors.Is(err, io.EOF) {
@@ -736,15 +776,15 @@ func (f *flightServer) update(ctx context.Context, st flightStatement) (int64, e
 	if run.err != nil {
 		return 0, flightError(run)
 	}
-	if isDDLStatement(run.insp.StatementType) {
-		f.inspCache.clear()
-	}
 	return count, nil
 }
 
 // flightError is a failed run as a gRPC status, with what the client may
 // see of it.
 func flightError(run queryRun) error {
+	if st, ok := status.FromError(run.err); ok && st.Code() == codes.Internal {
+		return st.Err()
+	}
 	return status.Error(grpcCode(statusOf(run.err, run.policyE)), run.publicError())
 }
 
@@ -807,7 +847,7 @@ func (f *flightServer) DoGetStatement(ctx context.Context, tkt flightsql.Stateme
 	if err != nil {
 		return nil, nil, err
 	}
-	return f.query(ctx, activeKeyFor(handle, st), st, nil)
+	return f.query(ctx, activeKeyFor(handle, st), st)
 }
 
 func (f *flightServer) DoPutCommandStatementUpdate(ctx context.Context, cmd flightsql.StatementUpdate) (int64, error) {
@@ -862,20 +902,22 @@ func (f *flightServer) describe(ctx context.Context, st flightStatement) (engine
 	if err != nil {
 		return engine.Description{}, err
 	}
-	ev := f.s.event(c.caller, "prepare", c.p)
+	ctx = context.WithValue(ctx, accessConfigKey{}, f.s.currentConfig())
+	p, err := f.statementPrincipal(ctx, c)
+	if err != nil {
+		return engine.Description{}, err
+	}
+	ev := f.s.event(callerAt(c.caller, ctx), "prepare", p)
 	f.s.setSQL(ev, st.SQL)
 	ev.ParamsCount, ev.Database = len(args), st.Database
 	var d engine.Description
-	run := f.s.runQuery(ctx, c.p, ev, queryCall{
+	run := f.s.runQuery(ctx, p, ev, queryCall{
 		sql: st.SQL, params: args, database: st.Database, format: "flight",
 		describe: func(desc engine.Description) error { d = desc; return nil },
 		sink:     resultSink{started: func() bool { return false }},
 	})
 	if run.err != nil {
 		return d, flightError(run)
-	}
-	if run.insp.Resolved && !isDDLStatement(run.insp.StatementType) {
-		f.inspCache.put(st.SQL, st.Database, run.insp, f.s.Engine.SchemaGen())
 	}
 	return d, nil
 }
@@ -897,8 +939,7 @@ func (f *flightServer) DoGetPreparedStatement(ctx context.Context, cmd flightsql
 	if err != nil {
 		return nil, nil, err
 	}
-	cached, _ := f.inspCache.get(st.SQL, st.Database, f.s.Engine.SchemaGen())
-	return f.query(ctx, activeKeyFor(handle, st), st, cached)
+	return f.query(ctx, activeKeyFor(handle, st), st)
 }
 
 // DoPutPreparedStatementQuery binds parameters by returning a new handle
@@ -908,16 +949,12 @@ func (f *flightServer) DoPutPreparedStatementQuery(_ context.Context, cmd flight
 	if err != nil {
 		return nil, err
 	}
-	sets, err := readParams(rdr)
+	sets, err := readParams(rdr, 1, f.limits.ParameterBytes, true)
 	if err != nil {
 		return nil, err
 	}
-	switch len(sets) {
-	case 0:
-	case 1:
+	if len(sets) == 1 {
 		st.Params = sets[0]
-	default:
-		return nil, status.Error(codes.InvalidArgument, "a query takes a single set of parameters")
 	}
 	return st.handle(), nil
 }
@@ -929,7 +966,7 @@ func (f *flightServer) DoPutPreparedStatementUpdate(ctx context.Context, cmd fli
 	if err != nil {
 		return 0, err
 	}
-	sets, err := readParams(rdr)
+	sets, err := readParams(rdr, f.limits.ParameterSets, f.limits.ParameterBytes, false)
 	if err != nil {
 		return 0, err
 	}
@@ -962,9 +999,12 @@ func (f *flightServer) listSchema(ctx context.Context, filter engine.SchemaFilte
 // character, \ escapes the next one). It returns the name to narrow the
 // engine's listing with when the pattern is a plain name, and a matcher.
 // Names compare case-insensitively, as in GET /v1/schema.
-func likePattern(p *string) (exact string, match func(string) bool) {
+func (f *flightServer) likePattern(p *string) (exact string, match func(string) bool, err error) {
 	if p == nil || *p == "" || *p == "%" {
-		return "", func(string) bool { return true }
+		return "", func(string) bool { return true }, nil
+	}
+	if len(*p) > f.limits.PatternBytes {
+		return "", nil, status.Error(codes.InvalidArgument, "metadata filter pattern is too long")
 	}
 	var re, lit strings.Builder
 	re.WriteString("(?is)^")
@@ -991,9 +1031,13 @@ func likePattern(p *string) (exact string, match func(string) bool) {
 	re.WriteString("$")
 	if plain {
 		name := lit.String()
-		return name, func(s string) bool { return strings.EqualFold(s, name) }
+		return name, func(s string) bool { return strings.EqualFold(s, name) }, nil
 	}
-	return "", regexp.MustCompile(re.String()).MatchString
+	compiled, err := regexp.Compile(re.String())
+	if err != nil {
+		return "", nil, status.Error(codes.InvalidArgument, "metadata filter pattern is too complex")
+	}
+	return "", compiled.MatchString, nil
 }
 
 // catalogFilter matches a Flight SQL catalog: an exact name, or any.
@@ -1044,14 +1088,21 @@ func (f *flightServer) GetFlightInfoSchemas(_ context.Context, _ flightsql.GetDB
 // holding something the caller may query.
 func (f *flightServer) DoGetDBSchemas(ctx context.Context, cmd flightsql.GetDBSchemas) (*arrow.Schema, <-chan flight.StreamChunk, error) {
 	catalog, matchCatalog := catalogFilter(cmd.GetCatalog())
-	schema, matchSchema := likePattern(cmd.GetDBSchemaFilterPattern())
+	schema, matchSchema, err := f.likePattern(cmd.GetDBSchemaFilterPattern())
+	if err != nil {
+		return nil, nil, err
+	}
 	tables, err := f.listSchema(ctx, engine.SchemaFilter{Database: catalog, Schema: schema},
 		func(t engine.TableSchema) bool { return matchSchema(t.Schema) })
 	if err != nil {
 		return nil, nil, err
 	}
+	dbs, code, msg := f.s.listDatabases(ctx, callOf(ctx).p, nil)
+	if code != http.StatusOK {
+		return nil, nil, status.Error(grpcCode(code), msg)
+	}
 	var found [][2]string
-	for _, d := range f.s.Engine.Databases() {
+	for _, d := range dbs {
 		if matchCatalog(d.Name) && matchSchema(d.Schema) {
 			found = append(found, [2]string{d.Name, d.Schema})
 		}
@@ -1080,8 +1131,14 @@ func (f *flightServer) GetFlightInfoTables(_ context.Context, cmd flightsql.GetT
 // columns when asked; column types come from DuckDB's type names.
 func (f *flightServer) DoGetTables(ctx context.Context, cmd flightsql.GetTables) (*arrow.Schema, <-chan flight.StreamChunk, error) {
 	catalog, _ := catalogFilter(cmd.GetCatalog())
-	schema, matchSchema := likePattern(cmd.GetDBSchemaFilterPattern())
-	table, matchTable := likePattern(cmd.GetTableNameFilterPattern())
+	schema, matchSchema, err := f.likePattern(cmd.GetDBSchemaFilterPattern())
+	if err != nil {
+		return nil, nil, err
+	}
+	table, matchTable, err := f.likePattern(cmd.GetTableNameFilterPattern())
+	if err != nil {
+		return nil, nil, err
+	}
 	types := cmd.GetTableTypes()
 	tables, err := f.listSchema(ctx, engine.SchemaFilter{Database: catalog, Schema: schema, Table: table},
 		func(t engine.TableSchema) bool {

@@ -60,7 +60,7 @@ type proposal struct {
 
 // ProposeDoc implements agentapi.Hooks. The proposal is rendered first: one
 // that cannot be shown in full is refused before it is stored.
-func (m *Manager) ProposeDoc(ctx context.Context, sessionID string, p agentapi.DocProposal) (string, error) {
+func (m *Manager) ProposeDoc(_ context.Context, sessionID string, p agentapi.DocProposal) (string, error) {
 	switch p.Action {
 	case "create", "update", "delete":
 	default:
@@ -90,7 +90,7 @@ func (m *Manager) ProposeDoc(ctx context.Context, sessionID string, p agentapi.D
 		return "", err
 	}
 	m.mu.Lock()
-	if m.byID[sessionID] != s {
+	if m.byID[sessionID] != s || !s.authorizationCurrent() {
 		m.mu.Unlock()
 		return "", ErrUnknownSession
 	}
@@ -124,7 +124,7 @@ func (m *Manager) ProposeDoc(ctx context.Context, sessionID string, p agentapi.D
 	m.proposals[pr.id] = pr
 	m.mu.Unlock()
 
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+	sctx, cancel := context.WithTimeout(s.ctx, sendTimeout)
 	defer cancel()
 	if err := s.ch.SendProposal(sctx, s.target, pr.id, text); err != nil {
 		m.mu.Lock()
@@ -304,15 +304,15 @@ func (m *Manager) settleLocked(pr *proposal, text, note string) {
 }
 
 // SendChart implements agentapi.Hooks.
-func (m *Manager) SendChart(ctx context.Context, sessionID string, png []byte, caption string) error {
+func (m *Manager) SendChart(_ context.Context, sessionID string, png []byte, caption string) error {
 	m.mu.Lock()
 	s := m.byID[sessionID]
 	m.mu.Unlock()
-	if s == nil {
+	if s == nil || !s.authorizationCurrent() {
 		return ErrUnknownSession
 	}
 	caption = truncate(strings.TrimSpace(caption), 900)
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+	sctx, cancel := context.WithTimeout(s.ctx, sendTimeout)
 	defer cancel()
 	if err := s.ch.SendImage(sctx, s.target, png, s.ch.Markup().Escape(caption)); err != nil {
 		m.log.Warn("agent: posting a chart", "channel", s.api.Channel, "err", err)
@@ -389,8 +389,8 @@ func renderProposal(p agentapi.DocProposal, mk agentapi.Markup) (string, error) 
 		if !nextOK {
 			return "", errUnreadableProposal
 		}
-		parts = append(parts, mk.Escape("Title: ")+mk.Bold(mk.Escape(reveal(next.Header.Title, true))),
-			mk.Escape("The complete document:"), mk.Pre(documentView(next)))
+		parts = append(parts, reviewTitle(mk, "Title:", next.Header.Title),
+			mk.Escape("The complete document:"), reviewBlock(mk, documentView(next)))
 	case "update":
 		if !nextOK || !curOK {
 			return "", errUnreadableProposal
@@ -399,12 +399,12 @@ func renderProposal(p agentapi.DocProposal, mk agentapi.Markup) (string, error) 
 		if !ok {
 			return "", agentapi.ErrProposalTooLarge
 		}
-		parts = append(parts, mk.Escape("Title now: ")+mk.Bold(mk.Escape(reveal(cur.Header.Title, true))),
-			mk.Escape("Every change (- now, + proposed; unchanged lines left out are marked @@):"), mk.Pre(diff))
+		parts = append(parts, reviewTitle(mk, "Title now:", cur.Header.Title),
+			mk.Escape("Every change (- now, + proposed; unchanged lines left out are marked @@):"), reviewBlock(mk, diff))
 	default:
 		if curOK {
-			parts = append(parts, mk.Escape("Title: ")+mk.Bold(mk.Escape(reveal(cur.Header.Title, true))),
-				mk.Escape("Document to delete:"), mk.Pre(deleteView(cur)))
+			parts = append(parts, reviewTitle(mk, "Title:", cur.Header.Title),
+				mk.Escape("Document to delete:"), reviewBlock(mk, deleteView(cur)))
 		}
 	}
 	parts = append(parts, mk.Escape("Nothing is saved unless someone approves. The change is made as the person who approves it, under their permissions."))

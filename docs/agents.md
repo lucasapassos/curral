@@ -47,6 +47,21 @@ Windsurf, or agents without shell access), curral supports MCP in two modes:
   fail-closed audit log as `/v1/*`. Buffered in-process API responses are
   capped at 32 MiB (`mcp.Options.MaxRespBytes`), matching the stdio bridge.
 
+Use the final server URL with the Go CLI's HTTP commands and the Python
+client. These clients report redirects as errors.
+
+The Go CLI uses a saved token or password only for the scheme, host and
+port in the credentials file. For a different origin, supply explicit
+credentials or select that server's file with `CURRAL_CONFIG`. Go CLI
+credentials files without a URL use the default origin,
+`http://127.0.0.1:8080`.
+
+Use `curral schema --execution-context` for delegated identity or
+`curral schema --caller-context` for audit attribution. The corresponding
+`CURRAL_EXECUTION_CONTEXT` and `CURRAL_CALLER_CONTEXT` variables also work
+with `curral schema`. The `curral capabilities` command rejects context
+flags and ignores both context variables.
+
 Both expose the same tools, each mapped to an HTTP endpoint:
 
 | Tool | Endpoint |
@@ -134,6 +149,11 @@ The agent never asks for the secret. The client reads, in this order:
 credentials file per server (`CURRAL_CONFIG=...`) lets the agent work with
 several servers.
 
+The skill scripts allow HTTPS and loopback HTTP without an opt-in.
+For remote HTTP, set `CURRAL_ALLOW_HTTP=1` in the environment or the
+credentials file. An environment value overrides the file. The scripts
+warn that remote HTTP sends credentials in cleartext.
+
 Give each agent its own account or API key with the narrowest role that does
 the job: the audit log then says which agent ran what, and the policy, row
 filters and masks apply to it like to any user. An agent that is itself a
@@ -178,7 +198,9 @@ exit codes) and the discovery routes. The example configuration works for a
 manual run too:
 
 ```sh
-CURRAL_DATA=./data curral serve --catalog examples/catalog.yaml --users examples/users.yaml \
+# The example passwords are public. Use them only for local tests.
+CURRAL_DATA=./data curral serve --listen 127.0.0.1:8080 \
+  --catalog examples/catalog.yaml --users examples/users.yaml \
   --policy examples/policy.rego --policy examples/roles.json \
   --policy-limits-query data.curral.limits --policy-masks-query data.curral.masks \
   --docs-dir ./data/docs --max-rows 1000

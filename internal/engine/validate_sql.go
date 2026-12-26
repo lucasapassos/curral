@@ -11,12 +11,18 @@ import (
 )
 
 // ValidateSQL parses and binds query against the engine's catalog without
-// executing it. It enforces the same UTF-8, single-statement, always-denied,
-// and transaction restrictions as Query, and sanitizes DuckDB parse/bind
+// executing it. It enforces the same SQL input, dynamic SQL, single-statement,
+// and statement type restrictions as Query, and sanitizes DuckDB parse/bind
 // errors with PublicError so catalog suggestions are never leaked.
 func (e *Engine) ValidateSQL(ctx context.Context, query string) error {
 	if !utf8.ValidString(query) {
 		return &QueryError{errors.New("sql is not valid UTF-8")}
+	}
+	if strings.ContainsRune(query, 0) {
+		return &QueryError{errors.New("sql contains a NUL byte")}
+	}
+	if err := e.rejectDynamicSQL(query); err != nil {
+		return err
 	}
 	if err := e.acquire(ctx); err != nil {
 		return err
@@ -52,8 +58,11 @@ func (e *Engine) ValidateSQL(ctx context.Context, query string) error {
 		c := dc.(*duckdb.Conn)
 		// Prepare (not PrepareContext): refuses multi-statement input instead
 		// of executing all but the last statement.
-		ds, err := c.Prepare(query)
+		ds, err := prepareSingle(ctx, c, query)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if strings.Contains(err.Error(), "multi-statement") {
 				return &QueryError{errors.New("one statement per request: send each statement in its own request, without ';' between them")}
 			}

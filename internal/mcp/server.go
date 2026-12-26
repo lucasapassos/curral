@@ -756,6 +756,7 @@ func errorToolResult(msg string) toolResult {
 }
 
 func formatToolResponse(status int, headers, trailers, recHeaders http.Header, body []byte, aborted bool) toolResult {
+	reqID := firstNonEmpty(headerGet(headers, headerRequestID), headerGet(recHeaders, headerRequestID))
 	if status < 200 || status > 299 {
 		msg := extractJSONError(body)
 		if msg == "" {
@@ -763,10 +764,6 @@ func formatToolResponse(status int, headers, trailers, recHeaders http.Header, b
 		}
 		if msg == "" {
 			msg = http.StatusText(status)
-		}
-		reqID := headers.Get(headerRequestID)
-		if reqID == "" && recHeaders != nil {
-			reqID = recHeaders.Get(headerRequestID)
 		}
 		if reqID != "" {
 			return errorToolResult(fmt.Sprintf("HTTP %d (request %s): %s", status, reqID, msg))
@@ -789,6 +786,9 @@ func formatToolResponse(status int, headers, trailers, recHeaders http.Header, b
 	text := strings.TrimSpace(string(body))
 	if curralErr != "" {
 		warning := fmt.Sprintf("WARNING: result incomplete (%s)", curralErr)
+		if reqID != "" && curralErr == "protected query failed" {
+			warning += " (request " + reqID + ")"
+		}
 		if text != "" {
 			text = warning + "\n" + text
 		} else {

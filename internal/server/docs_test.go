@@ -77,6 +77,141 @@ func docReq(t *testing.T, ts *httptest.Server, method, user, path, body string, 
 	return result{status: resp.StatusCode, body: string(b), header: resp.Header}
 }
 
+type docTestReader func([]byte) (int, error)
+
+func (read docTestReader) Read(p []byte) (int, error) { return read(p) }
+
+func TestDocsWriteAuditsDecidingPolicy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	allow := loadRego(t, "allow := true\ndocs_allow := true")
+	deny := loadRego(t, "allow := true\ndocs_allow := false")
+	var srv *Server
+	_, aw := newDocsServer(t, filepath.Join(dir, "docs"), path, func(s *Server) {
+		srv = s
+		s.SetPolicy(allow)
+	})
+	body := strings.NewReader(sampleDoc)
+	req := httptest.NewRequest(http.MethodPost, "/v1/docs", docTestReader(func(b []byte) (int, error) {
+		srv.SetPolicy(deny)
+		return body.Read(b)
+	}))
+	rec := httptest.NewRecorder()
+	req.SetBasicAuth("poet", "poet-pw")
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("write after policy reload: %d %s", rec.Code, rec.Body)
+	}
+	if err := aw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events := readAudit(t, path)
+	if len(events) != 1 || events[0].Decision != "deny" || events[0].PolicySHA256 != deny.SHA256 {
+		t.Fatalf("audit event did not name the policy that denied the write: %+v", events)
+	}
+}
+
+func TestDocsDeniedWriteDoesNotRequireAuditCapacity(t *testing.T) {
+	dir := t.TempDir()
+	var srv *Server
+	ts, aw := newDocsServer(t, filepath.Join(dir, "docs"), filepath.Join(dir, "audit.jsonl"), func(s *Server) {
+		srv = s
+	})
+	defer aw.Close()
+	for range 64 {
+		slot, err := aw.Reserve(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer slot.Release()
+	}
+	if r := docReq(t, ts, "POST", "analyst", "/v1/docs", sampleDoc); r.status != 403 {
+		t.Fatalf("denied write with a full audit queue: %d %s", r.status, r.body)
+	}
+	if srv.Docs.Len() != 0 {
+		t.Fatal("denied write saved a document")
+	}
+}
+
+func TestDocsWriteUsesCallerConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	ts, aw := newDocsServer(t, filepath.Join(dir, "docs"), filepath.Join(dir, "audit.jsonl"), func(s *Server) {
+		s.MaxConcurrencyPerUser = 1
+		group := userGroup(&auth.Principal{Name: "poet", Method: auth.MethodBasic})
+		if !s.groups.tryAcquire(group, 1) {
+			t.Fatal("could not occupy the user slot")
+		}
+		t.Cleanup(func() { s.groups.release(group) })
+	})
+	defer aw.Close()
+	if r := docReq(t, ts, "POST", "poet", "/v1/docs", sampleDoc); r.status != 429 {
+		t.Fatalf("write with caller's slot occupied: %d %s", r.status, r.body)
+	}
+}
+
+func TestDocumentSQLExampleLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+		want  int
+	}{{"enabled", 1, 422}, {"disabled", 0, 201}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := docs.OpenWithLimits(t.TempDir(), docs.Limits{MaxSQLs: tc.limit}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ts, aw := newDocsServer(t, t.TempDir(), filepath.Join(t.TempDir(), "audit.log"), func(s *Server) { s.Docs = store })
+			defer aw.Close()
+			if r := docReq(t, ts, "POST", "poet", "/v1/docs", sampleDoc); r.status != 201 {
+				t.Fatalf("one SQL example: %d %s", r.status, r.body)
+			}
+			body := `{"header":{"title":"Examples"},"context":{"body":"a","sqls":[{"sql":"SELECT 1"},{"sql":"SELECT 2"}]}}`
+			if r := docReq(t, ts, "POST", "poet", "/v1/docs", body); r.status != tc.want ||
+				tc.limit > 0 && !strings.Contains(r.body, "exceeding the limit of 1") {
+				t.Errorf("two SQL examples: %d %s, want %d", r.status, r.body, tc.want)
+			}
+		})
+	}
+}
+
+func TestDocumentSQLValidationBatchDeadline(t *testing.T) {
+	s := &Server{}
+	doc := &docs.Doc{Context: docs.Context{SQLs: []docs.SQL{{SQL: "first"}, {SQL: "second"}, {SQL: "third"}}}}
+	t.Run("deadline shared across the batch", func(t *testing.T) {
+		var deadline time.Time
+		var called []string
+		err := s.validateDocSQLBatch(context.Background(), 200*time.Millisecond, DocsSQLWarn, nil, doc, func(ctx context.Context, sql string) error {
+			d, ok := ctx.Deadline()
+			if !ok || !deadline.IsZero() && !deadline.Equal(d) {
+				t.Fatalf("example %q received unexpected deadline %v", sql, d)
+			}
+			deadline = d
+			called = append(called, sql)
+			if sql == "second" {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}, false)
+		if !errors.Is(err, errDocSQLTimeout) || !slices.Equal(called, []string{"first", "second"}) {
+			t.Fatalf("batch validated %v and returned %v", called, err)
+		}
+	})
+	t.Run("zero leaves the deadline unset", func(t *testing.T) {
+		var called int
+		err := s.validateDocSQLBatch(context.Background(), 0, DocsSQLStrict, nil, doc, func(ctx context.Context, _ string) error {
+			if _, ok := ctx.Deadline(); ok {
+				t.Fatal("disabled batch timeout supplied a deadline")
+			}
+			called++
+			return nil
+		}, false)
+		if err != nil || called != len(doc.Context.SQLs) {
+			t.Fatalf("batch made %d checks and returned %v", called, err)
+		}
+	})
+}
+
 const sampleDoc = `{
   "header": {"title": "Monthly revenue", "description": "Gross revenue per month", "used_for": ["finance reports"]},
   "context": {
@@ -210,6 +345,144 @@ func TestDocsAPI(t *testing.T) {
 	}
 }
 
+func TestDocsRequireEffectiveRole(t *testing.T) {
+	store, scoped, general := seedScoped(t)
+	users, err := config.LoadUsers("../../examples/users.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range users.Users {
+		if users.Users[i].Name == "etl" {
+			users.Users[i].Roles = nil
+		}
+	}
+	key, hash, err := auth.NewAPIKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	users.APIKeys = append(users.APIKeys, config.APIKey{
+		Name: "portal", KeyHash: hash, Roles: []string{"analyst"}, Delegation: true,
+		AllowedRoles: []string{"analyst"},
+	})
+	users.Identities = []config.Identity{
+		{Match: "capped", Roles: []string{"poet"}},
+		{Match: "mapped", Roles: []string{"analyst"}},
+	}
+	ts, _ := newServerWithAudit(t, "", func(s *Server) {
+		s.Docs, s.MCPEnabled = store, true
+		s.SetAuth(auth.New(users, time.Minute))
+	})
+	denied := func(r result) {
+		t.Helper()
+		if r.status != http.StatusForbidden || !strings.Contains(r.body, docReadRoleRequired) || r.header.Get("ETag") != "" {
+			t.Errorf("expected 403 without ETag, got %d %s %s", r.status, r.header.Get("ETag"), r.body)
+		}
+	}
+	for _, scope := range []string{DocsScopeAll, DocsScopeSchema} {
+		t.Run(scope, func(t *testing.T) {
+			lastServer.DocsScope = scope
+			list := docReq(t, ts, "GET", "analyst", "/v1/docs", "")
+			if list.status != http.StatusOK || list.header.Get("ETag") == "" {
+				t.Fatalf("caller with an effective role: %d %s", list.status, list.body)
+			}
+			denied(docReq(t, ts, "GET", "etl", "/v1/docs", "", "If-None-Match", list.header.Get("ETag")))
+			if r := docReq(t, ts, "HEAD", "etl", "/v1/docs", ""); r.status != http.StatusForbidden || r.header.Get("ETag") != "" {
+				t.Errorf("HEAD: expected 403 without ETag, got %d %s", r.status, r.header.Get("ETag"))
+			}
+			for _, id := range []string{scoped.ID, general.ID, "notfound1234", "bad"} {
+				denied(docReq(t, ts, "GET", "etl", "/v1/docs/"+id, "", "If-None-Match", "*"))
+			}
+			denied(docReq(t, ts, "POST", "etl", "/v1/docs/search", `{"q":"orders"}`))
+			denied(docReq(t, ts, "GET", "etl", "/v1/schema", ""))
+			denied(docReq(t, ts, "GET", "etl", "/v1/schema?table=orders", ""))
+		})
+	}
+
+	call := delegatedClient(t, ts, key)
+	for _, tc := range []struct {
+		subject string
+		want    int
+	}{{"unmapped", 403}, {"capped", 403}, {"mapped", 200}} {
+		headers := map[string]string{executionContextHeader: contextHeader(map[string]any{"subject": tc.subject})}
+		status, h, body := call("GET", "/v1/docs", headers, "")
+		if status != tc.want {
+			t.Errorf("delegated %s: %d %s, want %d", tc.subject, status, body, tc.want)
+		} else if tc.want == 403 {
+			denied(result{status: status, header: h, body: body})
+		}
+	}
+	for name, args := range map[string]string{
+		"curral_get_doc":     `{"id":"` + scoped.ID + `"}`,
+		"curral_search_docs": `{"q":"orders"}`,
+		"curral_schema":      `{}`,
+	} {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":` + args + `}}`
+		r := docReq(t, ts, "POST", "etl", "/mcp", body, "Content-Type", "application/json")
+		if r.status != 200 || !strings.Contains(r.body, "HTTP 403") || !strings.Contains(r.body, docReadRoleRequired) {
+			t.Errorf("%s: expected MCP tool error for HTTP 403, got %d %s", name, r.status, r.body)
+		}
+	}
+}
+
+func TestRolelessDocumentWritesRequirePolicyBeforeDisclosingState(t *testing.T) {
+	store, _, general := seedScoped(t)
+	users, err := config.LoadUsers("../../examples/users.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range users.Users {
+		if users.Users[i].Name == "etl" || users.Users[i].Name == "poet" {
+			users.Users[i].Roles = nil
+		}
+	}
+	pol := loadRego(t, `allow := true
+docs_allow if input.user == "poet"
+docs_allow if "admin" in input.roles
+`)
+	ts, _ := newServerWithAudit(t, "", func(s *Server) {
+		s.Docs = store
+		s.SetAuth(auth.New(users, time.Minute))
+		s.SetPolicy(pol)
+	})
+	const missing = "/v1/docs/missing1234"
+	path := "/v1/docs/" + general.ID
+	for _, scope := range []string{DocsScopeAll, DocsScopeSchema} {
+		t.Run(scope, func(t *testing.T) {
+			lastServer.DocsScope = scope
+			for _, tc := range []struct{ method, body string }{
+				{"PUT", `{"header":{"title":"Replacement"},"context":{"body":"notes"}}`},
+				{"PATCH", `{"header":{"title":"Replacement"}}`},
+				{"DELETE", ""},
+			} {
+				want := docReq(t, ts, tc.method, "etl", path, tc.body)
+				if want.status != 403 || !strings.Contains(want.body, errDocDenied.Error()) {
+					t.Fatalf("%s denied: %d %s", tc.method, want.status, want.body)
+				}
+				for _, test := range []struct{ user, path, match string }{
+					{"etl", missing, ""},
+					{"etl", path, `"stale"`},
+					{"poet", missing, `"stale"`},
+				} {
+					r := docReq(t, ts, tc.method, test.user, test.path, tc.body, "If-Match", test.match)
+					if r.status != want.status || r.body != want.body || r.header.Get("ETag") != "" {
+						t.Errorf("%s %s as %s: expected uniform denial, got %d %s", tc.method, test.path, test.user, r.status, r.body)
+					}
+				}
+				if r := docReq(t, ts, tc.method, "poet", path, tc.body, "If-Match", `"stale"`); r.status != 412 {
+					t.Errorf("%s stale after explicit permission: %d %s", tc.method, r.status, r.body)
+				}
+				if r := docReq(t, ts, tc.method, "admin", missing, tc.body); r.status != 404 {
+					t.Errorf("%s missing with a role: %d %s", tc.method, r.status, r.body)
+				}
+			}
+			r := docReq(t, ts, "PATCH", "poet", path, `{"header":{"title":"Allowed edit"}}`)
+			if r.status != 200 || r.header.Get("ETag") == "" || !strings.Contains(r.body, "Allowed edit") {
+				t.Errorf("roleless writer expressly allowed by policy: %d %s", r.status, r.body)
+			}
+		})
+	}
+}
+
 func TestDocsDisabled(t *testing.T) {
 	ts := newServer(t)
 	req, _ := http.NewRequest("GET", ts.URL+"/v1/docs", nil)
@@ -228,16 +501,21 @@ func TestDocsDisabled(t *testing.T) {
 // update; otherwise changing tables would take over any document.
 func TestDocsPolicySeesBothVersions(t *testing.T) {
 	tmp := t.TempDir()
-	rego := `package curral
-import rego.v1
-docs_allow if "admin" in input.roles
-docs_allow if {
-	"sales_poet" in input.roles
-	not other_tables
-}
-other_tables if { some t in input.doc.tables; not startswith(t, "sales.") }
-other_tables if { some t in input.current.tables; not startswith(t, "sales.") }
-`
+	example, err := os.ReadFile("../../examples/policy.rego")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, found := strings.Cut(string(example), "# Table-scoped example")
+	if !found {
+		t.Fatal("table-scoped example is missing")
+	}
+	section, _, _ = strings.Cut(section, "# The rules below")
+	rego := "package curral\nimport rego.v1\ndocs_allow if \"admin\" in input.roles\n"
+	for line := range strings.SplitSeq(section, "\n") {
+		if code, ok := strings.CutPrefix(line, "#   "); ok {
+			rego += code + "\n"
+		}
+	}
 	users, err := config.LoadUsers("../../examples/users.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -292,6 +570,28 @@ other_tables if { some t in input.current.tables; not startswith(t, "sales.") }
 	if r := docReq(t, ts, "PATCH", "poet", "/v1/docs/"+id(own), `{"context":{"tables":["crm.main.customers"]}}`); r.status != 403 {
 		t.Errorf("moving a document out of scope: %d", r.status)
 	}
+	for _, indexes := range []string{
+		"", `,"schemas":["logs.main"]`, `,"tables":["sales.orders"]`,
+		`,"tables":["sales.main.orders"],"schemas":["logs.main"]`,
+	} {
+		body := `{"header":{"title":"t"},"context":{"body":"b"` + indexes + `}}`
+		if r := docReq(t, ts, "POST", "poet", "/v1/docs", body); r.status != 403 {
+			t.Errorf("scoped create for %s: %d %s", indexes, r.status, r.body)
+		}
+		created := docReq(t, ts, "POST", "admin", "/v1/docs", body)
+		if created.status != 201 {
+			t.Fatalf("admin create for %s: %d %s", indexes, created.status, created.body)
+		}
+		for _, tc := range []struct{ method, body string }{
+			{"PATCH", `{"context":{"tables":["sales.main.orders"],"schemas":null}}`},
+			{"PUT", doc("sales.main.orders")},
+			{"DELETE", ""},
+		} {
+			if r := docReq(t, ts, tc.method, "poet", "/v1/docs/"+id(created), tc.body); r.status != 403 {
+				t.Errorf("%s for %s: %d %s", tc.method, indexes, r.status, r.body)
+			}
+		}
+	}
 	if r := docReq(t, ts, "DELETE", "poet", "/v1/docs/"+id(own), ""); r.status != 204 {
 		t.Errorf("delete in scope: %d %s", r.status, r.body)
 	}
@@ -300,6 +600,68 @@ other_tables if { some t in input.current.tables; not startswith(t, "sales.") }
 // With --docs-scope schema, a document about tables is served only to a
 // caller who may read one of them; documents about no table reach everyone,
 // and an out-of-scope id reads as missing.
+func TestDocsScopeAfterDrop(t *testing.T) {
+	store, err := docs.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _, err := store.Create(docs.Doc{Header: docs.Header{Title: "Salaries"},
+		Context: docs.Context{Tables: []string{"orders"}, Body: "fixture"}}, "admin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _ := newServerWithAudit(t, "", func(s *Server) { s.Docs, s.DocsScope = store, DocsScopeSchema })
+	for _, step := range []struct {
+		sql  string
+		want int
+	}{
+		{"SELECT 1", 200},
+		{"DROP TABLE orders", 404},
+		// The short name does not move on to another table...
+		{"CREATE SCHEMA other", 404},
+		{"CREATE TABLE other.orders(id INT)", 404},
+		{"DROP TABLE other.orders", 404},
+		// ...and a rebuilt table keeps its documents.
+		{"CREATE TABLE orders(id INT)", 404}, // other.orders was dropped too, and also fitted
+		{"CREATE TABLE other.orders(id INT)", 200},
+	} {
+		payload, _ := json.Marshal(map[string]string{"sql": step.sql})
+		if r := docReq(t, ts, "POST", "admin", "/v1/query", string(payload)); r.status != 200 {
+			t.Fatalf("%s: %d %s", step.sql, r.status, r.body)
+		}
+		if r := docReq(t, ts, "GET", "admin", "/v1/docs/"+doc.ID, ""); r.status != step.want {
+			t.Fatalf("after %s: %d, want %d", step.sql, r.status, step.want)
+		}
+	}
+}
+
+func TestDocsScopeCountsUnavailableRelations(t *testing.T) {
+	store, err := docs.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _ := newServerWithAudit(t, "", func(s *Server) { s.Docs, s.DocsScope = store, DocsScopeSchema })
+	for _, q := range []string{
+		"CREATE SCHEMA other",
+		"CREATE TABLE other.source(id INT)",
+		"CREATE VIEW other.orders AS SELECT * FROM other.source",
+		"DROP TABLE other.source",
+	} {
+		payload, _ := json.Marshal(map[string]string{"sql": q})
+		if r := docReq(t, ts, "POST", "admin", "/v1/query", string(payload)); r.status != 200 {
+			t.Fatalf("%s: %d %s", q, r.status, r.body)
+		}
+	}
+	created, _, err := store.Create(docs.Doc{Header: docs.Header{Title: "Orders"},
+		Context: docs.Context{Tables: []string{"orders"}, Body: "fixture"}}, "admin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := docReq(t, ts, "GET", "admin", "/v1/docs/"+created.ID, ""); r.status != 404 {
+		t.Fatalf("read with ambiguous short name: %d %s", r.status, r.body)
+	}
+}
+
 func TestDocsScopeSchema(t *testing.T) {
 	store, err := docs.Open(t.TempDir())
 	if err != nil {
@@ -804,7 +1166,8 @@ func TestDocsValidateNames(t *testing.T) {
 	ts, _ := newServerWithAudit(t, "", func(s *Server) { s.Docs, s.DocsValidateNames = store, DocsNamesStrict })
 	lastServer.SetPolicy(loadRego(t, `allow if "admin" in input.roles
 docs_allow if "poet" in input.roles
-docs_allow if { "admin" in input.roles; every t in input.doc.tables { startswith(t, "sales.") } }`))
+docs_allow if { "admin" in input.roles; every t in input.doc.tables { startswith(t, "sales.") } }
+docs_allow if { "admin" in input.roles; input.doc.tables == ["nope"] }`))
 	for _, ddl := range []string{"CREATE SCHEMA sales.hr", "CREATE TABLE sales.hr.salaries(name VARCHAR)"} {
 		if r := do(t, ts, "admin", `{"sql":"`+ddl+`"}`); r.status != 200 {
 			t.Fatalf("%s: %d %s", ddl, r.status, r.body)
@@ -841,6 +1204,12 @@ docs_allow if { "admin" in input.roles; every t in input.doc.tables { startswith
 			t.Errorf("%s %s: %d %s", c.tables, c.schemas, r.status, r.body)
 		}
 	}
+	for _, tables := range []string{`["orders"]`, `["nope"]`, `["salaries"]`} {
+		if r := docReq(t, ts, "POST", "analyst", "/v1/docs", body(tables, `[]`)); r.status != 403 {
+			t.Errorf("denied writer with %s: %d %s", tables, r.status, r.body)
+		}
+	}
+
 	// Updates resolve too, and the policy judges the resolved names: the
 	// admin may write about sales tables, by whatever name.
 	d = created(docReq(t, ts, "PATCH", "admin", "/v1/docs/"+d.ID, `{"context":{"tables":["hr.salaries"],"schemas":null}}`))
@@ -1105,7 +1474,7 @@ func TestDocsValidateSQL(t *testing.T) {
 	t.Run("mode_off", func(t *testing.T) {
 		logBuf.Reset()
 		for _, mode := range []string{"", DocsSQLOff} {
-			if err := srv.validateDocSQLs(ctx, mode, ev, badDoc); err != nil {
+			if err := srv.validateDocSQLs(ctx, mode, ev, badDoc, nil, false); err != nil {
 				t.Errorf("mode %q: unexpected error: %v", mode, err)
 			}
 		}
@@ -1116,13 +1485,13 @@ func TestDocsValidateSQL(t *testing.T) {
 
 	t.Run("mode_warn", func(t *testing.T) {
 		logBuf.Reset()
-		if err := srv.validateDocSQLs(ctx, DocsSQLWarn, ev, validDoc); err != nil {
+		if err := srv.validateDocSQLs(ctx, DocsSQLWarn, ev, validDoc, nil, false); err != nil {
 			t.Fatalf("valid doc in warn: %v", err)
 		}
 		if logBuf.Len() != 0 {
 			t.Errorf("valid doc in warn logged: %s", logBuf.String())
 		}
-		if err := srv.validateDocSQLs(ctx, DocsSQLWarn, ev, badDoc); err != nil {
+		if err := srv.validateDocSQLs(ctx, DocsSQLWarn, ev, badDoc, nil, false); err != nil {
 			t.Fatalf("bad doc in warn returned error: %v", err)
 		}
 		if !strings.Contains(logBuf.String(), "document sql failed validation") {
@@ -1131,10 +1500,10 @@ func TestDocsValidateSQL(t *testing.T) {
 	})
 
 	t.Run("mode_strict", func(t *testing.T) {
-		if err := srv.validateDocSQLs(ctx, DocsSQLStrict, ev, validDoc); err != nil {
+		if err := srv.validateDocSQLs(ctx, DocsSQLStrict, ev, validDoc, nil, false); err != nil {
 			t.Fatalf("valid doc in strict: %v", err)
 		}
-		err := srv.validateDocSQLs(ctx, DocsSQLStrict, ev, badDoc)
+		err := srv.validateDocSQLs(ctx, DocsSQLStrict, ev, badDoc, nil, false)
 		if err == nil {
 			t.Fatalf("bad doc in strict: got nil, want error")
 		}
@@ -1145,18 +1514,43 @@ func TestDocsValidateSQL(t *testing.T) {
 		if !strings.HasPrefix(err.Error(), "context.sqls[1].sql: ") {
 			t.Errorf("strict error = %q, want prefix %q", err.Error(), "context.sqls[1].sql: ")
 		}
+		if err.Error() != "context.sqls[1].sql: validation failed" {
+			t.Errorf("strict validation exposes engine details: %q", err)
+		}
 		if strings.Contains(err.Error(), "Did you mean") {
 			t.Errorf("strict error leaked binder suggestion: %q", err.Error())
 		}
 	})
 
+	t.Run("restricted_writer_examples", func(t *testing.T) {
+		p := &auth.Principal{Name: "poet", Method: auth.MethodBasic, Roles: []string{"poet"}}
+		file := filepath.Join(t.TempDir(), "fixture.csv")
+		if err := os.WriteFile(file, []byte("name\nfixture\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []string{DocsSQLWarn, DocsSQLStrict} {
+			for _, sql := range []string{
+				"SELECT name FROM sales.main.salaries",
+				"SELECT missing FROM sales.main.salaries",
+				"SELECT name FROM read_csv('" + file + "')",
+				"SELECT missing FROM read_csv('" + file + ".absent')",
+			} {
+				logBuf.Reset()
+				doc := &docs.Doc{Context: docs.Context{SQLs: []docs.SQL{{SQL: sql}}}}
+				if err := srv.validateDocSQLs(ctx, mode, ev, doc, p, true); err != nil || logBuf.Len() != 0 {
+					t.Errorf("%s restricted example: err=%v, log=%q", mode, err, logBuf.String())
+				}
+			}
+		}
+	})
+
 	t.Run("nil_engine_and_empty_sqls", func(t *testing.T) {
 		noEng := &Server{Log: slog.New(slog.DiscardHandler)}
-		if err := noEng.validateDocSQLs(ctx, DocsSQLStrict, ev, badDoc); err != nil {
+		if err := noEng.validateDocSQLs(ctx, DocsSQLStrict, ev, badDoc, nil, false); err != nil {
 			t.Errorf("nil engine: %v", err)
 		}
 		empty := &docs.Doc{ID: "docempty01"}
-		if err := srv.validateDocSQLs(ctx, DocsSQLStrict, ev, empty); err != nil {
+		if err := srv.validateDocSQLs(ctx, DocsSQLStrict, ev, empty, nil, false); err != nil {
 			t.Errorf("empty sqls: %v", err)
 		}
 	})
@@ -1225,5 +1619,109 @@ docs_allow if {
 	dec, by, _, err = s.DryRunDocsForPrincipal(ctx, delegatedWrite, "create", "", "", docSales, nil)
 	if err != nil || dec != "allow" || by != "policy" {
 		t.Fatalf("delegated with docs_write: %q %q %v", dec, by, err)
+	}
+}
+
+type fixtureTokenAuth map[string]auth.Principal
+
+func (a fixtureTokenAuth) Authenticate(token string) (*auth.Principal, error) {
+	p, ok := a[token]
+	if !ok {
+		return nil, errors.New("unknown fixture token")
+	}
+	return &p, nil
+}
+
+func TestDocumentAuthorNamespace(t *testing.T) {
+	dir := t.TempDir()
+	storage := filepath.Join(dir, "docs")
+	var legacyID string
+	ts, aw := newDocsServer(t, storage, filepath.Join(dir, "audit.jsonl"), func(s *Server) {
+		s.MultipleOIDCIssuers = true
+		s.OIDC = fixtureTokenAuth{
+			"one": {Name: "poet", Roles: []string{"poet"}, Method: auth.MethodJWT, Issuer: "https://one.example"},
+			"two": {Name: "poet", Roles: []string{"poet"}, Method: auth.MethodJWT, Issuer: "https://two.example"},
+		}
+		pf := filepath.Join(dir, "authors.rego")
+		if err := os.WriteFile(pf, []byte(`package curral
+import rego.v1
+allow := true
+docs_allow if input.action == "create"
+docs_allow if {
+	input.action == "delete"
+	input.author == input.user
+}
+docs_allow if {
+	input.action == "update"
+	input.author_matches
+	input.author_name == input.user
+	input.author_namespace == input.user_namespace
+	input.current.author_namespace == input.doc.author_namespace
+}
+`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		pol, err := policy.LoadQueries(t.Context(), []string{pf}, policy.Queries{Allow: "data.curral.allow", Docs: "data.curral.docs_allow"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetPolicy(pol)
+		in, err := docs.Decode([]byte(sampleDoc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy, _, err := s.Docs.Create(in, "poet", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyID = legacy.ID
+	})
+	defer aw.Close()
+
+	withToken := func(method, token, id, body string) result {
+		path := "/v1/docs"
+		if id != "" {
+			path += "/" + id
+		}
+		return docReq(t, ts, method, "", path, body, "Authorization", "Bearer "+token)
+	}
+	spoofed := strings.Replace(sampleDoc, `"header": {`,
+		`"header": {"author_namespace":{"auth_method":"jwt","issuer":"https://two.example","actor":"spoofed"},`, 1)
+	created := withToken("POST", "one", "", spoofed)
+	var d docs.Doc
+	if created.status != http.StatusCreated || json.Unmarshal([]byte(created.body), &d) != nil {
+		t.Fatalf("create: %+v", created)
+	}
+	namespace := docs.AuthorNamespace{Method: auth.MethodJWT, Issuer: "https://one.example"}
+	if d.Header.Author != "poet" || d.Header.AuthorNamespace != namespace {
+		t.Fatalf("wrong author: %+v", d.Header)
+	}
+	for _, id := range []string{d.ID, legacyID} {
+		if r := withToken("DELETE", "two", id, ""); r.status != http.StatusForbidden {
+			t.Fatalf("colliding provider allowed to delete %q: %+v", id, r)
+		}
+	}
+	if r := withToken("PUT", "two", d.ID, sampleDoc); r.status != http.StatusForbidden {
+		t.Fatalf("colliding provider allowed to update: %+v", r)
+	}
+	if r := docReq(t, ts, "DELETE", "poet", "/v1/docs/"+d.ID, ""); r.status != http.StatusForbidden {
+		t.Fatalf("colliding local identity allowed to delete: %+v", r)
+	}
+	if r := withToken("PUT", "one", d.ID, spoofed); r.status != http.StatusOK {
+		t.Fatalf("the author could not replace: %+v", r)
+	}
+	if r := withToken("PATCH", "one", d.ID, `{"header":{"title":"Updated","author_namespace":{"issuer":"https://two.example"}}}`); r.status != http.StatusOK {
+		t.Fatalf("the author could not patch: %+v", r)
+	}
+	reopened, err := docs.Open(storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, _, err := reopened.Get(d.ID)
+	if err != nil || persisted.Header.AuthorNamespace != namespace {
+		t.Fatalf("stored namespace changed: %+v, %v", persisted.Header, err)
+	}
+	if r := withToken("DELETE", "one", d.ID, ""); r.status != http.StatusNoContent {
+		t.Fatalf("the author could not delete: %+v", r)
 	}
 }

@@ -241,6 +241,8 @@ func newRecorder() *recorder {
 	return &recorder{msgs: make(chan agentapi.Incoming, 100), decisions: make(chan decision, 100)}
 }
 
+func (r *recorder) AllowNotice(_, userID string) bool { return userID == "7" }
+
 func (r *recorder) OnMessage(_ context.Context, _ agentapi.Channel, m agentapi.Incoming) {
 	r.msgs <- m
 }
@@ -435,6 +437,24 @@ func TestPrivateStartAndNonText(t *testing.T) {
 	h.f.push("message", privateMsg(4, 7, "/help"))
 	if got := receive(t, h.rec); got.Text != "/help" {
 		t.Errorf("got %q", got.Text)
+	}
+}
+
+func TestPrivateNoticesRequireMappingAndDoNotRetry(t *testing.T) {
+	h := newHarness(t, nil)
+	h.f.setRespond("sendMessage", func(apiCall) (int, any) {
+		return 429, map[string]any{
+			"ok": false, "error_code": 429, "parameters": map[string]any{"retry_after": 60},
+		}
+	})
+	h.run()
+	ids := h.f.push("message", privateMsg(1, 8, "/start"), privateMsg(2, 8, ""), privateMsg(3, 7, "/start"))
+	h.waitPast(t, ids[2])
+	waitFor(t, "rate-limited notice", func() bool { return len(h.f.callsOf("sendMessage")) >= 1 })
+	h.noMessage(t)
+	calls := h.f.callsOf("sendMessage")
+	if len(calls) != 1 || calls[0].JSON["chat_id"] != "7" || len(h.sleepsSeen()) != 0 {
+		t.Fatalf("unexpected notice requests or retries: %v, %v", calls, h.sleepsSeen())
 	}
 }
 
@@ -978,6 +998,44 @@ func TestProposalAndDecisions(t *testing.T) {
 			t.Errorf("edit = %v", e)
 		}
 	}
+}
+
+func TestProposalCallbackMatchesItsMessage(t *testing.T) {
+	h := newHarness(t, nil)
+	h.run()
+	if err := h.c.SendProposal(context.Background(), agentapi.Target{Chat: "7"}, "current", "Current proposal"); err != nil {
+		t.Fatal(err)
+	}
+	press := func(query, data string, msgID int64, id string) {
+		h.f.push("callback_query", map[string]any{
+			"id": query, "from": map[string]any{"id": 7}, "data": data,
+			"message": map[string]any{
+				"message_id": msgID, "chat": map[string]any{"id": 7, "type": "private"}, "text": "Proposal",
+				"reply_markup": inlineKeyboard{InlineKeyboard: [][]button{{{Text: "Approve", CallbackData: "a:" + id}}}},
+			},
+		})
+	}
+	press("wrong-cached", "a:other", 1001, "current")
+	press("wrong-uncached", "a:other", 1002, "previous")
+	waitFor(t, "both callbacks acknowledged", func() bool { return len(h.f.callsOf("answerCallbackQuery")) == 2 })
+	select {
+	case d := <-h.rec.decisions:
+		t.Fatalf("mismatched callback reached the handler: %+v", d)
+	default:
+	}
+	if edits := h.f.callsOf("editMessageText"); len(edits) != 0 {
+		t.Fatalf("mismatched callback edited a proposal: %v", edits)
+	}
+	press("valid-uncached", "a:previous", 1002, "previous")
+	select {
+	case d := <-h.rec.decisions:
+		if d != (decision{"7", "previous", true}) {
+			t.Fatalf("wrong decision: %+v", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("uncached matching callback did not reach the handler")
+	}
+	waitFor(t, "matching callback edit", func() bool { return len(h.f.callsOf("editMessageText")) == 1 })
 }
 
 // A press that decides nothing keeps the buttons and is shown to the

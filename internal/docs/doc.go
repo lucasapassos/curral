@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// Doc is one semantic document. Author, CreatedAt, UpdatedAt and UpdatedBy
-// are set by the server; everything else comes from the writer.
+// Doc is one semantic document. Authorship and timestamps are set by the
+// server; everything else comes from the writer.
 type Doc struct {
 	ID      string  `json:"id"`
 	Header  Header  `json:"header"`
@@ -20,13 +20,22 @@ type Doc struct {
 }
 
 type Header struct {
-	Author      string    `json:"author"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
-	UpdatedBy   string    `json:"updated_by,omitempty"`
-	Title       string    `json:"title"`
-	Description string    `json:"description,omitempty"`
-	UsedFor     []string  `json:"used_for,omitempty"`
+	Author          string          `json:"author"`
+	AuthorNamespace AuthorNamespace `json:"author_namespace,omitzero"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+	UpdatedBy       string          `json:"updated_by,omitempty"`
+	Title           string          `json:"title"`
+	Description     string          `json:"description,omitempty"`
+	UsedFor         []string        `json:"used_for,omitempty"`
+}
+
+// AuthorNamespace is the authority that authenticated or asserted the
+// author. The zero value marks documents created before this was recorded.
+type AuthorNamespace struct {
+	Method string `json:"auth_method"`
+	Issuer string `json:"issuer"`
+	Actor  string `json:"actor"`
 }
 
 type Context struct {
@@ -66,6 +75,7 @@ func Decode(b []byte) (Doc, error) {
 	if dec.More() {
 		return Doc{}, invalid("invalid document: trailing data after the JSON object")
 	}
+	d.Header.AuthorNamespace = AuthorNamespace{}
 	return d, nil
 }
 

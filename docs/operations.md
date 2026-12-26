@@ -22,11 +22,12 @@ internal network.
 | `curral_schema_requests_total` / `curral_schema_duration_seconds` | counter / histogram | `status` |
 | `curral_docs_search_requests_total` / `curral_docs_search_duration_seconds` | counter / histogram | `ranker`, `status` |
 | `curral_jev_judgments_total` / `curral_jev_duration_seconds` | counter / histogram | `result` (`ok`, `error`) |
+| `curral_auth_blocked_total` | counter | `scope` (`ip` or `user` lockout, or `queue` when `--auth-max-pending` is reached) |
 | `curral_build_info` | gauge | `version`, `commit`, `duckdb`, `policy_sha256` |
 
 Other metrics are documented next to their features:
-`curral_auth_failures_total{method}`, `curral_auth_lockouts_total{scope}` and
-`curral_auth_blocked_total{scope}` ([Authentication](authentication.md)),
+`curral_auth_failures_total{method}` and `curral_auth_lockouts_total{scope}`
+([Authentication](authentication.md)),
 `curral_queries_throttled_total` and `curral_queries_rewritten_total`
 ([Authorization](authorization.md)), `curral_config_reloads_total` and
 `curral_policy_info` ([Configuration](configuration.md#reload-without-restart)).
@@ -35,7 +36,7 @@ too.
 
 Suggested alerts:
 
-- `curral_audit_healthy == 0`: queries are being refused.
+- `curral_audit_healthy == 0`: queries are being refused. Restore the sink and keep curral running so it can deliver pending records. Recovery retries every five seconds and may replay complete records from a partially written batch.
 - `rate(curral_queries_total{status="503"}[5m]) > 0`: queue full or audit down.
 - `curral_queries_waiting > 0` for a long time: raise `--max-concurrency`.
 - A spike in `curral_policy_decisions_total{decision="deny"}` or in `curral_auth_failures_total`.
@@ -62,6 +63,10 @@ serialization), on a 6-core machine:
 - **Small queries:** latency is dominated by DuckDB's fixed cost. About
   0.25 ms comes from guarantees kept on purpose: a new connection per request
   (isolation between users) and the inspection that feeds the policy.
+- **Iceberg catalogs with `cache_ttl`:** metadata reads go directly to the
+  catalog while a write is in flight. The proxy invalidates cached metadata
+  before forwarding the write and again before sending its response, including
+  on error.
 
 For the cost of row filters, masks and per-user quotas, see
 [Authorization](authorization.md).

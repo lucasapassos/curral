@@ -103,11 +103,16 @@ jobs:
 
       - uses: astral-sh/setup-uv@v7
 
+      - name: install Python CI dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install --require-hashes --only-binary :all: -r .github/workflows/requirements-ci.txt
+
       # Match the embedded DuckDB so generated databases use a readable format.
       - name: seed example databases
         run: |
           mkdir -p data
-          uv run --no-project --with duckdb==2.0.0 python - <<'PY'
+          .venv/bin/python - <<'PY'
           import duckdb
           c = duckdb.connect("data/sales.duckdb")
           c.execute("CREATE TABLE orders AS SELECT range AS id, (random()*1000)::DECIMAL(10,2) AS amount FROM range(1000000)")
@@ -129,7 +134,7 @@ jobs:
           cat curral.log; exit 1
 
       - name: test python client
-        run: uv run --no-project --with pyarrow --with pytest pytest -q clients/python
+        run: .venv/bin/python -m pytest -q clients/python
 
   chart-extension:
     runs-on: ubuntu-latest

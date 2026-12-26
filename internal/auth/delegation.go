@@ -157,7 +157,9 @@ func (a *Authenticator) Delegate(actor *Principal, c *ExecutionContext) (*Princi
 				capped = append(capped, r)
 			}
 		}
-		eff.Roles = capped
+		if len(capped) < len(eff.Roles) {
+			eff.RolesBeforeCeiling, eff.Roles = eff.Roles, capped
+		}
 	}
 	return eff, nil
 }

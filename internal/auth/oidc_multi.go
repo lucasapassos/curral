@@ -56,7 +56,12 @@ func (m *MultiOIDC) Authenticate(token string) (*Principal, error) {
 	if !ok {
 		return nil, fmt.Errorf("oidc: unknown issuer %q", iss)
 	}
-	return o.Authenticate(token)
+	p, err := o.Authenticate(token)
+	if err != nil {
+		return nil, err
+	}
+	p.requireIdentityIssuer = len(m.providers) > 1
+	return p, nil
 }
 
 // unverifiedIssuer decodes only the payload segment of a compact JWT to read

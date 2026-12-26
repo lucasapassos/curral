@@ -20,12 +20,10 @@ import (
 // predicate; empty for none) and columns replaced by Masks (column -> SQL
 // expression). Both come from configuration and policy, never from users.
 type Protection struct {
-	Filter string            `json:"filter,omitempty"`
-	Masks  map[string]string `json:"masks,omitempty"`
+	Filter  string            `json:"filter,omitempty"`
+	Masks   map[string]string `json:"masks,omitempty"`
+	Isolate bool              `json:"isolate,omitempty"`
 }
-
-// maxSubqCache bounds cached protection subqueries.
-const maxSubqCache = 1024
 
 // maxViewDepth caps recursive local view expansion during protection rewriting.
 const maxViewDepth = 8
@@ -35,375 +33,416 @@ func errProtected(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrForbidden, fmt.Sprintf(format, a...))
 }
 
-// protect rewrites a SELECT so every reference to a protected table reads a
-// filtered, masked subquery instead:
-//
-//	FROM pii AS b  ->  FROM (SELECT * REPLACE (<mask> AS col) FROM cat.sch.pii WHERE (<filter>)) AS b
-//
-// The rewrite edits DuckDB's own parse tree and turns it back into SQL with
-// DuckDB, so there is no hand-written SQL parsing. It refuses (fails
-// closed) when the statement round-trips unstably through the parse tree,
-// when a protected table is read in a way the rewrite cannot reach (a view,
-// a macro), or when a reference uses sampling or time travel.
+// protect proves coverage from the admitted syntax and catalog bindings. The
+// final plan is a cross-check for dependencies, never evidence of scan origin.
 func (e *Engine) protect(ctx context.Context, c *duckdb.Conn, query string, args []driver.NamedValue,
-	database string, prot map[string]Protection, insp Inspection,
+	database string, prot map[string]Protection, maskSalt string, insp Inspection, schemaOnly bool,
+	startStaging func() context.Context,
 ) (string, bool, error) {
-	// The rewrite depends only on the statement, the current database and
-	// the protections, so repeated queries reuse it. The check against the
-	// plan below runs on every request: a view created later is still seen.
-	key := rewriteKey(query, database, prot)
-	rw, ok := e.rewrites.get(key)
-	if !ok {
-		var err error
-		if rw, err = e.buildRewrite(ctx, c, query, database, prot); err != nil {
+	if insp.HiddenRemoteScans > 0 {
+		return "", false, errProtected("cannot verify an indirect catalog read")
+	}
+	rw, err := e.buildRewrite(ctx, c, query, database, prot, maskSalt, schemaOnly)
+	if err != nil {
+		return "", false, err
+	}
+	if rw.sql == "" {
+		for _, table := range insp.Tables {
+			name, err := ParseTableName(table)
+			if err != nil {
+				return "", false, errProtected("cannot verify table in original statement")
+			}
+			for key := range prot {
+				if protected, _ := ParseTableName(key); name == protected {
+					return "", false, errProtected("cannot verify protected table in original statement")
+				}
+			}
+		}
+		return query, false, nil
+	}
+	if len(rw.stages) > 0 && !schemaOnly {
+		ctx = startStaging()
+	}
+	for _, stage := range rw.stages {
+		if err := stage.create(ctx, c); err != nil {
 			return "", false, err
 		}
-		e.rewrites.put(key, rw)
 	}
-
-	// Every read of a protected table must be one of the references the
-	// rewrite replaced; a view or macro reading it would bypass protection.
-	tables, funcs := insp.planTables, insp.planFuncs
-	if !insp.planned { // not expected for SELECT, but never skip the check
-		var err error
-		if tables, funcs, _, err = planSources(ctx, c, query, args); err != nil {
-			return "", false, errProtected("cannot plan statement: %v", err)
+	tables, funcs, chunks, err := planSources(ctx, c, rw.sql, args)
+	if err != nil {
+		return "", false, safeProtectedError(ctx, "prepare", err)
+	}
+	authorized := make(map[TableName]bool, len(insp.Tables))
+	for _, table := range insp.Tables {
+		if name, err := ParseTableName(table); err == nil {
+			authorized[name] = true
 		}
 	}
-	scans := map[string]int{}
-	for _, t := range tables {
-		scans[strings.ToLower(t)]++
-	}
-	remoteScans := 0
-	for _, f := range funcs {
-		if e.scanFuncs[f] {
-			remoteScans++
+	for _, table := range tables {
+		name, err := ParseTableName(table)
+		if err != nil {
+			return "", false, errProtected("unexpected table in protected statement")
+		}
+		if rw.stages[name] != nil {
+			return "", false, errProtected("isolated table remained in the query plan")
+		}
+		if !rw.stageNames[name] && ((rw.tables[name] && !authorized[name]) || (!rw.tables[name] && !rw.ruleTables[name])) {
+			return "", false, errProtected("unexpected table in protected statement")
 		}
 	}
-	// References inside a DESCRIBE or SHOW return column metadata only and
-	// are answered while binding, so the plan has no scan for them.
-	for _, t := range slices.Sorted(maps.Keys(prot)) {
-		if e.IsRemote(t) {
-			if remoteScans != rw.remoteRefs-rw.metaRemoteRefs {
-				return "", false, errProtected("%s may be read indirectly (view or macro); query it directly", t)
-			}
-			continue
+	for table := range rw.tables {
+		if e.IsRemote(table.String()) && !authorized[table] {
+			return "", false, errProtected("unexpected remote table in protected statement")
 		}
-		if scans[strings.ToLower(t)] != rw.refs[t]-rw.metaRefs[t] {
-			return "", false, errProtected("%s is read indirectly (view or macro); query it directly", t)
+	}
+	for _, fn := range funcs {
+		if !rw.funcs[fn] && !(rw.remote && e.scanFuncs[fn]) &&
+			!(rw.metadata && fn == "pragma_show") {
+			return "", false, errProtected("unexpected scan in protected statement")
 		}
+	}
+	if chunks > 0 && !rw.metadata {
+		return "", false, errProtected("unexpected metadata in protected statement")
 	}
 	return rw.sql, rw.needVars, nil
 }
 
-// rewrite is a statement with its protected tables replaced, plus how many
-// direct references it had (per protected table, and to remote catalogs),
-// and how many of those sit inside a DESCRIBE or SHOW: they reveal column
-// names and types, as GET /v1/schema does, never rows, and the plan does
-// not scan them.
 type rewrite struct {
-	sql            string
-	refs, metaRefs map[string]int
-	remoteRefs     int
-	metaRemoteRefs int
-	// needVars: some filter or mask reads getvariable() directly or calls a
-	// user macro (which might), so the session variables must be set.
-	needVars bool
+	sql                        string
+	tables, ruleTables         map[TableName]bool
+	funcs                      map[string]bool
+	stages                     map[TableName]*tableStage
+	stageNames                 map[TableName]bool
+	remote, metadata, needVars bool
 }
 
-// rewriteKey identifies a rewrite: statement, database and protections.
-func rewriteKey(query, database string, prot map[string]Protection) string {
-	var b strings.Builder
-	b.WriteString(database)
-	b.WriteByte(0)
-	b.WriteString(query)
-	for _, t := range slices.Sorted(maps.Keys(prot)) {
-		p := prot[t]
-		fmt.Fprintf(&b, "\x00%s\x00%s", t, p.Filter)
-		for _, col := range slices.Sorted(maps.Keys(p.Masks)) {
-			fmt.Fprintf(&b, "\x00%s=%s", col, p.Masks[col])
+func (e *Engine) buildRewrite(ctx context.Context, c *duckdb.Conn, query, database string, prot map[string]Protection, maskSalt string, schemaOnly bool) (*rewrite, error) {
+	byKey := make(map[TableName]Protection, len(prot))
+	for t, p := range prot {
+		key, err := ParseTableName(t)
+		if err != nil {
+			return nil, errProtected("invalid protected table identity")
 		}
-	}
-	return b.String()
-}
-
-func (e *Engine) buildRewrite(ctx context.Context, c *duckdb.Conn, query, database string, prot map[string]Protection) (*rewrite, error) {
-	byKey := map[string]string{} // lower(qualified) -> qualified
-	for t := range prot {
-		byKey[strings.ToLower(t)] = t
+		if _, dup := byKey[key]; dup {
+			return nil, errProtected("duplicate protected table identity")
+		}
+		byKey[key] = p
 	}
 
-	raw, again, err := serializeRoundTrip(ctx, c, query)
+	raw, err := e.protectionSyntax(ctx, c, query)
 	if err != nil {
-		return nil, errProtected("statement cannot be checked for protected tables: %v", err)
-	}
-	if err := checkRoundTrip(raw, again); err != nil {
-		return nil, err
+		return nil, errProtected("statement cannot be checked for protected tables")
 	}
 	doc, err := decodeJSON(raw)
 	if err != nil {
 		return nil, err
 	}
 
-	// Replace references, counting them per table (and references to remote
-	// catalogs, whose plan scans carry no table name). Local DuckDB views that
-	// read protected tables are expanded inline into subqueries so the
-	// protection applies transparently.
-	refs, metaRefs := map[string]int{}, map[string]int{}
-	remoteRefs, metaRemoteRefs := 0, 0
-	var subqueryErr error
-	// meta: inside a DESCRIBE or SHOW (not SUMMARIZE, which reads the rows).
-	var walk func(n any, ctes []string, meta bool, curDB, curSchema string, depth int, seenViews map[string]bool) any
-	walk = func(n any, ctes []string, meta bool, curDB, curSchema string, depth int, seenViews map[string]bool) any {
-		switch v := n.(type) {
-		case []any:
-			for i := range v {
-				v[i] = walk(v[i], ctes, meta, curDB, curSchema, depth, seenViews)
-			}
-		case map[string]any:
-			if v["type"] == "SHOW_REF" && v["show_type"] != "SUMMARY" {
-				meta = true
-			}
-			if cm, ok := v["cte_map"].(map[string]any); ok {
-				entries, _ := cm["map"].([]any)
-				for _, en := range entries {
-					if m, ok := en.(map[string]any); ok {
-						if k, ok := m["key"].(string); ok {
-							ctes = append(ctes[:len(ctes):len(ctes)], strings.ToLower(k))
-						}
-					}
-				}
-			}
-			// SHOW of a bare name describes the table without a reference
-			// the rewrite can replace, nor a scan in the plan: metadata
-			// only, like DESCRIBE.
-			if _, ok := v["query"].(map[string]any); v["type"] == "SHOW_REF" && !ok {
-				if name, ok := showName(v); ok {
-					if table, ok := byKey[strings.ToLower(e.qualify([]string{name}, curDB))]; ok {
-						refs[table]++
-						metaRefs[table]++
-					}
-				}
-			}
-			if v["type"] == "BASE_TABLE" {
-				parts := tableParts(v)
-				if len(parts) == 1 && contains(ctes, strings.ToLower(parts[0])) {
-					return v // a CTE, not a table
-				}
-				var qualified, viewSQL string
-				var isView, checkedView bool
-				if len(parts) == 1 && curSchema != "" && !strings.EqualFold(curSchema, e.schemas[curDB]) {
-					cand := curDB + "." + curSchema + "." + parts[0]
-					if _, ok := byKey[strings.ToLower(cand)]; ok {
-						qualified = cand
-					} else if !e.IsRemote(cand) {
-						vs, found, err := lookupLocalView(ctx, c, curDB, curSchema, parts[0])
-						if err != nil {
-							subqueryErr = errProtected("cannot inspect view %s: %v", cand, err)
-							return v
-						}
-						if found {
-							qualified, viewSQL, isView, checkedView = cand, vs, true, true
-						} else {
-							qualified = e.qualify(parts, curDB)
-						}
-					} else {
-						qualified = cand
-					}
-				} else {
-					qualified = e.qualify(parts, curDB)
-				}
-				if e.IsRemote(qualified) {
-					remoteRefs++
-					if meta {
-						metaRemoteRefs++
-					}
-				}
-				if table, ok := byKey[strings.ToLower(qualified)]; ok {
-					refs[table]++
-					if meta {
-						metaRefs[table]++
-					}
-					if v["sample"] != nil || v["at_clause"] != nil {
-						subqueryErr = errProtected("TABLESAMPLE/AT on protected table %s is not supported", table)
-						return v
-					}
-					sub, err := e.protectedSubquery(ctx, c, table, prot[table], v)
-					if err != nil {
-						subqueryErr = err
-						return v
-					}
-					return sub
-				}
-				if e.IsRemote(qualified) {
-					return v
-				}
-				qParts := strings.Split(qualified, ".")
-				if len(qParts) != 3 {
-					return v
-				}
-				if !checkedView {
-					vs, found, err := lookupLocalView(ctx, c, qParts[0], qParts[1], qParts[2])
-					if err != nil {
-						subqueryErr = errProtected("cannot inspect view %s: %v", qualified, err)
-						return v
-					}
-					viewSQL, isView = vs, found
-				}
-				if !isView {
-					return v
-				}
-				viewKey := strings.ToLower(qualified)
-				if depth >= maxViewDepth {
-					subqueryErr = errProtected("view nesting depth exceeds %d at %s", maxViewDepth, qualified)
-					return v
-				}
-				if seenViews[viewKey] {
-					subqueryErr = errProtected("cyclic view reference at %s", qualified)
-					return v
-				}
-				viewAliases, selectSQL, ok := parseViewSQL(viewSQL)
-				if !ok {
-					subqueryErr = errProtected("view %s definition cannot be parsed for protected tables", qualified)
-					return v
-				}
-				vRaw, vAgain, err := serializeRoundTrip(ctx, c, selectSQL)
-				if err != nil {
-					subqueryErr = errProtected("view %s cannot be checked for protected tables: %v", qualified, err)
-					return v
-				}
-				if err := checkRoundTrip(vRaw, vAgain); err != nil {
-					subqueryErr = err
-					return v
-				}
-				vDoc, err := decodeJSON(vRaw)
-				if err != nil {
-					subqueryErr = errProtected("view %s parse tree error: %v", qualified, err)
-					return v
-				}
-				vStmts, _ := vDoc.(map[string]any)["statements"].([]any)
-				if len(vStmts) != 1 {
-					subqueryErr = errProtected("view %s is not a single SELECT statement", qualified)
-					return v
-				}
-				nextSeen := maps.Clone(seenViews)
-				if nextSeen == nil {
-					nextSeen = map[string]bool{}
-				}
-				nextSeen[viewKey] = true
-
-				refsBefore := totalRefCount(refs)
-				remoteBefore := remoteRefs
-				viewStmt := walk(vStmts[0], nil, meta, qParts[0], qParts[1], depth+1, nextSeen)
-				if subqueryErr != nil {
-					return v
-				}
-				if totalRefCount(refs) == refsBefore && remoteRefs == remoteBefore {
-					return v // view touches no protected tables or remote catalogs
-				}
-				if v["sample"] != nil || v["at_clause"] != nil {
-					subqueryErr = errProtected("TABLESAMPLE/AT on view %s over protected table is not supported", qualified)
-					return v
-				}
-				alias, _ := v["alias"].(string)
-				if alias == "" {
-					alias, _ = v["table_name"].(string)
-				}
-				return map[string]any{
-					"type":              "SUBQUERY",
-					"alias":             alias,
-					"column_name_alias": mergeColumnAliases(viewAliases, v["column_name_alias"]),
-					"sample":            nil,
-					"query_location":    v["query_location"],
-					"subquery":          viewStmt,
-				}
-			}
-			for k, x := range v {
-				v[k] = walk(x, ctes, meta, curDB, curSchema, depth, seenViews)
-			}
+	rw := &rewrite{tables: map[TableName]bool{}, ruleTables: map[TableName]bool{}, funcs: map[string]bool{}}
+	var columns *stageColumns
+	for _, p := range byKey {
+		if p.Isolate {
+			columns = stageColumnReferences(doc)
+			break
 		}
-		return n
 	}
-	walk(doc, nil, false, database, e.schemas[database], 0, nil)
-	if subqueryErr != nil {
-		return nil, subqueryErr
+	var protectedRead, recursive, sampledView bool
+	calls := map[functionRef]bool{}
+	ruleCalls := map[functionRef]bool{}
+	seen := map[TableName]bool{}
+	var rewriteTree func(any, string, string, int) (any, error)
+	rewriteTree = func(tree any, db, schema string, depth int) (any, error) {
+		return walkSourceTree(tree, nil, func(ref map[string]any, ctes []string) (any, bool, error) {
+			if err := collectFunction(ref, calls); err != nil {
+				return nil, true, err
+			}
+			switch ref["type"] {
+			case "RECURSIVE_CTE_NODE":
+				recursive = true
+			case "TABLE_FUNCTION":
+				fn, _ := ref["function"].(map[string]any)
+				name, _ := fn["function_name"].(string)
+				name = foldIdentifier(name)
+				if !safeTableFunction(name) {
+					return nil, true, errProtected("table function may read indirectly")
+				}
+				rw.funcs[name] = true
+			case "SHOW_REF":
+				switch ref["show_type"] {
+				case "SUMMARY":
+				case "DESCRIBE", "SHOW":
+					rw.metadata = true
+				default:
+					return nil, true, errProtected("cannot verify metadata source")
+				}
+				if ref["query"] == nil {
+					name, ok := showName(ref)
+					if !ok {
+						return nil, true, errProtected("cannot verify metadata source")
+					}
+					stmts, err := parseSQL(ctx, c, "SELECT * FROM "+quoteIdent(name))
+					if err != nil || len(stmts) != 1 {
+						return nil, true, errProtected("cannot verify metadata source")
+					}
+					stmt, _ := stmts[0].(map[string]any)
+					ref["query"] = stmt["node"]
+				}
+				if ref["show_type"] == "SHOW" {
+					// SHOW's serializer can collapse its query to the original
+					// name. DESCRIBE keeps the verified and rewritten query.
+					ref["show_type"] = "DESCRIBE"
+					ref["table_name"], ref["catalog_name"], ref["schema_name"] = "", "", ""
+					ref["qualified_name"] = map[string]any{"path": []any{}}
+				}
+			case "BASE_TABLE":
+				parts := tableParts(ref)
+				if len(parts) == 1 && slices.Contains(ctes, foldIdentifier(parts[0])) {
+					return ref, true, nil
+				}
+				relation, err := e.sourceRelation(ctx, c, parts, db, schema, true)
+				if err != nil {
+					return nil, true, err
+				}
+				key := relation.name
+				p, protected := byKey[key]
+				if protected && relation.viewSQL != "" {
+					return nil, true, errProtected("view cannot be named in a row filter or mask")
+				}
+				if relation.viewSQL != "" {
+					sampledView = sampledView || ref["sample"] != nil || ref["at_clause"] != nil
+					if depth >= maxViewDepth || seen[key] {
+						return nil, true, errProtected("view nesting depth or cycle prevents verification")
+					}
+					aliases, sql, ok := parseViewSQL(relation.viewSQL)
+					if !ok {
+						return nil, true, errProtected("cannot inspect local view")
+					}
+					stmts, err := parseSQL(ctx, c, sql)
+					if err != nil || len(stmts) != 1 {
+						return nil, true, errProtected("cannot inspect local view")
+					}
+					seen[key] = true
+					body, err := rewriteTree(stmts[0], key[0], key[1], depth+1)
+					delete(seen, key)
+					if err != nil {
+						return nil, true, err
+					}
+					return subqueryRef(ref, mergeColumnAliases(aliases, ref["column_name_alias"]), body), true, nil
+				}
+				rw.tables[key] = true
+				rw.remote = rw.remote || e.IsRemote(key.String())
+				if protected {
+					protectedRead = true
+					if ref["sample"] != nil || ref["at_clause"] != nil {
+						return nil, true, errProtected("TABLESAMPLE/AT on a protected source is unsupported")
+					}
+					if protectionUsesMaskSalt(p) {
+						if maskSalt == "" {
+							return nil, true, errProtected("hash mask requires --mask-salt")
+						}
+						if strings.ContainsRune(maskSalt, 0) {
+							return nil, true, errProtected("mask salt contains a NUL byte")
+						}
+						p = bindMaskSalt(p, maskSalt)
+					}
+					if p.Isolate {
+						if depth != 0 {
+							// A view can name columns that do not occur in its caller.
+							columns = nil
+						}
+						return e.isolatedSubquery(ctx, c, rw, key, p, ref, ruleCalls, columns, schemaOnly)
+					}
+					sub, err := e.protectedSubquery(ctx, c, key, p, ref, ruleCalls, rw.ruleTables)
+					return sub, true, err
+				}
+				// Explicit qualification prevents CTE capture after expanding a view.
+				qualifySource(ref, key)
+			}
+			return ref, false, nil
+		})
+	}
+	doc, err = rewriteTree(doc, database, e.schemas[database], 0)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := e.verifyFunctions(ctx, c, calls, false, 0); err != nil {
+		return nil, err
+	}
+	if !protectedRead {
+		return rw, nil
+	}
+	if recursive {
+		return nil, errProtected("recursive queries over protected sources are unsupported")
+	}
+	if sampledView {
+		return nil, errProtected("TABLESAMPLE/AT on a view over a protected source is unsupported")
+	}
+	for table := range rw.ruleTables {
+		rw.remote = rw.remote || e.IsRemote(table.String())
+	}
+	rw.needVars, err = e.verifyFunctions(ctx, c, ruleCalls, true, 0)
+	if err != nil {
+		return nil, err
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return nil, err
 	}
-	sql, err := deserializeSQL(ctx, c, string(out))
+	// Rendering and reparsing depend on the tree alone, so a tree that passed
+	// the round trip once does not need it again.
+	if sql, ok := e.renderedSQL.get(string(out)); ok {
+		rw.sql = sql
+		return rw, nil
+	}
+	sql, final, err := renderVerifiedSQL(ctx, c, string(out))
 	if err != nil {
+		return nil, errProtected("cannot render and reparse protected statement")
+	}
+	if err := checkRoundTrip(string(out), final); err != nil {
 		return nil, err
 	}
-	needVars := false
-	for _, t := range slices.Sorted(maps.Keys(prot)) {
-		if needVars {
-			break
-		}
-		if needVars, err = e.usesSessionVariables(ctx, c, protectionSQL(t, prot[t])); err != nil {
-			return nil, err
-		}
+	if len(out)+len(sql) <= 32<<10 {
+		e.renderedSQL.put(string(out), sql)
 	}
-	return &rewrite{sql: sql, refs: refs, metaRefs: metaRefs, remoteRefs: remoteRefs, metaRemoteRefs: metaRemoteRefs, needVars: needVars}, nil
+	rw.sql = sql
+	return rw, nil
 }
 
-// usesSessionVariables reports whether a protection query calls
-// getvariable() or any user-defined macro (which could call it).
-func (e *Engine) usesSessionVariables(ctx context.Context, c *duckdb.Conn, query string) (bool, error) {
-	raw, err := serializeSQL(ctx, c, query)
-	if err != nil {
-		return true, nil // cannot tell: set them
+func safeTableFunction(name string) bool {
+	return name == "range" || name == "generate_series" || name == "unnest"
+}
+
+type functionRef struct {
+	catalog, schema, name string
+}
+
+func collectFunction(node map[string]any, calls map[functionRef]bool) error {
+	name, ok := node["function_name"].(string)
+	if !ok || name == "" {
+		return nil
 	}
-	doc, err := decodeJSON(raw)
-	if err != nil {
-		return true, nil
+	name = foldIdentifier(name)
+	if isDynamicSQL(name) || name == "stats" || name == "current_query" {
+		return errProtected("function cannot be verified for protected sources")
 	}
-	var names []string
-	var walk func(n any)
-	walk = func(n any) {
-		switch v := n.(type) {
-		case []any:
-			for _, x := range v {
-				walk(x)
-			}
-		case map[string]any:
-			if fn, ok := v["function_name"].(string); ok {
-				names = append(names, strings.ToLower(fn))
-			}
-			for _, x := range v {
-				walk(x)
-			}
-		}
-	}
-	walk(doc)
-	if slices.Contains(names, "getvariable") {
-		return true, nil
-	}
-	names = uniq(names)
-	if len(names) == 0 {
+	catalog, _ := node["catalog"].(string)
+	schema, _ := node["schema"].(string)
+	calls[functionRef{foldIdentifier(catalog), foldIdentifier(schema), name}] = true
+	return nil
+}
+
+// verifyFunctions rules out macro expansion. A fully qualified macro in a
+// trusted rule may be used if its body and any built-in macro it calls can
+// be checked as expressions without sources. Unqualified calls are checked
+// against every local catalog so a user-defined macro cannot shadow a
+// built-in when the caller selects another database.
+func (e *Engine) verifyFunctions(ctx context.Context, c *duckdb.Conn, calls map[functionRef]bool, rules bool, depth int) (bool, error) {
+	if len(calls) == 0 {
 		return false, nil
 	}
-	// Only inspect local catalogs (and memory/temp) for user-defined macros:
-	// calling duckdb_functions() across attached remote catalogs (Iceberg) can
-	// race with concurrent queries.
-	localDBs := []string{"'memory'", "'temp'"}
-	for _, d := range e.databases {
-		if d.Type == "duckdb" {
-			localDBs = append(localDBs, quoteString(d.Name))
+	if depth >= maxViewDepth {
+		return false, errProtected("macro nesting prevents verification")
+	}
+	var needsVars bool
+	for call := range calls {
+		needsVars = needsVars || call.name == "getvariable"
+	}
+	macros, err := e.localMacros(ctx, c)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, errProtected("cannot verify functions in protected statement")
+	}
+	for _, macro := range macros {
+		for call := range calls {
+			qualified := call.catalog != "" && call.schema != ""
+			if call.name != foldIdentifier(macro.name) || (qualified &&
+				(call.catalog != foldIdentifier(macro.catalog) || call.schema != foldIdentifier(macro.schema))) {
+				continue
+			}
+			builtin := macro.catalog == "system" && macro.schema == "main"
+			if macro.kind != "macro" || (!builtin && (!rules || !qualified)) {
+				return false, errProtected("macro may read indirectly")
+			}
+			body, err := parseSQL(ctx, c, "SELECT ("+macro.body+")")
+			if err != nil || len(body) != 1 {
+				return false, errProtected("cannot verify rule macro")
+			}
+			nested := map[functionRef]bool{}
+			if err := verifyRuleTree(body, nested, nil); err != nil {
+				return false, err
+			}
+			vars, err := e.verifyFunctions(ctx, c, nested, false, depth+1)
+			if err != nil {
+				return false, err
+			}
+			needsVars = needsVars || vars
 		}
 	}
-	quotedNames := make([]string, len(names))
-	for i, n := range names {
-		quotedNames[i] = quoteString(n)
+	return needsVars, nil
+}
+
+func verifyRuleTree(tree any, calls map[functionRef]bool, bindTable func(map[string]any) error) error {
+	_, err := walkSourceTree(tree, nil, func(node map[string]any, ctes []string) (any, bool, error) {
+		switch node["type"] {
+		case "BASE_TABLE":
+			parts := tableParts(node)
+			if len(parts) == 1 && slices.Contains(ctes, foldIdentifier(parts[0])) {
+				return node, true, nil
+			}
+			if bindTable == nil {
+				return nil, true, errProtected("rule macro cannot read relations")
+			}
+			return node, true, bindTable(node)
+		case "RECURSIVE_CTE_NODE", "SHOW_REF", "TABLE_FUNCTION", "PARAMETER", "VALUE_PARAMETER":
+			return nil, true, errProtected("unverifiable source or parameter in rule expression")
+		case "SUBQUERY":
+			if bindTable == nil {
+				return nil, true, errProtected("rule macro cannot contain subqueries")
+			}
+		}
+		return node, false, collectFunction(node, calls)
+	})
+	return err
+}
+
+// bindRule verifies the rule template's outer source separately from the
+// sources in its expressions. Those reads are authorized by the operator's
+// rule and are never used to authorize a user-written reference. Unqualified
+// names use the server's default database during validation and execution.
+func (e *Engine) bindRule(ctx context.Context, c *duckdb.Conn, stmt any, source TableName,
+	calls map[functionRef]bool, deps map[TableName]bool,
+) error {
+	wrapper, _ := stmt.(map[string]any)
+	node, _ := wrapper["node"].(map[string]any)
+	outer, _ := node["from_table"].(map[string]any)
+	parts := tableParts(outer)
+	if node["type"] != "SELECT_NODE" || outer["type"] != "BASE_TABLE" || len(parts) != 3 ||
+		NewTableName(parts[0], parts[1], parts[2]) != source {
+		return errProtected("rule source could not be verified")
 	}
-	q := "SELECT count(*)::VARCHAR FROM duckdb_functions() WHERE NOT internal AND database_name IN (" +
-		strings.Join(localDBs, ", ") + ") AND lower(function_name) IN (" + strings.Join(quotedNames, ", ") + ")"
-	macro, err := scalarString(ctx, c, q)
-	if err != nil || macro != "0" {
-		return true, nil
-	}
-	return false, nil
+	expressions := maps.Clone(node)
+	delete(expressions, "from_table")
+	return verifyRuleTree(expressions, calls, func(ref map[string]any) error {
+		if ref["sample"] != nil || ref["at_clause"] != nil {
+			return errProtected("TABLESAMPLE/AT in rule expressions is unsupported")
+		}
+		parts := tableParts(ref)
+		schema := e.schemas[e.def]
+		if len(parts) == 1 {
+			// A bare rule name belongs to the default schema, independent
+			// of any temporary tables on the request connection.
+			parts = []string{e.def, schema, parts[0]}
+		}
+		relation, err := e.sourceRelation(ctx, c, parts, e.def, schema, false)
+		if err != nil {
+			return errProtected("rule dependencies must resolve to physical tables")
+		}
+		deps[relation.name] = true
+		qualifySource(ref, relation.name)
+		return nil
+	})
 }
 
 // protectionSQL is the query a protected table is replaced with.
@@ -421,23 +460,29 @@ func protectionSQL(table string, p Protection) string {
 		b.WriteString(")")
 	}
 	b.WriteString(" FROM ")
-	for i, part := range strings.SplitN(table, ".", 3) {
-		if i > 0 {
-			b.WriteByte('.')
-		}
-		b.WriteString(quoteIdent(part))
+	name, err := ParseTableName(table)
+	if err != nil {
+		return ""
 	}
+	b.WriteString(name.sql())
 	if p.Filter != "" {
 		fmt.Fprintf(&b, " WHERE (%s)", p.Filter)
 	}
 	return b.String()
 }
 
+// ErrProtectionTableMissing reports a protection whose own table is absent.
+var ErrProtectionTableMissing = errors.New("protection table missing")
+
 // CheckProtection prepares a protection against its table, so a broken
 // filter or mask is reported at load time instead of on every query.
 func (e *Engine) CheckProtection(ctx context.Context, table string, p Protection) error {
-	if len(strings.Split(table, ".")) != 3 {
-		return fmt.Errorf("%s: use catalog.schema.table", table)
+	name, err := ParseTableName(table)
+	if err != nil {
+		return err
+	}
+	if p.Isolate && e.IsRemote(name.String()) {
+		return fmt.Errorf("%s: isolate requires a local DuckDB table", table)
 	}
 	conn, err := e.db.Conn(ctx)
 	if err != nil {
@@ -445,7 +490,43 @@ func (e *Engine) CheckProtection(ctx context.Context, table string, p Protection
 	}
 	defer conn.Close()
 	return conn.Raw(func(dc any) error {
-		ds, err := dc.(*duckdb.Conn).Prepare(protectionSQL(table, p) + " LIMIT 0")
+		c := dc.(*duckdb.Conn)
+		if !physicalTable(c, name) {
+			// A successful bind without a physical table is a view or another
+			// unsupported source. Preserve the missing-table error for startup.
+			ds, err := c.Prepare("SELECT * FROM " + name.sql() + " LIMIT 0")
+			if err != nil {
+				var dbErr *duckdb.Error
+				if errors.As(err, &dbErr) && dbErr.Type == duckdb.ErrorTypeCatalog &&
+					strings.Contains(err.Error(), "Table with name ") && strings.Contains(err.Error(), " does not exist") {
+					return fmt.Errorf("%s: %w (%w)", table, err, ErrProtectionTableMissing)
+				}
+				return fmt.Errorf("%s: %w", table, err)
+			}
+			ds.Close()
+			return fmt.Errorf("%s: row filters and masks require a physical table", table)
+		}
+		sql := protectionSQL(table, p)
+		stmts, err := parseSQL(ctx, c, sql)
+		if err != nil || len(stmts) != 1 {
+			return fmt.Errorf("%s: cannot parse protection", table)
+		}
+		calls := map[functionRef]bool{}
+		if err := e.bindRule(ctx, c, stmts[0], name, calls, map[TableName]bool{}); err != nil {
+			return err
+		}
+		if _, err := e.verifyFunctions(ctx, c, calls, true, 0); err != nil {
+			return err
+		}
+		doc, err := json.Marshal(map[string]any{"error": false, "statements": stmts})
+		if err != nil {
+			return err
+		}
+		sql, err = deserializeSQL(ctx, c, string(doc))
+		if err != nil {
+			return errProtected("cannot render protection")
+		}
+		ds, err := c.Prepare(sql + " LIMIT 0")
 		if err != nil {
 			return fmt.Errorf("%s: %w", table, err)
 		}
@@ -455,22 +536,12 @@ func (e *Engine) CheckProtection(ctx context.Context, table string, p Protection
 
 // protectedSubquery builds the replacement for one table reference,
 // keeping its alias (or name) so qualified column references still work.
-func (e *Engine) protectedSubquery(ctx context.Context, c *duckdb.Conn, table string, p Protection, ref map[string]any) (map[string]any, error) {
-	query := protectionSQL(table, p)
-	var raw string
-	if v, ok := e.subqCache.Load(query); ok {
-		raw = v.(string)
-	} else {
-		var err error
-		if raw, err = serializeSQL(ctx, c, query); err != nil {
-			return nil, fmt.Errorf("protection for %s: %w", table, err)
-		}
-		// Bounded: a policy that builds masks per user must not grow it forever.
-		if e.subqCount.Load() < maxSubqCache {
-			if _, loaded := e.subqCache.LoadOrStore(query, raw); !loaded {
-				e.subqCount.Add(1)
-			}
-		}
+func (e *Engine) protectedSubquery(ctx context.Context, c *duckdb.Conn, table TableName, p Protection,
+	ref map[string]any, calls map[functionRef]bool, deps map[TableName]bool,
+) (map[string]any, error) {
+	raw, err := e.protectionSyntax(ctx, c, protectionSQL(table.String(), p))
+	if err != nil {
+		return nil, errProtected("cannot parse protection")
 	}
 	doc, err := decodeJSON(raw)
 	if err != nil {
@@ -480,30 +551,40 @@ func (e *Engine) protectedSubquery(ctx context.Context, c *duckdb.Conn, table st
 	if len(stmts) != 1 {
 		return nil, fmt.Errorf("protection for %s is not a single statement", table)
 	}
+	if err := e.bindRule(ctx, c, stmts[0], table, calls, deps); err != nil {
+		return nil, err
+	}
+	return subqueryRef(ref, ref["column_name_alias"], stmts[0]), nil
+}
+
+func subqueryRef(ref map[string]any, cols any, body any) map[string]any {
 	alias, _ := ref["alias"].(string)
 	if alias == "" {
 		alias, _ = ref["table_name"].(string)
 	}
-	colAlias := ref["column_name_alias"]
-	if colAlias == nil {
-		colAlias = []any{}
+	if cols == nil {
+		cols = []any{}
 	}
 	return map[string]any{
-		"type":              "SUBQUERY",
-		"alias":             alias,
-		"column_name_alias": colAlias,
-		"sample":            nil,
-		"query_location":    ref["query_location"],
-		"subquery":          stmts[0],
-	}, nil
+		"type":                  "SUBQUERY",
+		"alias":                 alias,
+		"column_name_alias":     cols,
+		"sample":                nil,
+		"query_location":        ref["query_location"],
+		"query_location_length": ref["query_location_length"],
+		"subquery":              body,
+	}
 }
 
 // IsRemote reports whether a qualified table lives in an attached
 // non-DuckDB catalog (e.g. Iceberg), whose plan scans have no table name.
 func (e *Engine) IsRemote(qualified string) bool {
-	cat := strings.SplitN(qualified, ".", 2)[0]
+	name, err := ParseTableName(qualified)
+	if err != nil {
+		return false
+	}
 	for _, d := range e.databases {
-		if strings.EqualFold(d.Name, cat) {
+		if foldIdentifier(d.Name) == name[0] {
 			return d.Type != "duckdb"
 		}
 	}
@@ -522,32 +603,40 @@ func checkRoundTrip(raw, again string) error {
 	return nil
 }
 
-// serializeRoundTrip parses query and, in the same call, turns the tree
-// back into SQL and parses that again.
-func serializeRoundTrip(ctx context.Context, c *duckdb.Conn, query string) (raw, again string, err error) {
-	ds, err := c.Prepare(`SELECT s, json_serialize_sql(json_deserialize_sql(s::JSON))::VARCHAR
-		FROM (SELECT json_serialize_sql($1::VARCHAR)::VARCHAR AS s)`)
+// protectionSyntax caches only immutable parser output. Catalog binding,
+// macro checks, view expansion and the final plan are request-local.
+func (e *Engine) protectionSyntax(ctx context.Context, c *duckdb.Conn, query string) (string, error) {
+	if raw, ok := e.protectionASTs.get(query); ok {
+		return raw, nil
+	}
+	raw, err := serializeSQL(ctx, c, query)
+	if err == nil && len(query)+len(raw) <= 16<<10 {
+		e.protectionASTs.put(query, raw)
+	}
+	return raw, err
+}
+
+// renderVerifiedSQL returns the executable SQL and its reparsed tree in one
+// engine call so the caller can compare it with the verified constructed tree.
+func renderVerifiedSQL(ctx context.Context, c *duckdb.Conn, doc string) (string, string, error) {
+	ds, err := c.Prepare(`WITH rendered AS MATERIALIZED (SELECT system.main.json_deserialize_sql($1::JSON) AS sql)
+		SELECT sql, system.main.json_serialize_sql(sql)::VARCHAR FROM rendered`)
 	if err != nil {
 		return "", "", err
 	}
 	defer ds.Close()
-	rows, err := ds.(*duckdb.Stmt).QueryContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: query}})
+	rows, err := ds.(*duckdb.Stmt).QueryContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: doc}})
 	if err != nil {
-		// json_deserialize_sql fails on the error document of an
-		// unparsable statement; report the parser's message instead.
-		if _, serr := serializeSQL(ctx, c, query); serr != nil {
-			return "", "", serr
-		}
 		return "", "", err
 	}
 	defer rows.Close()
-	dest := make([]driver.Value, 2)
-	if err := rows.Next(dest); err != nil {
+	out := make([]driver.Value, 2)
+	if err := rows.Next(out); err != nil {
 		return "", "", err
 	}
-	raw, _ = dest[0].(string)
-	again, _ = dest[1].(string)
-	return raw, again, nil
+	sql, _ := out[0].(string)
+	raw, _ := out[1].(string)
+	return sql, raw, nil
 }
 
 func stripLocations(n any) any {
@@ -555,8 +644,22 @@ func stripLocations(n any) any {
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, x := range v {
-			if k != "query_location" && k != "query_location_length" {
-				out[k] = stripLocations(x)
+			if k == "query_location" || k == "query_location_length" {
+				continue
+			}
+			out[k] = stripLocations(x)
+			if k == "replace_list" && v["type"] == "STAR" {
+				// DuckDB serializes these named replacements from a map.
+				entries, _ := out[k].([]any)
+				byName := map[string]any{}
+				for _, entry := range entries {
+					pair, _ := entry.(map[string]any)
+					name, _ := pair["key"].(string)
+					byName[name] = pair["value"]
+				}
+				if len(byName) == len(entries) {
+					out[k] = byName
+				}
 			}
 		}
 		return out
@@ -579,7 +682,7 @@ func decodeJSON(s string) (any, error) {
 }
 
 func serializeSQL(ctx context.Context, c *duckdb.Conn, query string) (string, error) {
-	s, err := scalarString(ctx, c, "SELECT json_serialize_sql($1::VARCHAR)::VARCHAR", query)
+	s, err := scalarString(ctx, c, "SELECT system.main.json_serialize_sql($1::VARCHAR)::VARCHAR", query)
 	if err != nil {
 		return "", err
 	}
@@ -597,18 +700,24 @@ func serializeSQL(ctx context.Context, c *duckdb.Conn, query string) (string, er
 }
 
 func deserializeSQL(ctx context.Context, c *duckdb.Conn, doc string) (string, error) {
-	return scalarString(ctx, c, "SELECT json_deserialize_sql($1::JSON)", doc)
+	return scalarString(ctx, c, "SELECT system.main.json_deserialize_sql($1::JSON)", doc)
 }
 
 // lookupLocalView returns the CREATE VIEW SQL for a non-internal local DuckDB
-// view, or ("", false, nil) if no such view exists.
-func lookupLocalView(ctx context.Context, c *duckdb.Conn, db, schema, name string) (string, bool, error) {
-	ds, err := c.Prepare(`SELECT sql FROM duckdb_views()
+// view, or ("", false, nil) if no such view exists. Keep database_name as
+// a direct equality against the catalog's actual spelling. DuckDB 2.0.1's
+// SystemCatalogScanner applies it before scanning schemas in other catalogs, so
+// this does not touch a lake and needs no turn in acquireMetadata: a protected
+// query must not wait for a listing of the lakes.
+const localViewSQL = `SELECT sql FROM system.main.duckdb_views()
 		WHERE NOT internal
-		  AND lower(database_name) = lower($1)
-		  AND lower(schema_name) = lower($2)
-		  AND lower(view_name) = lower($3)
-		LIMIT 1`)
+		  AND database_name = $1
+		  AND system.main.translate(schema_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = $2
+		  AND system.main.translate(view_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = $3
+		LIMIT 1`
+
+func (e *Engine) lookupLocalView(ctx context.Context, c *duckdb.Conn, db, schema, name string) (string, bool, error) {
+	ds, err := prepareSingle(ctx, c, localViewSQL)
 	if err != nil {
 		return "", false, err
 	}
@@ -715,14 +824,6 @@ func mergeColumnAliases(viewAliases []string, outer any) []any {
 		out[i] = a
 	}
 	return out
-}
-
-func totalRefCount(refs map[string]int) int {
-	total := 0
-	for _, n := range refs {
-		total += n
-	}
-	return total
 }
 
 func scalarString(ctx context.Context, c *duckdb.Conn, query string, args ...any) (string, error) {

@@ -382,6 +382,60 @@ func TestMCPDelegatedExecution(t *testing.T) {
 	}
 }
 
+func TestRunStdioRefusesRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("redirect reached the destination")
+	}))
+	defer target.Close()
+	const message = "HTTP 307: server URL redirects"
+	for _, tc := range []struct {
+		name, request, redirectPath string
+	}{
+		{"tool call", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"curral_schema"}}`, "/v1/schema"},
+		{"discovery", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, "/v1/capabilities"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tc.redirectPath {
+					w.Header().Set("Location", target.URL)
+					w.WriteHeader(http.StatusTemporaryRedirect)
+					io.WriteString(w, "redirect response body")
+					return
+				}
+				io.WriteString(w, "{}")
+			}))
+			defer source.Close()
+			var out bytes.Buffer
+			err := mcp.RunStdio(context.Background(), strings.NewReader(tc.request), &out, mcp.ClientConfig{
+				URL: source.URL, Token: "test-token", Insecure: true, Timeout: 5 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var resp rpcEnvelope
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), "redirect response body") {
+				t.Fatalf("unexpected redirect body in %s", &out)
+			}
+			if tc.redirectPath == "/v1/capabilities" {
+				if resp.Error == nil || !strings.Contains(resp.Error.Message, message) || len(resp.Result) != 0 {
+					t.Fatalf("expected a redirect request error, got %s", &out)
+				}
+				return
+			}
+			var result toolCallResult
+			if err := json.Unmarshal(resp.Result, &result); err != nil {
+				t.Fatal(err)
+			}
+			if !result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, message) {
+				t.Fatalf("expected a redirect tool error, got %s", &out)
+			}
+		})
+	}
+}
+
 func TestRunStdioEndToEnd(t *testing.T) {
 	env := newTestEnv(t, true)
 	ts := httptest.NewServer(env.srv.Handler())

@@ -8,13 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	_ "github.com/duckdb/duckdb-go/v2"
+	duckdb "github.com/duckdb/duckdb-go/v2"
 
 	"github.com/lucasapassos/curral/internal/config"
 )
@@ -266,6 +267,24 @@ func TestHardening(t *testing.T) {
 	}
 }
 
+func TestQueryRejectsNULBeforeAuthorization(t *testing.T) {
+	e := newEngine(t, Options{})
+	for _, req := range []Request{
+		{SQL: "SELECT 'a\x00b'"},
+		{SQL: "SELECT 1", User: "a\x00b"},
+		{SQL: "SELECT 1", Roles: []string{"a\x00b"}},
+		{SQL: "SELECT 1", IdentityJSON: "a\x00b"},
+	} {
+		_, _, err := run(e, req, func(context.Context, Inspection) error {
+			t.Fatal("authorization called")
+			return nil
+		})
+		if !isQueryErr(err) || !strings.Contains(err.Error(), "NUL byte") {
+			t.Fatalf("error=%v", err)
+		}
+	}
+}
+
 func TestSessionIsolation(t *testing.T) {
 	e := newEngine(t, Options{MaxConcurrency: 1})
 	if _, _, err := run(e, Request{SQL: "CREATE TEMP TABLE leak AS SELECT 42 AS v"}, nil); err != nil {
@@ -279,6 +298,24 @@ func TestSessionIsolation(t *testing.T) {
 	}
 	if _, _, err := run(e, Request{SQL: "SELECT count(*) FROM orders"}, nil); err != nil {
 		t.Fatalf("USE leaked between requests: %v", err)
+	}
+}
+
+func TestExplainSchemaGeneration(t *testing.T) {
+	e := newEngine(t, Options{})
+	const create = "CREATE TABLE explain_fresh(x INT)"
+	gen := e.SchemaGen()
+	if _, _, err := run(e, Request{SQL: "EXPLAIN " + create}, allowAll); err != nil {
+		t.Fatal(err)
+	}
+	if e.SchemaGen() != gen {
+		t.Fatal("plain EXPLAIN invalidated the schema")
+	}
+	if _, _, err := run(e, Request{SQL: "EXPLAIN ANALYZE " + create}, allowAll); err != nil {
+		t.Fatal(err)
+	}
+	if e.SchemaGen() == gen {
+		t.Fatal("committed CREATE did not invalidate the schema")
 	}
 }
 
@@ -511,6 +548,22 @@ func TestCatalogListingsRefused(t *testing.T) {
 	}
 }
 
+func TestDirectDynamicSQLRefused(t *testing.T) {
+	e := newEngine(t, Options{})
+	for _, q := range []string{
+		"FROM query('SELECT 42')",
+		`FROM "QuErY_TaBlE" /* table */ ('orders')`,
+	} {
+		_, _, err := run(e, Request{SQL: q}, allowAll)
+		if !errors.Is(err, ErrForbidden) {
+			t.Errorf("%s: err=%v", q, err)
+		}
+	}
+	if _, _, err := run(e, Request{SQL: `SELECT 'query(' AS "query"`}, allowAll); err != nil {
+		t.Errorf("ordinary string or alias: %v", err)
+	}
+}
+
 // A view or table macro wrapping DESCRIBE describes a table nobody named in
 // the statement: the plan shows a bind-time result the statement does not
 // account for, so it is unresolved.
@@ -579,5 +632,48 @@ func TestPublicErrorAnyError(t *testing.T) {
 		if !strings.HasPrefix(got, want) || strings.Contains(got, "secret_type") || strings.Contains(got, "cpf") {
 			t.Errorf("%q -> %q", in, got)
 		}
+	}
+}
+
+func TestUnverifiedCopyExportRefused(t *testing.T) {
+	e := newEngine(t, Options{ExternalAccess: true})
+	path := filepath.Join(t.TempDir(), "export.csv")
+	for _, q := range []string{
+		"COPY (SELECT 1) TO " + quoteString(path),
+		"COPY big_orders TO " + quoteString(path),
+	} {
+		_, _, err := run(e, Request{SQL: q}, func(context.Context, Inspection) error { return nil })
+		if !errors.Is(err, ErrForbidden) {
+			t.Errorf("%s: got %v, want ErrForbidden", q, err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("unexpected export side effect: %v", err)
+		}
+	}
+}
+
+func TestCanceledInspectionPrepare(t *testing.T) {
+	e := newEngine(t, Options{})
+	conn, err := e.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	err = conn.Raw(func(driverConn any) error {
+		c := driverConn.(*duckdb.Conn)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, _, _, err := planSources(ctx, c, "invalid sql", nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("planning prepared SQL after cancellation: %v", err)
+		}
+		stmt, err := prepareSingle(t.Context(), c, "SELECT 1")
+		if err != nil {
+			return err
+		}
+		return stmt.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

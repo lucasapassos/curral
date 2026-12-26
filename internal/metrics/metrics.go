@@ -92,7 +92,7 @@ func New(src Sources) *Metrics {
 			Name: "curral_auth_lockouts_total", Help: "Lockouts started after repeated authentication failures, by scope (ip, user).",
 		}, []string{"scope"}),
 		blocked: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "curral_auth_blocked_total", Help: "Requests refused (429) because their client or user is locked out, by scope.",
+			Name: "curral_auth_blocked_total", Help: "Authentication requests refused (429) due to a lockout or a full queue, by scope (ip, user, queue).",
 		}, []string{"scope"}),
 		rewritten: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "curral_queries_rewritten_total", Help: "Queries executed with row filters and/or column masks applied.",

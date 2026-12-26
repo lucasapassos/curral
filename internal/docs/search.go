@@ -1,6 +1,7 @@
 package docs
 
 import (
+	"context"
 	"math"
 	"slices"
 	"strings"
@@ -69,17 +70,31 @@ type Hit struct {
 // score higher, so a small filtered set comes back whole; ties keep the
 // most recently updated first.
 func (s *Store) Search(q string, f Filter, k int) []Hit {
+	return s.SearchContext(context.Background(), q, f, k)
+}
+
+// SearchContext is Search with cancellation. It ranks a snapshot so scoring
+// and sorting do not hold the store read lock.
+func (s *Store) SearchContext(ctx context.Context, q string, f Filter, k int) []Hit {
+	if k <= 0 || ctx.Err() != nil {
+		return nil
+	}
 	f.Q = ""
 	qt := uniq(Tokenize(q))
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if len(s.ids) == 0 || k <= 0 {
-		return nil
+	snapshot := make([]entry, 0, len(s.ids))
+	for _, e := range s.ids {
+		snapshot = append(snapshot, e)
 	}
+	s.mu.RUnlock()
+
 	var total float64
 	df := make(map[string]int, len(qt))
-	eligible := make([]entry, 0, len(s.ids))
-	for _, e := range s.ids {
+	eligible := snapshot[:0]
+	for _, e := range snapshot {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if !e.doc.Matches(f) {
 			continue
 		}
@@ -101,6 +116,9 @@ func (s *Store) Search(q string, f Filter, k int) []Hit {
 	}
 	hits := make([]Hit, 0, len(eligible))
 	for _, e := range eligible {
+		if ctx.Err() != nil {
+			return nil
+		}
 		var score float64
 		for _, tok := range qt {
 			tf := e.terms.tf[tok]

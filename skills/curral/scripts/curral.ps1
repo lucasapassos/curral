@@ -70,8 +70,8 @@ function Quote-JsonString([string]$s) {
 
 function Quote-JsonParam([string]$v) {
 	if ($v -ceq 'true' -or $v -ceq 'false' -or $v -ceq 'null') { return $v }
-	if ($v.Length -ge 2 -and $v.StartsWith('"') -and $v.EndsWith('"')) { return $v }
-	if ($v -match '^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$') { return $v }
+	if ($v -cmatch '\A"([^"\\\x00-\x1f]|\\(["\\/bfnrt]|u[0-9a-fA-F]{4}))*"\z') { return $v }
+	if ($v -match '\A-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?\z') { return $v }
 	Quote-JsonString $v
 }
 
@@ -81,6 +81,21 @@ function Quote-JsonParam([string]$v) {
 function Quote-Cfg([string]$s) {
 	if ($s -match "[`r`n]") { Die 'line breaks are not allowed in names, headers or credentials' }
 	'"' + $s.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+function Check-ServerUrl([string]$url, [string]$allowHttp) {
+	if ($url -notmatch '\Ahttps?://') { Die 'CURRAL_URL must start with https:// or http://' }
+	if ($url -match '\Ahttp://') {
+		$authority = ($url.Substring(7) -split '[/?#]', 2)[0]
+		$hostAndPort = ($authority -split '@')[-1]
+		$octet = '(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])'
+		$ipv6Loopback = '((0{1,4}:){7}|((0{1,4}:)*0{1,4})?::(0{1,4}:)*)0{0,3}1'
+		if ($hostAndPort -cnotmatch '\A[\x00-\x7f]+\z' -or
+			$hostAndPort -notmatch "\A(localhost\.?|\[$ipv6Loopback\]|127(\.$octet){3})(:[0-9]+)?\z") {
+			if ($allowHttp -cne '1') { Die 'remote HTTP is disabled. Use HTTPS or set CURRAL_ALLOW_HTTP=1.' }
+			Say 'warning: remote HTTP sends credentials in cleartext. Use HTTPS.'
+		}
+	}
 }
 
 function Test-Id([string]$id) { if ($id -cnotmatch '^[a-z0-9]+$') { Die "invalid document id: $id" } }
@@ -101,7 +116,7 @@ function Invoke-Curral([string[]]$opts, [string]$out = '-', [string]$maxrows = '
 	$lines = @('silent', 'show-error', 'write-out = "%{http_code}"',
 		"output = $(Quote-Cfg $body)", "dump-header = $(Quote-Cfg $headers)") + $script:authLines + $opts
 	Write-Utf8 $cfg (($lines -join "`n") + "`n")
-	$status = & $curl -K $cfg
+	$status = & $curl -q --proto '=http,https' --globoff -K $cfg
 	$rc = $LASTEXITCODE
 	if ($rc -ne 0) {
 		# A partial body from a dropped connection is not a valid result.
@@ -115,6 +130,10 @@ function Invoke-Curral([string[]]$opts, [string]$out = '-', [string]$maxrows = '
 		if ($i -gt 0) { $hdr[$line.Substring(0, $i).Trim().ToLowerInvariant()] = $line.Substring($i + 1).Trim() }
 	}
 	$reqid = [string]$hdr['x-request-id']
+	if ([int]$status -ge 300 -and [int]$status -lt 400) {
+		Say "HTTP ${status}: server URL redirects (request $reqid). Set CURRAL_URL to the final server URL."
+		exit 1
+	}
 	if ([int]$status -ge 400) {
 		Say "HTTP $status (request $reqid)"
 		$retry = [string]$hdr['retry-after']
@@ -178,8 +197,32 @@ elseif ($isWin) { Join-Path $env:APPDATA 'curral\credentials' }
 else { Join-Path $HOME '.config/curral/credentials-ps' }
 $loginHint = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$self`" login"
 
+function New-PrivateDirectory([string]$parent) {
+	$path = Join-Path $parent ("curral-" + [guid]::NewGuid().ToString('N'))
+	if ($isWin) { New-Item -ItemType Directory -Path $path | Out-Null }
+	else {
+		& mkdir -m 700 -- $path
+		if ($LASTEXITCODE -ne 0) { Die 'could not create a private temporary directory' }
+	}
+	$path
+}
+
 $envUrl, $envToken, $envUser, $envPassword = $env:CURRAL_URL, $env:CURRAL_TOKEN, $env:CURRAL_USER, $env:CURRAL_PASSWORD
 $ca = $env:CURRAL_CA
+
+function Read-ConnectionConfig {
+	$values = @{}
+	if (Test-Path -LiteralPath $config) {
+		foreach ($line in [IO.File]::ReadAllLines($config)) {
+			$k, $v = $line -split '=', 2
+			if ($null -ne $v) { $values[$k] = $v }
+		}
+	}
+	$values
+}
+
+$f = Read-ConnectionConfig
+$allowHttp = if ($null -ne $env:CURRAL_ALLOW_HTTP) { $env:CURRAL_ALLOW_HTTP } else { $f['CURRAL_ALLOW_HTTP'] }
 
 # login: asks for the connection in the user's terminal (the secret is not
 # echoed) and writes it to $config, encrypted with DPAPI, so it never passes
@@ -189,38 +232,47 @@ if ($cmd -eq 'login') {
 	$newUrl = Read-Host "curral URL$(if ($envUrl) { " [$envUrl]" })"
 	if (-not $newUrl) { $newUrl = $envUrl }
 	if (-not $newUrl) { Die 'a URL is required' }
+	Check-ServerUrl $newUrl $allowHttp
 	$newUser = Read-Host 'User (empty to use an API key or token)'
 	$secret = Read-Host -AsSecureString $(if ($newUser) { "Password for $newUser" } else { 'API key or token' })
 	if ($secret.Length -eq 0) { Die 'nothing typed; the file was not changed' }
 	$lines = @("CURRAL_URL=$newUrl")
+	if ($f['CURRAL_ALLOW_HTTP'] -ceq '1') { $lines += 'CURRAL_ALLOW_HTTP=1' }
 	if ($newUser) { $lines += "CURRAL_USER=$newUser", "CURRAL_PASSWORD_DPAPI=$(ConvertFrom-SecureString $secret)" }
 	else { $lines += "CURRAL_TOKEN_DPAPI=$(ConvertFrom-SecureString $secret)" }
-	New-Item -ItemType Directory -Force -Path (Split-Path $config) | Out-Null
-	Write-Utf8 "$config.tmp" (($lines -join "`n") + "`n")
-	if (-not $isWin) { chmod 600 "$config.tmp" }
-	Move-Item -Force -LiteralPath "$config.tmp" -Destination $config
+	$parent = Split-Path $config
+	New-Item -ItemType Directory -Force -Path $parent | Out-Null
+	$staging = New-PrivateDirectory $parent
+	try {
+		$pending = Join-Path $staging 'credentials'
+		Write-Utf8 $pending (($lines -join "`n") + "`n")
+		if (-not $isWin) {
+			& chmod 600 -- $pending
+			if ($LASTEXITCODE -ne 0) { Die 'could not secure the credentials file' }
+		}
+		Move-Item -Force -LiteralPath $pending -Destination $config
+	} finally {
+		Remove-Item -Recurse -Force -LiteralPath $staging
+	}
 	Say "saved to $config"
 	if ($envToken -or $envUser) { Say 'warning: CURRAL_TOKEN/CURRAL_USER in this environment take precedence over the file' }
 	# Check what was just saved, not the environment.
 	$envUrl, $envToken, $envUser, $envPassword = '', '', '', ''
+	$f = Read-ConnectionConfig
 	$cmd = 'capabilities'
 }
 
 # Fill what the environment does not set from $config.
 $url, $token, $user, $password, $from = $envUrl, $envToken, $envUser, $envPassword, 'environment'
-if (Test-Path -LiteralPath $config) {
-	$f = @{}
-	foreach ($line in [IO.File]::ReadAllLines($config)) {
-		$k, $v = $line -split '=', 2
-		if ($null -ne $v) { $f[$k] = $v }
-	}
+if (-not $url) { $url = $f['CURRAL_URL'] }
+if ($url) { Check-ServerUrl $url $allowHttp }
+if ($f.Count) {
 	# DPAPI: only the Windows user who ran login on this machine can decrypt.
 	function Unprotect([string]$v) {
 		if (-not $v) { return '' }
 		try { [Net.NetworkCredential]::new('', (ConvertTo-SecureString $v)).Password }
 		catch { Say "cannot decrypt the secret in $config (saved by another user or machine)"; Say "the user must run, in their own terminal: $loginHint"; exit 5 }
 	}
-	if (-not $url) { $url = $f['CURRAL_URL'] }
 	if (-not $ca) { $ca = $f['CURRAL_CA'] }
 	if (-not $token -and -not $user) {
 		$token = Unprotect $f['CURRAL_TOKEN_DPAPI']
@@ -252,8 +304,7 @@ if ($ca) {
 	$authLines += "cacert = $(Quote-Cfg (Resolve-Local $ca))"
 }
 
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ("curral-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmp | Out-Null
+$tmp = New-PrivateDirectory ([IO.Path]::GetTempPath())
 $savedEncoding = [Console]::OutputEncoding
 try {
 	# Without a console (some hosts) the encoding cannot change; output stays in the OEM code page.

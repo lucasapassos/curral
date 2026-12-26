@@ -72,3 +72,42 @@ func TestASTSources(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogScanAttributionRequiresEverySource(t *testing.T) {
+	e := newEngine(t, Options{})
+	if _, err := e.db.Exec("CREATE VIEW memory.main.v AS SELECT * FROM sales.main.orders"); err != nil {
+		t.Fatal(err)
+	}
+	// Use local storage for the fixture. The anonymous plan leaf and
+	// catalog type are supplied directly to exercise attribution offline.
+	for i := range e.databases {
+		if e.databases[i].Name == "sales" {
+			e.databases[i].Type = "iceberg"
+		}
+	}
+	e.scanFuncs["iceberg_scan"] = true
+	ctx := context.Background()
+	c, err := e.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for sql, hidden := range map[string]int{
+		"SELECT * FROM sales.main.orders":                                         0,
+		"WITH u AS (SELECT * FROM sales.main.orders) SELECT * FROM memory.main.v": 1,
+		"SELECT * FROM (DESCRIBE sales.main.orders), memory.main.v":               1,
+		"SELECT * FROM memory.main.v, pg_am":                                      1,
+		"WITH RECURSIVE r(a) USING KEY (a) AS (SELECT 1 UNION SELECT k.a FROM r, recurring.r AS k WHERE false) SELECT v.* FROM memory.main.v v, r": 1,
+	} {
+		insp := Inspection{Resolved: true, Functions: []string{"iceberg_scan"}}
+		if err := c.Raw(func(dc any) error {
+			e.resolveCatalogScans(ctx, dc.(*duckdb.Conn), duckdb.STATEMENT_TYPE_SELECT, sql, "sales", &insp)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if insp.HiddenRemoteScans != hidden || insp.Resolved != (hidden == 0) {
+			t.Errorf("%s: got hidden=%d, resolved=%v", sql, insp.HiddenRemoteScans, insp.Resolved)
+		}
+	}
+}

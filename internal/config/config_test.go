@@ -222,7 +222,7 @@ providers:
 	}
 	if ps[0].Issuer != "https://accounts.google.com" || ps[0].Audience != "client-1" ||
 		ps[0].UserClaim != "email" || ps[0].RolesClaim != "groups" || ps[0].RolePrefix != "corp:" ||
-		ps[0].Skew != 45*time.Second || !ps[0].RequireEmailVerified ||
+		ps[0].Skew != 45*time.Second || ps[0].RequireEmailVerified == nil || !ps[0].EmailVerificationRequired() ||
 		len(ps[0].HostedDomains) != 1 || ps[0].HostedDomains[0] != "example.com" {
 		t.Fatalf("unexpected provider[0]: %+v", ps[0])
 	}
@@ -245,5 +245,32 @@ providers:
 	}
 	if _, err := LoadOIDCProviders(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
 		t.Error("missing file: expected error")
+	}
+}
+
+func TestOIDCProviderEmailVerificationDefault(t *testing.T) {
+	ps, err := LoadOIDCProviders(writeFile(t, `providers:
+  - {issuer: "https://default-email.example", audience: curral, user_claim: email}
+  - {issuer: "https://disabled.example", audience: curral, user_claim: email, require_email_verified: false}
+  - {issuer: "https://default-sub.example", audience: curral}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps[0].RequireEmailVerified != nil || !ps[0].EmailVerificationRequired() {
+		t.Fatal("omitted setting must require verification for email")
+	}
+	if ps[1].RequireEmailVerified == nil || ps[1].EmailVerificationRequired() {
+		t.Fatal("explicit false must disable verification")
+	}
+	if ps[2].RequireEmailVerified != nil || ps[2].EmailVerificationRequired() {
+		t.Fatal("omitted setting must allow tokens with default subject claims")
+	}
+}
+
+func TestIdentityClaimCaseFolding(t *testing.T) {
+	id := Identity{Match: "mike"}
+	if !id.MatchesClaim("MIKE") || id.MatchesClaim("miKe") || id.MatchesClaim("mİke") {
+		t.Fatal("claim matching folded letters across the ASCII boundary")
 	}
 }

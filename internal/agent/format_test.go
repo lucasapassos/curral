@@ -107,6 +107,20 @@ func TestFormatSplitsWithoutBreakingCode(t *testing.T) {
 	}
 }
 
+func TestFormatBoundsRenderedTableBytes(t *testing.T) {
+	// Escaping the table's ampersands expands the answer past the output
+	// budget even though the Markdown fits in the source budget.
+	row := "|" + strings.Repeat("&&&&|", 1000) + "\n"
+	md := row + "|---|\n" + strings.Repeat(row, 10)
+	if len(md) >= maxAnswerBytes {
+		t.Fatal("fixture exceeds the Markdown limit")
+	}
+	parts := Format(md, htmlMarkup(4000))
+	if got := strings.Join(parts, ""); len(got) > maxAnswerBytes || !strings.HasSuffix(got, answerTooLong) {
+		t.Fatalf("formatted answer has %d bytes and ends with %q", len(got), got[len(got)-50:])
+	}
+}
+
 func TestFormatDefaults(t *testing.T) {
 	out := Format("**hi**", agentapi.Markup{})
 	if len(out) != 1 || out[0] != "hi" {

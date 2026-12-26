@@ -4,6 +4,7 @@ package policy
 import (
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/loader"
 	"github.com/open-policy-agent/opa/v1/rego"
 
 	"github.com/lucasapassos/curral/internal/config"
@@ -29,7 +31,17 @@ type Policy struct {
 	// SHA256 identifies the policy and data files loaded, so audit records
 	// show which version of the rules made each decision.
 	SHA256 string
+	// DefaultDocs is set when document writes follow the built-in rules
+	// because the policy files do not define DefaultDocsQuery.
+	DefaultDocs bool
 }
+
+// DefaultDocsQuery is the decision on document writes. Unlike any other name,
+// it falls back to built-in rules when the policy files do not define it.
+const DefaultDocsQuery = "data.curral.docs_allow"
+
+//go:embed docs_default.rego
+var defaultDocsModule string
 
 // Load compiles the given .rego files (and optional JSON/YAML data files,
 // loaded under data.*) once. query is the decision, e.g. data.curral.allow;
@@ -92,6 +104,17 @@ func LoadQueries(ctx context.Context, files []string, q Queries) (*Policy, error
 	}
 	if q.Docs != "" {
 		dq, err := prepare(q.Docs)
+		if err == nil && q.Docs == DefaultDocsQuery {
+			var defined bool
+			if defined, err = definesDocs(files); err == nil && !defined {
+				p.DefaultDocs = true
+				dq, err = rego.New(
+					rego.Query("data.curral_default_docs.allow"),
+					rego.Module("docs_default.rego", defaultDocsModule),
+					rego.StrictBuiltinErrors(true),
+				).PrepareForEval(ctx)
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("policy docs: %w", err)
 		}
@@ -101,6 +124,26 @@ func LoadQueries(ctx context.Context, files []string, q Queries) (*Policy, error
 		return nil, fmt.Errorf("policy: %w", err)
 	}
 	return p, nil
+}
+
+// definesDocs reports whether the policy or data files say anything about
+// DefaultDocsQuery. An undefined result is not enough to tell: rules that do
+// not match a request are undefined too, and that means deny.
+func definesDocs(files []string) (bool, error) {
+	loaded, err := loader.NewFileLoader().All(files)
+	if err != nil {
+		return false, err
+	}
+	compiler, err := loaded.Compiler()
+	if err != nil {
+		return false, err
+	}
+	if len(compiler.GetRules(ast.MustParseRef(DefaultDocsQuery))) > 0 {
+		return true, nil
+	}
+	data, _ := loaded.Documents["curral"].(map[string]any)
+	_, ok := data["docs_allow"]
+	return ok, nil
 }
 
 // Limits narrow what an allowed request may use. Zero means no limit.
@@ -304,7 +347,8 @@ func (p *Policy) Allow(ctx context.Context, input map[string]any) (bool, error) 
 }
 
 // AllowDocs decides whether a semantic document may be created, updated or
-// deleted. Without a docs query every write is denied.
+// deleted. Without a docs query every write is denied; see DefaultDocsQuery for
+// a policy that has no rule for it.
 func (p *Policy) AllowDocs(ctx context.Context, input map[string]any) (bool, error) {
 	if p.docs == nil {
 		return false, nil

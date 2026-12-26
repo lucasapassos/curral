@@ -11,6 +11,23 @@ import (
 
 func encode(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
 
+func TestDelegationDomainMappingRequiresMailbox(t *testing.T) {
+	a := New(&config.Users{Identities: []config.Identity{
+		{Match: "*@example.com", Roles: []string{"analyst"}},
+		{Match: "portal:user:ana@example.com", Roles: []string{"portal"}},
+	}}, 0)
+	actor := &Principal{Name: "portal", Method: MethodAPIKey, Delegation: true}
+	for subject, want := range map[string]string{
+		"ana@example.com":             "analyst",
+		"portal:user:ana@example.com": "portal",
+	} {
+		p, err := a.Delegate(actor, &ExecutionContext{Subject: subject})
+		if err != nil || strings.Join(p.Roles, ",") != want {
+			t.Errorf("subject %q: principal %+v, err %v, want role %q", subject, p, err, want)
+		}
+	}
+}
+
 func TestDecodeExecutionContext(t *testing.T) {
 	deep := `{"subject":"s","a":` + strings.Repeat(`{"a":`, 9) + `1` + strings.Repeat(`}`, 9) + `}`
 	for raw, ok := range map[string]bool{

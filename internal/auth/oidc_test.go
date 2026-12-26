@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,11 +15,98 @@ import (
 	"github.com/lestrrat-go/jwx/v3/jwa"
 	"github.com/lestrrat-go/jwx/v3/jwk"
 	"github.com/lestrrat-go/jwx/v3/jwt"
+
+	"github.com/lucasapassos/curral/internal/config"
 )
 
 type fakeIdP struct {
 	srv *httptest.Server
 	key jwk.Key // private signing key
+}
+
+func TestOIDCIdentityIssuerScope(t *testing.T) {
+	first, second := newIdP(t), newIdP(t)
+	cfg := OIDCConfig{Issuer: first.srv.URL, Audience: "curral", UserClaim: "email"}
+	multi, err := NewMultiOIDC(t.Context(), []OIDCConfig{
+		cfg, {Issuer: second.srv.URL, Audience: "curral", UserClaim: "sub"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	single, err := NewMultiOIDC(t.Context(), []OIDCConfig{cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(&config.Users{Identities: []config.Identity{
+		{Match: "ana@example.com", Roles: []string{"legacy"}},
+		{Match: "ana@example.com", Issuer: first.srv.URL, Roles: []string{"analyst"}},
+		{Match: "*@example.com", Issuer: first.srv.URL, Roles: []string{"domain"}},
+		{Match: "*@example.com", Issuer: second.srv.URL, Roles: []string{"pipeline-domain"}},
+	}}, 0)
+	for _, tc := range []struct {
+		idp      *fakeIdP
+		auth     TokenAuthenticator
+		verified bool
+		want     string
+	}{
+		{first, multi, false, "analyst"},
+		{first, multi, true, "analyst,domain"},
+		{second, multi, true, ""},
+		{first, single, false, "legacy,analyst,domain"},
+	} {
+		raw := tc.idp.token(t, tc.idp.key, func(tk jwt.Token) {
+			tk.Set(jwt.SubjectKey, "ana@example.com")
+			tk.Set("email_verified", tc.verified)
+		})
+		p, err := tc.auth.Authenticate(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Issuer != tc.idp.srv.URL {
+			t.Fatalf("verified issuer = %q, want %q", p.Issuer, tc.idp.srv.URL)
+		}
+		if got := strings.Join(a.MapIdentity(p).Roles, ","); got != tc.want {
+			t.Errorf("issuer %s mapped roles %q, want %q", p.Issuer, got, tc.want)
+		}
+	}
+	delegated, err := a.Delegate(&Principal{Method: MethodAPIKey, Delegation: true}, &ExecutionContext{Subject: "ana@example.com"})
+	if err != nil || strings.Join(delegated.Roles, ",") != "legacy" {
+		t.Fatalf("delegated identity: %+v, %v", delegated, err)
+	}
+}
+
+func TestOIDCJWTSizeLimit(t *testing.T) {
+	first, second := newIdP(t), newIdP(t)
+	cfg := OIDCConfig{Issuer: first.srv.URL, Audience: "curral"}
+	single, err := NewOIDC(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	multi, err := NewMultiOIDC(t.Context(), []OIDCConfig{
+		cfg, {Issuer: second.srv.URL, Audience: "curral"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const maxTokenBytes = 16 * 1024
+	large := first.token(t, first.key, func(tk jwt.Token) { tk.Set("extra", strings.Repeat("x", maxTokenBytes)) })
+	tooLarge := strings.Repeat("x", maxTokenBytes+1)
+	for name, verifier := range map[string]TokenAuthenticator{"single": single, "multi": multi} {
+		t.Run(name, func(t *testing.T) {
+			for _, token := range []string{large, tooLarge} {
+				_, err := LimitJWTSize(verifier, maxTokenBytes).Authenticate(token)
+				want := fmt.Sprintf("oidc: JWT size %d bytes exceeds limit of %d bytes", len(token), maxTokenBytes)
+				if err == nil || err.Error() != want {
+					t.Errorf("expected size rejection before parsing, got %v", err)
+				}
+			}
+			for _, limit := range []int{len(large), 0} {
+				if _, err := LimitJWTSize(verifier, limit).Authenticate(large); err != nil {
+					t.Errorf("valid token rejected with limit %d: %v", limit, err)
+				}
+			}
+		})
+	}
 }
 
 func newIdP(t *testing.T) *fakeIdP {
@@ -85,6 +173,7 @@ func TestOIDC(t *testing.T) {
 		"wrong audience": idp.token(t, idp.key, func(tk jwt.Token) { tk.Set(jwt.AudienceKey, []string{"other"}) }),
 		"wrong issuer":   idp.token(t, idp.key, func(tk jwt.Token) { tk.Set(jwt.IssuerKey, "https://evil") }),
 		"expired":        idp.token(t, idp.key, func(tk jwt.Token) { tk.Set(jwt.ExpirationKey, time.Now().Add(-time.Hour)) }),
+		"no expiration":  idp.token(t, idp.key, func(tk jwt.Token) { tk.Remove(jwt.ExpirationKey) }),
 		"not yet valid":  idp.token(t, idp.key, func(tk jwt.Token) { tk.Set(jwt.NotBeforeKey, time.Now().Add(time.Hour)) }),
 		"foreign key":    idp.token(t, otherKey, nil),
 		"no user claim":  idp.token(t, idp.key, func(tk jwt.Token) { tk.Remove("email") }),
@@ -145,6 +234,10 @@ func TestOIDCEmailVerifiedAndHostedDomain(t *testing.T) {
 	for name, tk := range bad {
 		if _, err := o.Authenticate(tk); err == nil {
 			t.Errorf("%s: accepted", name)
+		} else if name == "no verified" || name == "not verified" {
+			if !strings.Contains(err.Error(), idp.srv.URL) || !strings.Contains(err.Error(), "require_email_verified") {
+				t.Errorf("%s: rejection lacks issuer or setting: %v", name, err)
+			}
 		}
 	}
 }

@@ -17,9 +17,29 @@ import (
 )
 
 // TokenAuthenticator validates bearer JWTs and maps them to principals.
-// Both *OIDC and *MultiOIDC implement it.
 type TokenAuthenticator interface {
 	Authenticate(token string) (*Principal, error)
+}
+
+type jwtSizeLimit struct {
+	next TokenAuthenticator
+	max  int
+}
+
+// LimitJWTSize rejects oversized credentials before verification or issuer
+// routing. A zero limit disables the check.
+func LimitJWTSize(next TokenAuthenticator, max int) TokenAuthenticator {
+	if next == nil || max == 0 {
+		return next
+	}
+	return jwtSizeLimit{next: next, max: max}
+}
+
+func (l jwtSizeLimit) Authenticate(token string) (*Principal, error) {
+	if len(token) > l.max {
+		return nil, fmt.Errorf("oidc: JWT size %d bytes exceeds limit of %d bytes", len(token), l.max)
+	}
+	return l.next.Authenticate(token)
 }
 
 // OIDCConfig configures bearer JWT validation against an OIDC provider.
@@ -119,6 +139,7 @@ func (o *OIDC) Authenticate(token string) (*Principal, error) {
 		jwt.WithValidate(true),
 		jwt.WithIssuer(o.cfg.Issuer),
 		jwt.WithAudience(o.cfg.Audience),
+		jwt.WithRequiredClaim(jwt.ExpirationKey),
 		jwt.WithAcceptableSkew(o.cfg.Skew),
 	)
 	if err != nil {
@@ -128,18 +149,19 @@ func (o *OIDC) Authenticate(token string) (*Principal, error) {
 	if err != nil {
 		return nil, err
 	}
-	if o.cfg.RequireEmailVerified {
-		switch v := claims["email_verified"].(type) {
-		case bool:
-			if !v {
-				return nil, errors.New("email not verified")
-			}
-		case string: // some providers send "true"
-			if v != "true" {
-				return nil, errors.New("email not verified")
-			}
+	verified := false
+	switch v := claims["email_verified"].(type) {
+	case bool:
+		verified = v
+	case string: // some providers send "true"
+		verified = v == "true"
+	}
+	if o.cfg.RequireEmailVerified && !verified {
+		switch claims["email_verified"].(type) {
+		case bool, string:
+			return nil, fmt.Errorf("oidc issuer %q: require_email_verified is enabled, but email_verified is not true", o.cfg.Issuer)
 		default:
-			return nil, errors.New("token has no email_verified claim")
+			return nil, fmt.Errorf("oidc issuer %q: require_email_verified is enabled, but the token has no usable email_verified claim", o.cfg.Issuer)
 		}
 	}
 	if len(o.cfg.HostedDomains) > 0 {
@@ -152,7 +174,8 @@ func (o *OIDC) Authenticate(token string) (*Principal, error) {
 	if name == "" {
 		return nil, fmt.Errorf("token has no %q claim", o.cfg.UserClaim)
 	}
-	p := &Principal{Name: name, Method: MethodJWT, Roles: []string{}}
+	p := &Principal{Name: name, Method: MethodJWT, Issuer: o.cfg.Issuer, Roles: []string{},
+		verifiedEmail: o.cfg.UserClaim == "email" && verified}
 	if o.cfg.RolesClaim != "" {
 		switch v := lookup(claims, o.cfg.RolesClaim).(type) {
 		case string:

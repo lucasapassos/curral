@@ -15,24 +15,39 @@ type Catalog struct {
 	schemas map[string][]string // the schemas a name fits, likewise
 }
 
-// NewCatalog indexes the qualified names (database.schema.table) of every
-// table in the catalog, and the schemas they are in.
+// NewCatalog indexes qualified table names and their schemas.
 func NewCatalog(tables []string) *Catalog {
+	return NewCatalogWithSchemas(tables, tableSchemas(tables))
+}
+
+// NewCatalogWithSchemas indexes table and schema names separately. Callers
+// with catalog metadata pass the schema names directly, so a dot in a
+// table name does not become part of its schema.
+func NewCatalogWithSchemas(tables, schemas []string) *Catalog {
 	c := &Catalog{tables: map[string][]string{}, schemas: map[string][]string{}}
-	seenTables, seenSchemas := map[string]bool{}, map[string]bool{}
-	for _, t := range tables {
-		if k := strings.ToLower(t); !seenTables[k] {
-			seenTables[k] = true
-			indexAs(c.tables, t)
-		}
-		if sc := schemaOf(t); sc != "" {
-			if k := strings.ToLower(sc); !seenSchemas[k] {
-				seenSchemas[k] = true
-				indexAs(c.schemas, sc)
+	for _, names := range []struct {
+		index  map[string][]string
+		values []string
+	}{{c.tables, tables}, {c.schemas, schemas}} {
+		seen := map[string]bool{}
+		for _, name := range names.values {
+			if key := strings.ToLower(name); !seen[key] {
+				seen[key] = true
+				indexAs(names.index, name)
 			}
 		}
 	}
 	return c
+}
+
+func tableSchemas(tables []string) []string {
+	var schemas []string
+	for _, table := range tables {
+		if i := strings.LastIndex(table, "."); i > 0 {
+			schemas = append(schemas, table[:i])
+		}
+	}
+	return schemas
 }
 
 // indexAs records name under each of its suffixes, lowercase, keeping the
@@ -52,15 +67,6 @@ func suffixes(name string) []string {
 		out[i] = strings.Join(parts[i:], ".")
 	}
 	return out
-}
-
-// schemaOf is the schema part of a qualified table name, empty when the
-// name has none.
-func schemaOf(table string) string {
-	if i := strings.LastIndex(table, "."); i > 0 {
-		return table[:i]
-	}
-	return ""
 }
 
 // resolve names the one object name fits, or says why it fits none. The

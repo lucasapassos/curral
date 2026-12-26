@@ -14,12 +14,16 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lucasapassos/curral/internal/docs"
 )
 
 // DefaultURL is TypeSafe's System One endpoint.
 const DefaultURL = "https://api.typesafe.ai/v1/systemone"
+
+// DefaultMaxDocumentBytes is the maximum encoded document sent per request.
+const DefaultMaxDocumentBytes = 16 << 10
 
 // Defaults for using judgments, checked against testdata/eval.json (see
 // eval_test.go): a document matches at DefaultThreshold or above; when none
@@ -45,12 +49,16 @@ type Judge interface {
 
 // Jev calls the TypeSafe API. Zero fields take the defaults below.
 type Jev struct {
-	Key         string
-	URL         string        // DefaultURL
-	Model       string        // jev-latest
-	Concurrency int           // requests in flight: 8
-	Timeout     time.Duration // for the whole batch: 5s
-	Client      *http.Client  // http.DefaultClient
+	Key              string
+	URL              string        // DefaultURL
+	Model            string        // jev-latest
+	Concurrency      int           // requests in flight across batches: 8
+	Timeout          time.Duration // for the whole batch: 5s
+	Client           *http.Client  // http.DefaultClient
+	MaxDocumentBytes int           // encoded document bytes, zero disables the total cap
+
+	init sync.Once
+	sem  chan struct{}
 }
 
 // Limits on what is sent per document: enough to judge, bounded in tokens.
@@ -60,23 +68,26 @@ const (
 )
 
 func (j *Jev) Judge(ctx context.Context, question string, ds []docs.Doc) []Judgment {
-	timeout, conc := j.Timeout, j.Concurrency
+	timeout := j.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	if conc <= 0 {
-		conc = 8
-	}
+	j.init.Do(func() {
+		conc := j.Concurrency
+		if conc <= 0 {
+			conc = 8
+		}
+		j.sem = make(chan struct{}, conc)
+	})
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	out := make([]Judgment, len(ds))
-	sem := make(chan struct{}, conc)
 	var wg sync.WaitGroup
 	for i, d := range ds {
 		wg.Go(func() {
 			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
+			case j.sem <- struct{}{}:
+				defer func() { <-j.sem }()
 			case <-ctx.Done():
 				out[i].Err = ctx.Err()
 				return
@@ -110,32 +121,100 @@ type sqlView struct {
 }
 
 type docView struct {
-	Title       string    `json:"title"`
+	Title       string    `json:"title,omitempty"`
 	Description string    `json:"description,omitempty"`
 	UsedFor     []string  `json:"used_for,omitempty"`
 	Schemas     []string  `json:"schemas,omitempty"`
 	Tables      []string  `json:"tables,omitempty"`
-	Body        string    `json:"body"`
+	Body        string    `json:"body,omitempty"`
 	SQLs        []sqlView `json:"sqls,omitempty"`
 }
 
-func view(d docs.Doc) docView {
+// view spends the text budget in field order. A negative budget leaves the
+// total unbounded while retaining the existing body and SQL excerpt lengths.
+func view(d docs.Doc, budget int) docView {
+	take := func(s string) string {
+		if budget < 0 {
+			return s
+		}
+		if len(s) <= budget {
+			budget -= len(s)
+			return s
+		}
+		end := budget
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		budget = 0
+		return s[:end]
+	}
+	takeList := func(names []string) []string {
+		var out []string
+		for _, name := range names {
+			if budget == 0 {
+				break
+			}
+			if text := take(name); text != "" {
+				out = append(out, text)
+			}
+		}
+		return out
+	}
 	v := docView{
-		Title: d.Header.Title, Description: d.Header.Description, UsedFor: d.Header.UsedFor,
-		Schemas: d.Context.Schemas, Tables: d.Context.Tables, Body: truncate(d.Context.Body, maxBody),
+		Title: take(d.Header.Title), Description: take(d.Header.Description), UsedFor: takeList(d.Header.UsedFor),
+		Schemas: takeList(d.Context.Schemas), Tables: takeList(d.Context.Tables),
+		Body: take(truncate(d.Context.Body, maxBody)),
 	}
 	for _, q := range d.Context.SQLs {
-		v.SQLs = append(v.SQLs, sqlView{q.Description, truncate(q.SQL, maxSQL)})
+		if budget == 0 {
+			break
+		}
+		item := sqlView{SQL: take(truncate(q.SQL, maxSQL)), Description: take(q.Description)}
+		if item.SQL != "" || item.Description != "" {
+			v.SQLs = append(v.SQLs, item)
+		}
 	}
 	return v
 }
 
-func truncate(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
+func marshalDocument(d docs.Doc, limit int) (json.RawMessage, error) {
+	budget := limit
+	if limit == 0 {
+		budget = -1
+	} else if limit < len("{}") {
+		return nil, errors.New("Jev document byte limit is too small for a JSON object")
 	}
-	return string(r[:n]) + "…"
+	encoded, err := json.Marshal(view(d, budget))
+	if err != nil || limit == 0 || len(encoded) <= limit {
+		return encoded, err
+	}
+
+	// Count JSON field names and escaping too. Find the largest prefix of
+	// the text whose encoded document fits.
+	best := json.RawMessage("{}")
+	for low, high := 1, budget-1; low <= high; {
+		mid := low + (high-low)/2
+		b, err := json.Marshal(view(d, mid))
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= limit {
+			best, low = b, mid+1
+		} else {
+			high = mid - 1
+		}
+	}
+	return best, nil
+}
+
+func truncate(s string, n int) string {
+	for i := range s {
+		if n == 0 {
+			return s[:i] + "…"
+		}
+		n--
+	}
+	return s
 }
 
 type response struct {
@@ -157,9 +236,13 @@ func (j *Jev) judge(ctx context.Context, question string, d docs.Doc) (float64, 
 	if client == nil {
 		client = http.DefaultClient
 	}
+	document, err := marshalDocument(d, j.MaxDocumentBytes)
+	if err != nil {
+		return 0, err
+	}
 	body, err := json.Marshal(map[string]any{
 		"model":     model,
-		"state":     map[string]any{"question": question, "document": view(d)},
+		"state":     map[string]any{"question": question, "document": document},
 		"questions": map[string]any{"relevant": relevant},
 	})
 	if err != nil {
