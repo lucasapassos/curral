@@ -89,6 +89,9 @@ func (c *quotaClient) ready(ctx context.Context) bool {
 	return err == nil
 }
 
+// quotaDigest provides stable identifiers and checksums across gateways.
+// Admission keys come from the authenticated principal and policy. Never
+// pass passwords or bearer credentials here.
 func quotaDigest(s string) string {
 	if s == "" {
 		return ""

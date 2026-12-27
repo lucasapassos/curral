@@ -165,6 +165,7 @@ class LoadTests(unittest.TestCase):
             for name in load.USERS.values():
                 (root / (name + ".token")).write_text("secret-" + name)
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
             tls.load_cert_chain(root / "worker.pem", root / "worker.key")
             servers = []
             for secure in (True, False):
