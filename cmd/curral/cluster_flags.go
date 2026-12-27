@@ -20,6 +20,7 @@ import (
 
 type clusterFlags struct {
 	*serveFlags
+	configPath                         string
 	workerOrigins                      map[string]string
 	workerResources                    map[string]gateway.WorkerResources
 	workerID, gatewayName              string
@@ -32,14 +33,24 @@ type clusterFlags struct {
 	snapshotManifest, snapshotKey      string
 	routingMode, partitionJobs         string
 	interactivePrincipals              listFlag
+	dashboardPrincipals                listFlag
+	etlPrincipals                      listFlag
+	agentPrincipals                    listFlag
 	workerFile, gatewayMetricsListen   string
 	workerTelemetry                    bool
+	workerFenceFile                    string
+	gatewayJournal                     string
+	peerGateway, peerListen            string
+	peerCert, peerKey, peerClientName  string
 }
 
-func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
-	if mode != "gateway" && mode != "worker" {
-		return nil, errors.New("invalid cluster mode")
-	}
+type clusterOptions struct {
+	*clusterFlags
+	shared, fs                      *flag.FlagSet
+	poolWorkers, resources, workers listFlag
+}
+
+func newClusterOptions(mode string) *clusterOptions {
 	f := &clusterFlags{serveFlags: &serveFlags{}}
 	shared := flag.NewFlagSet("curral serve", flag.ContinueOnError)
 	registerServeFlags(shared, f.serveFlags)
@@ -90,15 +101,20 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 	fs.StringVar(&f.clusterCert, "cluster-cert", "", "cluster certificate chain (required)")
 	fs.StringVar(&f.clusterKey, "cluster-key", "", "cluster private key (required)")
 	fs.StringVar(&f.maskSaltSHA256, "mask-salt-sha256", "", "SHA-256 version of the effective mask salt (required with a salt)")
-	var poolWorkers, resources listFlag
-	fs.Var(&resources, "worker-resources", "ID=THREADS:MEMORY_MIB:TEMP_MIB for every pool worker on every node (repeatable, replaces --threads, --memory-limit and --max-temp-size)")
+	opts := &clusterOptions{clusterFlags: f, shared: shared, fs: fs}
+	fs.Var(&opts.resources, "worker-resources", "ID=THREADS:MEMORY_MIB:TEMP_MIB for every pool worker on every node (repeatable, replaces --threads, --memory-limit and --max-temp-size)")
 	fs.StringVar(&f.quotaCoordinator, "quota-coordinator", "", "shared quota service HTTPS origin for dedicated pools")
 	fs.StringVar(&f.quotaEpoch, "quota-epoch", "", "pinned 32-character coordinator boot ID")
 	if mode == "gateway" {
+		fs.StringVar(&f.peerGateway, "peer-gateway", "", "static peer gateway HTTPS DNS origin for coordinated dedicated pools")
+		fs.StringVar(&f.peerListen, "peer-listen", "", "private mTLS peer gateway listen address")
+		fs.StringVar(&f.peerCert, "peer-cert", "", "peer server certificate chain signed by the cluster CA")
+		fs.StringVar(&f.peerKey, "peer-key", "", "peer server private key")
+		fs.StringVar(&f.peerClientName, "peer-client-name", "", "exact gateway client certificate DNS SAN for peers")
 		fs.StringVar(&f.snapshotManifest, "snapshot-manifest", "", "signed snapshot inventory for comparison with full local verification")
 		fs.StringVar(&f.snapshotKey, "snapshot-public-key", "", "trusted Ed25519 public key for the snapshot manifest (PEM)")
 	}
-	fs.Var(&poolWorkers, "pool-worker", "isolated pool binding interactive=WORKER_ID or batch=WORKER_ID (repeatable, same on every node)")
+	fs.Var(&opts.poolWorkers, "pool-worker", "isolated pool binding interactive=WORKER_ID or batch=WORKER_ID (repeatable, same on every node)")
 	fs.Func("policy-pool-query", "Rego decision returning interactive or batch (required with --pool-worker)", func(query string) error {
 		if strings.TrimSpace(query) == "" {
 			return errors.New("expected a nonempty policy query")
@@ -120,14 +136,28 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 		f.spillHTTPFSSHA256 = digest
 		return nil
 	})
-	var workers listFlag
+
 	if mode == "worker" {
 		add("max-concurrency temp-dir")
+		fs.Func("worker-fence-file", "absolute path on durable private local storage for worker restart recovery (Linux)", func(path string) error {
+			if !filepath.IsAbs(path) || !clusterLocalPath(path) || filepath.Clean(path) != path || f.workerFenceFile != "" {
+				return errors.New("expected one absolute local fence path")
+			}
+			f.workerFenceFile = path
+			return nil
+		})
 		fs.StringVar(&f.workerID, "worker-id", "", "unique worker identifier (required)")
 		fs.StringVar(&f.gatewayName, "gateway-name", "", "exact gateway client certificate DNS SAN (required)")
 		fs.BoolVar(&f.workerTelemetry, "worker-telemetry", false, "collect worker resource telemetry (requires --worker-resources)")
 	} else {
 		add("tls-cert tls-key")
+		fs.Func("gateway-journal", "private persistent Linux directory for recovering coordinated quota leases", func(path string) error {
+			if !filepath.IsAbs(path) || !clusterLocalPath(path) || filepath.Clean(path) != path || path == "/" || f.gatewayJournal != "" {
+				return errors.New("expected one absolute local gateway journal directory")
+			}
+			f.gatewayJournal = path
+			return nil
+		})
 		fs.Func("partition-jobs", "local JSON file defining experimental batch jobs (requires dedicated pools)", func(path string) error {
 			if !clusterLocalPath(path) || strings.TrimSpace(path) == "" || f.partitionJobs != "" {
 				return errors.New("expected one local partition jobs file")
@@ -136,7 +166,7 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 			return nil
 		})
 		fs.StringVar(&f.routingMode, "routing-mode", "off", "dedicated pool query routing experiment (off, shadow, affinity, capacity-shadow, capacity, adaptive-shadow, adaptive)")
-		fs.Var(&workers, "worker", "worker ID=https://HOST:PORT (repeatable, required without --worker-file)")
+		fs.Var(&opts.workers, "worker", "worker ID=https://HOST:PORT (repeatable, required without --worker-file)")
 		fs.Func("worker-file", "path to a versioned JSON worker inventory (exclusive with --worker)", func(path string) error {
 			if path == "" {
 				return errors.New("worker inventory path must be nonempty")
@@ -144,6 +174,12 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 			f.workerFile = path
 			return nil
 		})
+		fs.Var(&f.dashboardPrincipals, "dashboard-principal", "authenticated basic:NAME or api_key:NAME assigned to the dashboard class (repeatable)")
+		fs.IntVar(&f.admission.DashboardSlots, "dashboard-slots", 0, "shared gateway slots reserved for the dashboard class")
+		fs.Var(&f.etlPrincipals, "etl-principal", "authenticated basic:NAME or api_key:NAME assigned to the etl class (repeatable)")
+		fs.IntVar(&f.admission.ETLSlots, "etl-slots", 0, "shared gateway slots reserved for the etl class")
+		fs.Var(&f.agentPrincipals, "agent-principal", "authenticated basic:NAME or api_key:NAME assigned to the agent class (repeatable)")
+		fs.IntVar(&f.admission.AgentSlots, "agent-slots", 0, "shared gateway slots reserved for the agent class")
 		fs.Var(&f.interactivePrincipals, "interactive-principal", "authenticated basic:NAME or api_key:NAME assigned to the interactive class (repeatable)")
 		fs.IntVar(&f.admission.InteractiveSlots, "interactive-slots", 0, "slots reserved for the interactive class")
 		fs.IntVar(&f.admission.BatchSlots, "batch-slots", 0, "slots reserved for the batch class")
@@ -153,12 +189,19 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 		fs.DurationVar(&f.admission.QueueTimeout, "queue-timeout", 0, "maximum wait for gateway admission, measured from request arrival")
 		fs.StringVar(&f.gatewayMetricsListen, "metrics-listen", "", "separate Prometheus listener at a literal loopback IP and TCP port (empty disables)")
 	}
-	if err := fs.Parse(args); err != nil {
+	return opts
+}
+
+func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
+	if mode != "gateway" && mode != "worker" {
+		return nil, errors.New("invalid cluster mode")
+	}
+	opts := newClusterOptions(mode)
+	fs, shared, f := opts.fs, opts.shared, opts.clusterFlags
+	if err := parseSettings(fs, mode, args); err != nil {
 		return nil, err
 	}
-	if fs.NArg() != 0 {
-		return nil, errors.New("unexpected positional argument")
-	}
+	poolWorkers, resources, workers := opts.poolWorkers, opts.resources, opts.workers
 	var unsupported string
 	shared.VisitAll(func(fl *flag.Flag) {
 		env := "CURRAL_" + strings.ToUpper(strings.ReplaceAll(fl.Name, "-", "_"))
@@ -166,7 +209,8 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 			unsupported = env
 		}
 	})
-	for _, name := range []string{"worker", "worker-id", "gateway-name", "worker-telemetry", "worker-file", "interactive-principal", "snapshot-manifest", "snapshot-public-key",
+	for _, name := range []string{"peer-gateway", "peer-listen", "peer-cert", "peer-key", "peer-client-name", "worker", "worker-id", "gateway-name", "worker-telemetry", "worker-fence-file", "worker-file", "interactive-principal", "snapshot-manifest", "snapshot-public-key",
+		"dashboard-principal", "etl-principal", "agent-principal", "dashboard-slots", "etl-slots", "agent-slots",
 		"interactive-slots", "batch-slots", "queue-per-class", "queue-per-identity", "max-active-per-identity", "routing-mode", "partition-jobs"} {
 		env := "CURRAL_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
 		if _, set := os.LookupEnv(env); fs.Lookup(name) == nil && set && unsupported == "" {
@@ -176,9 +220,7 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 	if unsupported != "" {
 		return nil, fmt.Errorf("%s is unsupported on %s", unsupported, mode)
 	}
-	if err := applyEnv(fs); err != nil {
-		return nil, err
-	}
+	f.configPath = fs.Lookup("config").Value.String()
 	if (f.spillHTTPFS == "") != (f.spillHTTPFSSHA256 == "") {
 		return nil, errors.New("--spill-httpfs and --spill-httpfs-sha256 must be supplied together")
 	}
@@ -208,6 +250,9 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 	if (f.snapshotManifest == "") != (f.snapshotKey == "") {
 		return nil, errors.New("--snapshot-manifest and --snapshot-public-key require each other")
 	}
+	if f.gatewayJournal != "" && f.quotaCoordinator == "" {
+		return nil, errors.New("--gateway-journal requires --quota-coordinator")
+	}
 	if f.quotaCoordinator != "" || f.quotaEpoch != "" {
 		if len(pools) == 0 || f.admission.MaxPerIdentity != 0 {
 			return nil, errors.New("--quota-coordinator requires dedicated pools and no gateway-local --max-active-per-identity")
@@ -215,6 +260,11 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 		origins, err := parseWorkerOrigins([]string{"coordinator=" + f.quotaCoordinator})
 		if err != nil || origins["coordinator"] != f.quotaCoordinator || len(f.quotaEpoch) != 32 || strings.Trim(f.quotaEpoch, "0123456789abcdef") != "" {
 			return nil, errors.New("expected --quota-coordinator https://lowercase-dns-name:PORT and --quota-epoch with 32 lowercase hex characters")
+		}
+	}
+	if clusterFlagsSet(fs, "peer-gateway", "peer-listen", "peer-cert", "peer-key", "peer-client-name") {
+		if err := validatePeerFlags(f); err != nil {
+			return nil, err
 		}
 	}
 	if err := validateClusterPools(fs, f); err != nil {
@@ -272,6 +322,18 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 		case "capacity", "capacity-shadow", "adaptive", "adaptive-shadow":
 			if len(f.workerResources) == 0 {
 				return nil, fmt.Errorf("--routing-mode %s requires --worker-resources", f.routingMode)
+			}
+		}
+		if clusterFlagsSet(fs, "dashboard-principal", "etl-principal", "agent-principal", "dashboard-slots", "etl-slots", "agent-slots") {
+			if clusterFlagsSet(fs, "interactive-principal", "interactive-slots", "batch-slots", "pool-worker") {
+				return nil, errors.New("workload flags cannot be combined with legacy admission flags or dedicated pools")
+			}
+			f.admission.Workloads = true
+			if _, err := gateway.NewScheduler(f.admission); err != nil {
+				return nil, err
+			}
+			if _, err := f.workloadPrincipals().Bindings(f.admission, f.interactivePrincipals); err != nil {
+				return nil, err
 			}
 		}
 		if err := validateGatewayFlags(f); err != nil {
@@ -360,6 +422,34 @@ func validateClusterUsers(users *config.Users, isolatedPools bool) error {
 	for _, key := range users.APIKeys {
 		if key.MaxConcurrency != 0 {
 			return errors.New("cluster does not support API key concurrency limits")
+		}
+	}
+	return nil
+}
+
+func (f *clusterFlags) workloadPrincipals() server.WorkloadPrincipals {
+	return server.WorkloadPrincipals{Dashboard: f.dashboardPrincipals, ETL: f.etlPrincipals, Agent: f.agentPrincipals}
+}
+
+// A typo in a binding could reserve capacity that no caller can ever use.
+func (f *clusterFlags) checkWorkloadOwners(users *config.Users) error {
+	known := make(map[string]bool)
+	for _, user := range users.Users {
+		known["basic:"+user.Name] = true
+	}
+	for _, key := range users.APIKeys {
+		known["api_key:"+key.Name] = true
+	}
+	for _, group := range []struct {
+		name   string
+		owners listFlag
+	}{
+		{"dashboards", f.dashboardPrincipals}, {"etl", f.etlPrincipals}, {"agents", f.agentPrincipals},
+	} {
+		for i, owner := range group.owners {
+			if !known[owner] {
+				return fmt.Errorf("gateway.workloads.%s.principals[%d] is missing from the users file", group.name, i)
+			}
 		}
 	}
 	return nil

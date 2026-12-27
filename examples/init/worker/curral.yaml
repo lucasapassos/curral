@@ -1,0 +1,25 @@
+version: 1
+mode: worker
+catalog: catalog.yaml
+auth:
+  users: users.yaml
+authorization:
+  policies: [policies/policy.rego, policies/roles.yaml]
+worker:
+  id: a
+  gatewayName: gateway.test
+  listen: 127.0.0.1:9441
+cluster:
+  tls:
+    ca: tls/ca.pem
+    cert: tls/a.pem
+    key: tls/a.key
+engine:
+  threads: 2
+  memoryLimit: 512MB
+limits:
+  queryTimeout: 30s
+  maxConcurrency: 2
+audit:
+  sql: hash
+  destination: worker.jsonl

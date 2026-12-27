@@ -1,0 +1,30 @@
+{{- $v := .Values }}
+{{- $cm := $v.certManager }}
+{{- if $cm.enabled }}
+{{- $ns := .Release.Namespace }}
+{{- $suffix := printf "%s.svc.%s" $ns $v.domain }}
+{{- $issuer := required "certManager.internalIssuer is required" $cm.internalIssuer }}
+{{- if or $v.quota.only (eq $v.quota.backend "etcd") }}
+{{- include "curral.certificate" (dict "ns" $ns "name" "curral-quota-server" "issuer" $issuer "dns" (printf "curral-quota.%s" $suffix) "usage" "server auth") }}
+{{- end }}
+{{- if not $v.quota.only }}
+{{- if or (not $cm.publicIssuer) (eq $issuer $cm.publicIssuer) (not $cm.publicDNSName) }}
+  {{- fail "certManager requires a separate publicIssuer and publicDNSName" }}
+{{- end }}
+{{- range $i := until (int $v.gateway.replicas) }}
+{{- $gateway := printf "curral-%d-gateway" $i }}
+{{- include "curral.certificate" (dict "ns" $ns "name" (printf "%s-public" $gateway) "issuer" $cm.publicIssuer "dns" $cm.publicDNSName "usage" "server auth") }}
+{{- include "curral.certificate" (dict "ns" $ns "name" (printf "%s-client" $gateway) "issuer" $issuer "dns" "curral-gateway" "usage" "client auth") }}
+{{- if $v.gateway.peerOverflow }}
+{{- include "curral.certificate" (dict "ns" $ns "name" (printf "%s-peer" $gateway) "issuer" $issuer "dns" (printf "%s.%s" $gateway $suffix) "usage" "server auth") }}
+{{- end }}
+{{- range $class, $pool := (include "curral.workers" $ | fromJson) }}
+{{- $service := printf "curral-%d-%s" $i $class }}
+{{- range $ordinal := until (int $pool.max) }}
+{{- $pod := printf "%s-%d" $service $ordinal }}
+{{- include "curral.certificate" (dict "ns" $ns "name" $pod "issuer" $issuer "dns" (printf "%s.%s.%s" $pod $service $suffix) "usage" "server auth") }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

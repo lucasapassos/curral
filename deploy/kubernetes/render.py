@@ -149,6 +149,7 @@ def shard(args, index, common):
     settings = {"NAMESPACE": ns, "CLUSTER_DOMAIN": args.domain, "POOLS": json.dumps(pools),
                 "PREDICTIVE": str(args.predictive).lower(), "FORECAST_BUDGET": str(args.forecast_budget)}
     settings["HOLD"] = str(args.hold).lower()
+    settings["ADMIN_REQUESTS"] = "v1"
     operator["env"] = [dict(name=k, value=v) for k, v in settings.items()]
     init = dict(operator, name="initialize", args=["--init"])
     operator["readinessProbe"] = {"exec": {"command": ["python3", "-EB", "/app/controller.py", "--check"]},

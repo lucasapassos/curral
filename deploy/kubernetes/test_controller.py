@@ -21,7 +21,7 @@ class Reconcile(unittest.TestCase):
     def setUp(self):
         root = TemporaryDirectory()
         self.addCleanup(root.cleanup)
-        self.enter(redirect_stdout(io.StringIO()))
+        self.output = self.enter(redirect_stdout(io.StringIO()))
         self.api = Mock()
         self.sizes = {"curral-0-batch": 1, "curral-0-interactive": 1}
         self.api.get_scale.side_effect = lambda name: (self.sizes[name], "version")
@@ -44,21 +44,157 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(version, "version")
         self.sizes[name] = size
 
-    def tick(self, ready=1, active=0, boot=7, gen=None):
+    def tick(self, ready=1, active=0, boot=7, gen=None, first=0, queued=0, journal=None):
         samples = {"inventory_generation": gen or self.inv.load()[0], "process_start_time_seconds": boot}
+        samples.update(journal or {})
         for name, pool in self.inv.pools.items():
             size = ready if name == "batch" else 1
-            samples[f'pool_capacity{{class="{name}"}}'] = size
+            samples[f'pool_capacity{{class="{name}"}}'] = size * pool.slots
             samples[f'active{{class="{name}"}}'] = 0
-            samples[f'queued{{class="{name}"}}'] = 0
+            samples[f'queued{{class="{name}"}}'] = queued if name == "batch" else 0
             for i, worker in enumerate(pool.workers):
                 samples[f'worker_ready{{worker="{worker}"}}'] = int(i < size)
                 samples[f'worker_active{{worker="{worker}"}}'] = active if name == "batch" and i == 1 else 0
+                if name == "batch" and i == 0:
+                    samples[f'worker_active{{worker="{worker}"}}'] = first
+                    for gauge in ("pressure_valid", "pressure_hot", "cpu_ratio", "memory_ratio", "spill_ratio"):
+                        samples[f'worker_{gauge}{{worker="{worker}"}}'] = int(gauge == "pressure_valid")
         self.samples.return_value = samples
         self.controller.tick()
 
     def decision(self, action):
         return patch.object(self.controller.policies["batch"], "decide", return_value=(action, "test"))
+
+    def events(self, event):
+        return [row for row in map(json.loads, self.output.getvalue().splitlines()) if row["event"] == event]
+
+    def test_short_plateau_logs_once_and_never_provisions(self):
+        config = bindings(parse(BASE), 0)
+        config["batch"]["slots"] = 8
+        self.inv = Inventory(self.inv.path, read_pools(config), "test", "cluster.local")
+        self.new()
+        for _ in range(3):
+            self.controller.policies["batch"].boot(5)
+        clock = self.enter(patch("controller.time.monotonic"))
+        for now in range(8):
+            clock.return_value = now
+            self.tick(first=7 if 1 <= now <= 6 else 0)
+        event, = self.events("growth_deferred")
+        self.assertEqual((event["active"], event["capacity"]), (7, 8))
+        self.assertEqual(event["forecast_lead_seconds"], 8)
+        self.api.set_scale.assert_not_called()
+
+    def test_saturated_demand_and_idle_arrival_are_visible(self):
+        clock = self.enter(patch("controller.time.monotonic"))
+        for _ in range(3):
+            self.controller.policies["batch"].boot(7)
+        for clock.return_value in range(4):
+            self.tick(first=1)
+        decision, = self.events("decision")
+        self.assertEqual(decision["reason"], "demand")
+        self.assertEqual(decision["active"], decision["capacity"])
+        self.assertEqual(decision["forecast_confidence"], 0)
+        self.assertEqual(decision["forecast_lead_seconds"], 10)
+        self.assertEqual(decision["budget_remaining_seconds"], 0)
+        self.assertEqual(decision["boot_samples"], 3)
+        clock.return_value = 10
+        self.tick(2)
+        ready, = self.events("ready")
+        self.assertEqual(ready["reason"], "demand")
+        self.assertEqual((ready["active"], ready["queued"]), (0, 0))
+        self.assertEqual((ready["previous_capacity"], ready["capacity"]), (1, 2))
+        self.assertEqual(ready["boot_samples"], 4)
+
+    def test_forecast_decision_reports_actual_advance_and_remaining_budget(self):
+        self.controller = Operator(self.api, self.inv, 20, True)
+        policy = self.controller.policies["batch"]
+        for _ in range(3):
+            policy.boot(1)
+        clock = self.enter(patch("controller.time.monotonic"))
+        for now in range(127):
+            clock.return_value = now
+            busy = int(now % 40 in (10, 11))
+            self.tick(first=busy, queued=int(now % 40 == 10))
+        decision, = self.events("decision")
+        self.assertEqual(decision["reason"], "forecast")
+        self.assertEqual(decision["active"], 0)
+        self.assertEqual(decision["forecast_confidence"], 1)
+        self.assertEqual(decision["forecast_in_seconds"], 4)
+        self.assertEqual(decision["budget_remaining_seconds"], 16)
+
+    def test_stalled_scale_then_delayed_readiness(self):
+        self.inv.publish(2, {"interactive": 1, "batch": 2})
+        clock = self.enter(patch("controller.time.monotonic"))
+        self.api.set_scale.side_effect = KubeError()
+        for clock.return_value in (0, 119, 120, 121):
+            with self.assertRaises(KubeError):
+                self.tick()
+            self.controller.reset()
+        self.api.set_scale.side_effect = self.scale
+        clock.return_value = 122
+        self.tick()
+        for clock.return_value in (123, 242, 243, 244, 363):
+            self.tick()
+        provision, delayed, repeated = self.events("reconciliation_pending")
+        self.assertEqual(provision["stage"], "batch_provision")
+        self.assertEqual(provision["replicas"], 1)
+        self.assertEqual(delayed["stage"], "batch_readiness")
+        self.assertEqual(delayed["replicas"], 2)
+        self.assertEqual(delayed["ready"], 1)
+        for event in (provision, delayed, repeated):
+            self.assertEqual((event["pool"], event["pending"], event["target"]), ("batch", 1, 2))
+            self.assertTrue(event["hint"])
+        self.assertEqual([e["elapsed_seconds"] for e in (provision, delayed, repeated)], [120, 120, 240])
+        clock.return_value = 364
+        self.tick(2)
+        self.assertEqual(self.events("ready")[0]["seconds"], 364)
+        self.assertFalse(self.controller.pending)
+
+    def test_admin_steps_wait_for_readiness_idle_tail_and_drain(self):
+        pools = read_pools(bindings(parse(BASE + ["--batch-max", "3"]), 0))
+        self.inv = Inventory(self.inv.path, pools, "test", "cluster.local")
+        self.new()
+        path = self.inv.path.with_name("batch.desired")
+        path.write_bytes(b"3\n")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.sizes["curral-0-batch"], 2)
+        self.tick(2)
+        self.assertEqual(self.sizes["curral-0-batch"], 3)
+        with self.decision("shrink") as auto:
+            self.tick(3)
+            auto.assert_not_called()
+        path.write_bytes(b"1")
+        self.tick(3)
+        self.assertEqual(self.sizes["curral-0-batch"], 3)
+        self.tick(2)
+        self.tick(2)
+        self.assertEqual(self.sizes["curral-0-batch"], 2)
+        self.tick(2, active=1)
+        self.assertEqual(self.inv.load()[1]["batch"], 2)
+        self.tick(2)
+        self.tick(active=1)
+        self.assertEqual(self.sizes["curral-0-batch"], 2)
+        self.tick()
+        self.assertEqual(self.sizes["curral-0-batch"], 1)
+        self.assertEqual([e["reason"] for e in self.events("decision")], ["admin"] * 4)
+        path.unlink()
+        with self.decision("grow") as auto:
+            self.tick()
+            auto.assert_called_once()
+
+    def test_invalid_override_and_hold_never_fall_through_to_auto(self):
+        path = self.inv.path.with_name("batch.desired")
+        with self.decision("grow") as auto:
+            for raw in (b"", b"0", b"3", b"02", b"+2", b"2 ", b"2\n\n", b"2" * 100000):
+                path.write_bytes(raw)
+                self.tick()
+            self.assertEqual(len(self.events("invalid_override")), 1)
+            self.controller.hold = True
+            path.write_bytes(b"2")
+            self.tick()
+            auto.assert_not_called()
+            self.api.set_scale.assert_not_called()
 
     def withdraw(self):
         with self.decision("grow"):
@@ -78,6 +214,54 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(self.sizes["curral-0-batch"], 2)
         self.tick()
         self.assertEqual(self.sizes["curral-0-batch"], 1)
+
+    def test_journal_blocks_publication_and_removal_until_fresh_ack(self):
+        with self.decision("grow"):
+            self.tick()
+        blocked = [{"journal_pending": 1, "journal_failed": 0},
+                   {"journal_pending": 0, "journal_failed": 1}, {"journal_pending": 0}]
+        clear = {"journal_pending": 0, "journal_failed": 0}
+        with self.decision("shrink"):
+            for state in blocked:
+                self.tick(2, journal=state)
+                self.assertEqual(self.inv.load()[0], 2)
+            self.tick(2, journal=clear)
+        self.assertEqual(self.inv.load()[0], 3)
+        self.tick(journal=clear)
+        for state in blocked:
+            self.tick(journal=state)
+        self.tick(journal=clear)
+        self.assertEqual(self.sizes["curral-0-batch"], 2)
+        self.tick(journal=clear)
+        self.assertEqual(self.sizes["curral-0-batch"], 1)
+
+    def test_previous_generation_preserves_observation_only_for_own_short_poll_lag(self):
+        clock = self.enter(patch("controller.time.monotonic"))
+        policy = self.controller.policies["batch"]
+        clock.return_value = 10
+        with self.decision("grow"):
+            self.tick()
+        self.api.set_scale.reset_mock()
+        with patch.object(policy, "observe") as observe, patch.object(policy, "reset") as reset:
+            clock.return_value = 11
+            self.tick(gen=1)
+            observe.assert_called_once()
+            reset.assert_not_called()
+            self.assertIsNone(self.controller.ack)
+            clock.return_value = 14
+            self.tick(gen=1)
+            reset.assert_called_once()
+            observe.assert_called_once()
+            self.api.set_scale.assert_not_called()
+
+    def test_restart_during_inventory_transition_forgets_burst_history(self):
+        with self.decision("grow"):
+            self.tick()
+        policy = self.controller.policies["batch"]
+        with patch.object(policy, "reset") as reset:
+            self.tick(ready=2, boot=8)
+            reset.assert_called_once()
+            self.assertIsNone(self.controller.transition)
 
     def test_gateway_restart_and_missing_boot_block_deletion(self):
         self.withdraw()

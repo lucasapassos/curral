@@ -22,10 +22,12 @@ def lookup(args, port, user, status=200, sql=SHORT_SQL, expected=7):
                      {"Authorization": "Bearer " + args.keys[user], "Content-Type": "application/json"})
         response = conn.getresponse()
         body = response.read()
-        if response.status != status:
+        allowed = status if isinstance(status, tuple) else (status,)
+        if response.status not in allowed:
             raise RuntimeError(f"{user} expected {status}, got {response.status}")
-        if status == 200 and json.loads(body).get("data") != [{"n": expected}]:
+        if response.status == 200 and json.loads(body).get("data") != [{"n": expected}]:
             raise RuntimeError("unexpected result")
+        return response.status
 
 
 def wait(args, count, generation, seconds):
@@ -62,11 +64,13 @@ def exercise(args):
         print(json.dumps({"event": "grew", "seconds": round(time.monotonic() - started, 3),
                           "cross_gateway_status": 429, "generation": metrics["inventory_generation"]}), flush=True)
         job.result()
+    finished = time.monotonic()
     lookup(args, args.second, "batch-a")
     final = wait(args, 1, initial + 2, 125)
     if final['worker_active{worker="curral-0-batch-1"}'] != 0:
         raise RuntimeError("unresolved reservation")
-    print(json.dumps({"event": "withdrawn", "generation": final["inventory_generation"]}))
+    print(json.dumps({"event": "withdrawn", "seconds": round(time.monotonic() - finished, 3),
+                      "generation": final["inventory_generation"]}))
 
 
 if __name__ == "__main__":

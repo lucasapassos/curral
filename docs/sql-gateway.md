@@ -9,6 +9,11 @@ inspects and authorizes SQL, applies filters and masks, and streams the
 response back through the gateway. Keep using `curral serve` for the
 standalone API, writes, remote catalogs or Flight SQL.
 
+For a file-based deployment, [generate gateway and worker profiles](settings.md#gateway-and-workers).
+Choose [shared workload reservations](sql-workloads.md) for dashboards,
+ETL and agents, or [dedicated workers](settings.md#dedicated-workers-and-quotas)
+for physical separation. Existing flag-based commands remain supported.
+
 ## Before starting
 
 - Use the **same executable** on all nodes. Use the same users, ordered
@@ -346,7 +351,9 @@ below.
 
 ## Coordinate dedicated pools across gateways
 
-Run exactly one private, in-memory coordinator for the release. Issue
+For the in-memory setup below, run exactly one private coordinator for
+the release. For persistent coordination and multiple replicas, see
+[external etcd](sql-gateway-coordination.md). Issue
 its server certificate for the exact DNS name in the HTTPS origin.
 Give each trusted gateway its own client key with the agreed client DNS
 SAN. Use the same private CA as for worker connections. This example
@@ -374,10 +381,13 @@ limit can return 503. Remove a worker from every inventory and confirm
 drain on every gateway before stopping it. The [local autoscaler](../deploy/scale/AUTOSCALE.md)
 manages a single gateway only.
 
-**Recovery requires a coordinated restart.** An unreachable coordinator
+**Recovery for the in-memory setup.** An unreachable coordinator
 or a different boot epoch blocks new admissions. Work already dispatched
 can continue. A lost reply or a crashed gateway can leave quota charged
-indefinitely. There is no lease expiry, persistence or automatic failover.
+indefinitely. The optional [gateway journal](sql-gateway-recovery.md#gateway-restart-recovery)
+can reconcile recorded leases in the original epoch. There is no lease
+expiry. If a charge remains stranded and requires a new epoch, follow
+the [coordinated recovery procedure](sql-gateway-wave2.md#recuperação-de-cota-retida).
 Stop public traffic, drain all surviving gateways, stop all workers and
 verify that old processes are gone. Retire the old coordinator, start a
 new one with a fresh file, distribute the new epoch, then start the workers

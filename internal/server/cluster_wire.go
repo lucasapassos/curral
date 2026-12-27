@@ -22,6 +22,7 @@ type ClusterConfig struct {
 	Workers               map[string]string // worker ID to HTTPS origin
 	ClientTLS             *tls.Config
 	WorkerID, GatewayName string
+	WorkerFenceFile       string // optional, Linux worker only
 	Capacity              int
 	Telemetry             func() (telemetry.Sample, bool)    // optional, worker only
 	WorkerResources       map[string]gateway.WorkerResources // pinned for all pool IDs, including inactive ones
@@ -29,12 +30,16 @@ type ClusterConfig struct {
 	Issuers               []string
 
 	// Gateway-only settings do not change the worker execution policy.
-	RoutingMode            string
-	PartitionJobs          map[string]partition.Job
-	Admission              gateway.Admission
-	InteractivePrincipals  []string
-	WorkerInventory        func() (WorkerInventory, error)
-	RegisterGatewayMetrics func(http.Handler)
+	GatewayJournal              string // optional private directory for coordinated quota recovery
+	RoutingMode                 string
+	PartitionJobs               map[string]partition.Job
+	Admission                   gateway.Admission
+	InteractivePrincipals       []string
+	WorkloadPrincipals          WorkloadPrincipals
+	WorkerInventory             func() (WorkerInventory, error)
+	RegisterGatewayMetrics      func(http.Handler)
+	PeerGateway, PeerClientName string
+	RegisterPeerServer          func(*http.Server)
 }
 
 // WorkerInventory is a complete versioned set of desired HTTPS origins.

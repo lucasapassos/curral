@@ -11,6 +11,10 @@ type Class string
 const (
 	Interactive Class = "interactive"
 	Batch       Class = "batch"
+	Dashboard   Class = "dashboard"
+	ETL         Class = "etl"
+	Agent       Class = "agent"
+	Default     Class = "default"
 )
 
 // Admission controls one gateway. Zero values preserve immediate admission
@@ -20,6 +24,11 @@ type Admission struct {
 	Pools            map[string]Class
 	InteractiveSlots int
 	BatchSlots       int
+	// Workloads selects workload classes even when all three minima are zero.
+	Workloads        bool
+	DashboardSlots   int
+	ETLSlots         int
+	AgentSlots       int
 	QueuePerClass    int
 	QueuePerIdentity int
 	MaxPerIdentity   int
@@ -40,4 +49,9 @@ type Snapshot struct {
 	Degraded     bool
 	Active       map[Class]int
 	Queued       map[Class]int
+}
+
+// WorkloadMode also recognizes nonzero reservations from programmatic callers.
+func (a Admission) WorkloadMode() bool {
+	return a.Workloads || a.DashboardSlots != 0 || a.ETLSlots != 0 || a.AgentSlots != 0
 }

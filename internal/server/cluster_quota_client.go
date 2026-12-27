@@ -98,6 +98,10 @@ func quotaDigest(s string) string {
 }
 
 func (c *quotaClient) acquire(ctx context.Context, a quotaAdmission, l policy.Limits) (*remoteQuotaLease, error) {
+	return c.acquireTracked(ctx, a, l, nil, clusterTicket{})
+}
+
+func (c *quotaClient) acquireTracked(ctx context.Context, a quotaAdmission, l policy.Limits, recovery *gatewayRecovery, t clusterTicket) (*remoteQuotaLease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -110,6 +114,14 @@ func (c *quotaClient) acquire(ctx context.Context, a quotaAdmission, l policy.Li
 		return nil, err
 	}
 	lease := &remoteQuotaLease{client: c, id: id}
+	if recovery != nil {
+		if err := recovery.journal.save(id, t); err != nil {
+			recovery.failed.Store(true)
+			lease.release()
+			return nil, errQuotaUnavailable
+		}
+		lease.recovery = recovery
+	}
 	if err := ctx.Err(); err != nil {
 		lease.release()
 		return nil, err
@@ -118,8 +130,9 @@ func (c *quotaClient) acquire(ctx context.Context, a quotaAdmission, l policy.Li
 }
 
 type remoteQuotaLease struct {
-	client *quotaClient
-	id     string
+	client   *quotaClient
+	id       string
+	recovery *gatewayRecovery
 }
 
 func (l *remoteQuotaLease) inspect(ctx context.Context, limits policy.Limits) (bool, error) {
@@ -136,8 +149,17 @@ func (l *remoteQuotaLease) release() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	for range 2 {
-		if _, err := l.client.rpc(ctx, quotaRPC{Op: "release", Lease: l.id}); err == nil || ctx.Err() != nil {
+		if _, err := l.client.rpc(ctx, quotaRPC{Op: "release", Lease: l.id}); err == nil {
+			if l.recovery != nil {
+				l.recovery.forget(l.id)
+			}
 			return
 		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if l.recovery != nil {
+		l.recovery.retryRelease(l.id)
 	}
 }

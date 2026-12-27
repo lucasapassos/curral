@@ -5,6 +5,51 @@ How to let people ask questions about the data in Slack or Telegram, with
 people are mapped to identities, how to set up each chat service, and how to
 run it.
 
+## Enable with curral.yaml
+
+Generate the [standalone profile](settings.md#first-local-query) and edit
+the existing `addons` block. Enable documents if the agent should search
+your semantic layer. Each file is relative to `curral.yaml`.
+
+```yaml
+addons:
+  documents:
+    enabled: true
+    config: addons/documents.yaml
+  agent:
+    enabled: true
+    config: addons/agent.yaml
+```
+
+Use the [agent template](../examples/init/standalone/addons/agent.yaml)
+and [agent schema](../schemas/agent.schema.json). Keep model, channel and
+session settings in `addons/agent.yaml`. The agent file retains its existing
+snake_case field names and resolves its own relative paths. It has no
+service version or mode header. The [documents file](documents.md) controls
+the semantic store, scope and validation.
+
+1. Use the agent image or a binary built with `-tags agent`. Install Pi
+   and provide its model credentials as described under [requirements](#requirements).
+2. Replace the example channel IDs, supply channel tokens through the
+   environment and map each person to a subject. Grant the subject a role
+   under `identities` in `users.yaml`. An existing Basic login with the
+   same display name does not grant a role to a chat subject.
+3. Keep `docs_write: false` until you have tested author permissions,
+   human approval and the document write policy. Put `session_dir` on
+   private durable storage and set a retention period.
+4. Run `curral doctor --config curral.yaml` as the service identity. Look
+   for missing roles, unavailable chart files and provider warnings.
+   This cannot verify external credentials or deliver a chat message.
+5. Start `curral serve --config curral.yaml`. Send a harmless question
+   from a mapped test account and confirm the identity in the audit log.
+
+A disabled agent reference leaves the file unread. Remove any legacy
+`--agent` or `CURRAL_AGENT` override when turning it off. Restart to change
+the reference or switch. See [reload behavior](#reload-and-restart) for
+changes inside the agent file. The [gateway agent workload](sql-workloads.md)
+is a reservation for SQL clients authenticated at the gateway. Enabling
+it does not launch this built-in chat service.
+
 ## What it is
 
 The built-in agent is a data analyst that answers in a chat. A person writes

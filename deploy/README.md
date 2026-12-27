@@ -1,5 +1,8 @@
 # Deploying on a server with Docker Compose
 
+To rehearse installation, scaling and recovery locally, use the
+[deployment lab](lab/README.md) and [Helm chart](../charts/curral/README.md).
+
 For the experimental SQL gateway, use [manual worker registration](cluster/MANUAL.md)
 on Docker and independent machines. Automatic worker scaling runs only on
 [Kubernetes](kubernetes/README.md).

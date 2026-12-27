@@ -24,6 +24,10 @@ import (
 )
 
 func runCluster(mode string, args []string) (err error) {
+	return runClusterService(mode, args, false)
+}
+
+func runClusterService(mode string, args []string, checkOnly bool) (err error) {
 	f, err := parseClusterFlags(mode, args)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
@@ -42,7 +46,7 @@ func runCluster(mode string, args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	inputs := []string{f.catalog, f.users, f.rowFilters, f.maskSaltFile, f.oidcProviders,
+	inputs := []string{f.configPath, f.peerCert, f.peerKey, f.catalog, f.users, f.rowFilters, f.maskSaltFile, f.oidcProviders,
 		f.clusterCA, f.clusterCert, f.clusterKey, f.tlsCert, f.tlsKey, f.workerFile, f.spillHTTPFS, f.snapshotManifest, f.snapshotKey, f.partitionJobs}
 	for _, path := range inputs {
 		if path != "" {
@@ -83,6 +87,11 @@ func runCluster(mode string, args []string) (err error) {
 	}
 	if err := validateClusterUsers(users, len(f.admission.Pools) > 0); err != nil {
 		return err
+	}
+	if mode == "gateway" && f.admission.Workloads {
+		if err := f.checkWorkloadOwners(users); err != nil {
+			return err
+		}
 	}
 	oidcConfigs, issuers, err := clusterOIDCConfigs(f)
 	if err != nil {
@@ -138,10 +147,12 @@ func runCluster(mode string, args []string) (err error) {
 	cfg := server.ClusterConfig{
 		Revision: revision, QueryTimeout: f.queryTimeout, Users: users, Issuers: issuers,
 		Workers: f.workerOrigins, WorkerResources: f.workerResources, ClientTLS: clientTLS,
-		WorkerID: f.workerID, GatewayName: f.gatewayName, Capacity: f.maxConcurrency,
+		WorkerFenceFile: f.workerFenceFile, WorkerID: f.workerID, GatewayName: f.gatewayName, Capacity: f.maxConcurrency,
 		Admission: f.admission, InteractivePrincipals: f.interactivePrincipals,
-		RoutingMode:      f.routingMode,
-		QuotaCoordinator: f.quotaCoordinator, QuotaEpoch: f.quotaEpoch,
+		WorkloadPrincipals: f.workloadPrincipals(),
+		RoutingMode:        f.routingMode,
+		QuotaCoordinator:   f.quotaCoordinator, QuotaEpoch: f.quotaEpoch,
+		GatewayJournal: f.gatewayJournal,
 	}
 	if f.partitionJobs != "" {
 		cfg.PartitionJobs, err = readPartitionJobs(f.partitionJobs, f.auditLog, cat)
@@ -195,7 +206,7 @@ func runCluster(mode string, args []string) (err error) {
 		if err != nil {
 			return errors.New("could not validate worker row filters against the catalog")
 		}
-		if f.workerTelemetry {
+		if f.workerTelemetry && !checkOnly {
 			telemetryCtx, stopTelemetry := context.WithCancel(ctx)
 			defer stopTelemetry()
 			cfg.Telemetry = telemetry.Start(telemetryCtx, spillDir)
@@ -208,9 +219,10 @@ func runCluster(mode string, args []string) (err error) {
 			}
 		}
 		var oidc auth.TokenAuthenticator
-		if len(oidcConfigs) == 1 {
+		// Discovery requires a live provider and runs only at startup.
+		if !checkOnly && len(oidcConfigs) == 1 {
 			oidc, err = auth.NewOIDC(ctx, oidcConfigs[0])
-		} else if len(oidcConfigs) > 1 {
+		} else if !checkOnly && len(oidcConfigs) > 1 {
 			oidc, err = auth.NewMultiOIDC(ctx, oidcConfigs)
 		}
 		if err != nil {
@@ -223,6 +235,15 @@ func runCluster(mode string, args []string) (err error) {
 		if err := snapshot.verify(); err != nil {
 			return err
 		}
+	}
+	if checkOnly {
+		if f.peerGateway != "" {
+			if _, err := clusterPeerTLS(f, clientTLS, listenerTLS); err != nil {
+				return err
+			}
+		}
+		log.Info("cluster configuration OK", "mode", mode)
+		return nil
 	}
 	sink, err := audit.Open(f.auditLog, f.auditQueue, log)
 	if err != nil {
@@ -262,17 +283,38 @@ func runCluster(mode string, args []string) (err error) {
 	if f.gatewayMetricsListen != "" {
 		cfg.RegisterGatewayMetrics = func(h http.Handler) { metricsHandler = h }
 	}
+	var peerSrv *http.Server
+	if f.peerGateway != "" {
+		peerTLS, err := clusterPeerTLS(f, clientTLS, listenerTLS)
+		if err != nil {
+			return err
+		}
+		cfg.PeerGateway, cfg.PeerClientName = f.peerGateway, f.peerClientName
+		cfg.RegisterPeerServer = func(ps *http.Server) { peerSrv = ps; ps.TLSConfig = peerTLS }
+	}
+	var listener net.Listener
 	if mode == "gateway" {
 		handler, err = srv.GatewayHandler(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		listener, err = net.Listen("tcp", f.listen)
+		if err != nil {
+			return fmt.Errorf("--listen: %w", err)
+		}
 	} else {
-		handler, err = srv.WorkerHandler(ctx, cfg)
-	}
-	if err != nil {
-		return err
-	}
-	listener, err := net.Listen("tcp", f.listen)
-	if err != nil {
-		return fmt.Errorf("--listen: %w", err)
+		// The audit sink now exists even if both paths were initially absent.
+		if f.workerFenceFile != "" {
+			if err := verifyClusterAuditPath(f.workerFenceFile, append(inputs, f.auditLog), snapshots); err != nil {
+				return fmt.Errorf("--worker-fence-file: %w", err)
+			}
+		}
+		listener, handler, err = listenClusterWorker(ctx, f.listen, func() (http.Handler, error) {
+			return srv.WorkerHandler(ctx, cfg)
+		})
+		if err != nil {
+			return err
+		}
 	}
 	defer listener.Close()
 	if listenerTLS == nil && !listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
@@ -280,7 +322,15 @@ func runCluster(mode string, args []string) (err error) {
 	}
 	httpSrv := publicHTTPServer(f.serveFlags, handler)
 	httpSrv.TLSConfig = listenerTLS
-	serveErr := make(chan error, 2)
+	serveErr := make(chan error, 3)
+	var peerListener net.Listener
+	if peerSrv != nil {
+		peerListener, err = net.Listen("tcp", f.peerListen)
+		if err != nil {
+			return fmt.Errorf("--peer-listen: %w", err)
+		}
+		defer peerListener.Close()
+	}
 	var metricsSrv *http.Server
 	if f.gatewayMetricsListen != "" {
 		if metricsHandler == nil {
@@ -301,6 +351,9 @@ func runCluster(mode string, args []string) (err error) {
 			serveErr <- fmt.Errorf("gateway metrics: %w", metricsSrv.Serve(metricsListener))
 		}()
 		log.Info("gateway metrics listening", "addr", metricsListener.Addr())
+	}
+	if peerSrv != nil {
+		go func() { serveErr <- fmt.Errorf("gateway peer: %w", peerSrv.ServeTLS(peerListener, "", "")) }()
 	}
 	go func() {
 		if listenerTLS == nil {
@@ -345,6 +398,11 @@ func runCluster(mode string, args []string) (err error) {
 	if shutdownErr := httpSrv.Shutdown(shutdown); shutdownErr != nil {
 		err = errors.Join(err, shutdownErr, httpSrv.Close())
 	}
+	if peerSrv != nil {
+		if shutdownErr := peerSrv.Shutdown(shutdown); shutdownErr != nil {
+			err = errors.Join(err, shutdownErr, peerSrv.Close())
+		}
+	}
 	if metricsSrv != nil {
 		if shutdownErr := metricsSrv.Shutdown(shutdown); shutdownErr != nil {
 			err = errors.Join(err, shutdownErr, metricsSrv.Close())
@@ -357,6 +415,25 @@ func runCluster(mode string, args []string) (err error) {
 		return errors.Join(err, drain.Err())
 	}
 	return err
+}
+
+// Bind before constructing the worker. A failed bind must not rotate
+// the only durable record of an uncertain predecessor.
+func listenClusterWorker(ctx context.Context, addr string, create func() (http.Handler, error)) (net.Listener, http.Handler, error) {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("--listen: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		listener.Close()
+		return nil, nil, err
+	}
+	handler, err := create()
+	if err != nil {
+		listener.Close()
+		return nil, nil, err
+	}
+	return listener, handler, nil
 }
 
 func clusterOIDCConfigs(f *clusterFlags) ([]auth.OIDCConfig, []string, error) {

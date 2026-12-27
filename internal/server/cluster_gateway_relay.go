@@ -17,14 +17,20 @@ import (
 // relay returns the dispatch audit status and whether the public stream
 // must be aborted after audit. No application body is buffered or replayed.
 func (p *gatewayPool) relay(w http.ResponseWriter, ctx context.Context, node *gatewayNode, slot gateway.Reservation, ticket clusterTicket, data []byte, stream bool, ev *audit.Event) (int, bool) {
+	// Interrupt stalled reads on a dead boot without canceling the caller.
+	// Only the caller's context determines public disconnect/timeout status.
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(node.exit, cancel)
+	defer stop()
 	var connected atomic.Bool
 	var denied atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
 	lease, _ := ctx.Value(clusterQuotaKey{}).(quotaReservation)
 	if lease != nil {
-		trace.Got1xxResponse = p.quotaTrace(ctx, node, ticket, lease, &denied)
+		trace.Got1xxResponse = p.quotaTrace(workerCtx, node, ticket, lease, &denied)
 	}
-	ctx = httptrace.WithClientTrace(ctx, trace)
+	workerCtx = httptrace.WithClientTrace(workerCtx, trace)
 	done := false
 	defer func() {
 		if done || !connected.Load() {
@@ -49,10 +55,10 @@ func (p *gatewayPool) relay(w http.ResponseWriter, ctx context.Context, node *ga
 		}
 		return code, committed
 	}
-	if gatewayContextStatus(ctx) != 0 {
+	if node.fenced() || gatewayContextStatus(ctx) != 0 {
 		return fail()
 	}
-	resp, err := p.request(ctx, node.origin+"/internal/v1/execute", data)
+	resp, err := p.request(workerCtx, node.origin+"/internal/v1/execute", data)
 	if err != nil {
 		return fail()
 	}
@@ -66,6 +72,11 @@ func (p *gatewayPool) relay(w http.ResponseWriter, ctx context.Context, node *ga
 		done = len(rejects) == 1 && rejects[0] == "1" && (resp.StatusCode == 400 || resp.StatusCode == 403 || resp.StatusCode == 409)
 		return fail()
 	}
+	return relayGatewayResponse(w, workerCtx, resp, stream, ev, ticket.InstanceID+"/"+ticket.RequestID, &done, &committed, fail)
+}
+
+// Both hops require explicit completion before a stream is considered successful.
+func relayGatewayResponse(w http.ResponseWriter, ctx context.Context, resp *http.Response, stream bool, ev *audit.Event, proofID string, done, committed *bool, fail func() (int, bool)) (int, bool) {
 	if resp.StatusCode == 503 && resp.Header.Get("Retry-After") == "1" {
 		w.Header().Set("Retry-After", "1")
 	}
@@ -88,17 +99,17 @@ func (p *gatewayPool) relay(w http.ResponseWriter, ctx context.Context, node *ga
 		w.Header().Set(partitionPolicyHeader, proof[0])
 	}
 	if stream {
-		w.Header().Set("Trailer", "X-Curral-Row-Count, X-Curral-Error")
+		w.Header().Add("Trailer", "X-Curral-Row-Count, X-Curral-Error")
 	}
 	w.WriteHeader(resp.StatusCode)
-	committed = true
+	*committed = true
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if readErr == io.EOF {
 			values := resp.Trailer.Values("X-Curral-Complete")
-			done = len(values) == 1 && values[0] == ticket.InstanceID+"/"+ticket.RequestID
+			*done = len(values) == 1 && values[0] == proofID
 		}
 		if gatewayContextStatus(ctx) != 0 {
 			return fail()
@@ -117,7 +128,7 @@ func (p *gatewayPool) relay(w http.ResponseWriter, ctx context.Context, node *ga
 			break
 		}
 	}
-	if !done || gatewayContextStatus(ctx) != 0 {
+	if !*done || gatewayContextStatus(ctx) != 0 {
 		return fail()
 	}
 	if stream {

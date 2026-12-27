@@ -32,11 +32,13 @@ type sqlGateway struct {
 	issuers          []string
 	invalid          atomic.Bool
 	interactive      map[string]bool
+	workloads        map[string]gateway.Class
 	metrics          *gatewayMetrics
 	routing          *routingHistory
 	queued           bool
 	quotas           clusterQuotaLedger
 	coordinator      *quotaClient
+	peer             *gatewayPeer
 	jobs             map[string]partition.Job
 	jobSlots         chan struct{}
 	jobIdentityLimit int
@@ -54,7 +56,7 @@ func (s *Server) GatewayHandler(ctx context.Context, cfg ClusterConfig) (http.Ha
 	if _, err := hex.DecodeString(cfg.Revision); err != nil || len(cfg.Revision) != 64 || strings.ToLower(cfg.Revision) != cfg.Revision {
 		return nil, errors.New("invalid gateway revision")
 	}
-	if s.Docs != nil || s.MCPEnabled || cfg.WorkerID != "" || cfg.GatewayName != "" || cfg.Capacity != 0 || cfg.Telemetry != nil {
+	if s.Docs != nil || s.MCPEnabled || cfg.WorkerFenceFile != "" || cfg.WorkerID != "" || cfg.GatewayName != "" || cfg.Capacity != 0 || cfg.Telemetry != nil {
 		return nil, errors.New("unsupported gateway settings")
 	}
 	if err := gateway.ValidateResources(cfg.Admission.Pools, cfg.WorkerResources); err != nil {
@@ -87,6 +89,11 @@ func (s *Server) GatewayHandler(ctx context.Context, cfg ClusterConfig) (http.Ha
 			}
 		}
 	}
+	workloads, err := cfg.WorkloadPrincipals.Bindings(cfg.Admission, cfg.InteractivePrincipals)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Admission.Workloads = workloads != nil
 	interactive := make(map[string]bool)
 	for _, key := range cfg.InteractivePrincipals {
 		method, name, ok := strings.Cut(key, ":")
@@ -102,12 +109,33 @@ func (s *Server) GatewayHandler(ctx context.Context, cfg ClusterConfig) (http.Ha
 	if err != nil {
 		return nil, err
 	}
-	pool, err := newGatewayPool(ctx, cfg, &s.requests)
+	peer, err := newGatewayPeer(cfg)
 	if err != nil {
 		return nil, err
 	}
-	g := &sqlGateway{coordinator: coordinator, s: s, config: config, pool: pool, revision: cfg.Revision, issuers: slices.Clone(cfg.Issuers),
-		interactive: interactive, queued: cfg.Admission.QueuePerClass > 0}
+	var journal *gatewayJournal
+	if cfg.GatewayJournal != "" {
+		if coordinator == nil {
+			return nil, errors.New("gateway journal requires quota coordination")
+		}
+		journal, err = openGatewayJournal(cfg.GatewayJournal, cfg.QuotaEpoch, cfg.Revision)
+		if err != nil {
+			return nil, errors.New("cannot open gateway journal, verify exclusive storage, epoch and revision")
+		}
+	}
+	pool, err := newGatewayPool(ctx, cfg, &s.requests)
+	if err != nil {
+		if journal != nil {
+			journal.close()
+		}
+		return nil, err
+	}
+	if journal != nil {
+		pool.recovery = newGatewayRecovery(journal, coordinator, pool)
+		go pool.recovery.run(ctx, s)
+	}
+	g := &sqlGateway{peer: peer, coordinator: coordinator, s: s, config: config, pool: pool, revision: cfg.Revision, issuers: slices.Clone(cfg.Issuers),
+		interactive: interactive, workloads: workloads, queued: cfg.Admission.QueuePerClass > 0}
 	if cfg.RoutingMode != "" && cfg.RoutingMode != "off" {
 		g.routing = newRoutingHistory(ctx, cfg.RoutingMode)
 		if capacityRouting(cfg.RoutingMode) {
@@ -117,6 +145,9 @@ func (s *Server) GatewayHandler(ctx context.Context, cfg ClusterConfig) (http.Ha
 	if cfg.RegisterGatewayMetrics != nil {
 		g.metrics = newGatewayMetrics(pool, g.routing)
 		cfg.RegisterGatewayMetrics(g.metrics.handler)
+	}
+	if peer != nil {
+		cfg.RegisterPeerServer(g.peerServer(ctx))
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
@@ -189,7 +220,7 @@ func (w *gatewayDeadlineWriter) SetWriteDeadline(t time.Time) error {
 }
 
 func (g *sqlGateway) localReady() bool {
-	return !g.invalid.Load() && g.config == g.s.currentConfig() && g.s.Audit.Healthy() == nil
+	return !g.invalid.Load() && g.config == g.s.currentConfig() && g.s.Audit.Healthy() == nil && g.pool.recovery.ready()
 }
 
 func (g *sqlGateway) capabilities(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -290,6 +321,13 @@ func (g *sqlGateway) admissionIdentity(p *auth.Principal) (gateway.Class, string
 	owner := p
 	if p.Actor != "" {
 		owner = &auth.Principal{Method: auth.MethodAPIKey, Name: p.Actor}
+	}
+	if g.workloads != nil {
+		class := g.workloads[owner.Method+":"+owner.Name]
+		if class == "" {
+			class = gateway.Default
+		}
+		return class, owner.IdentityKey()
 	}
 	class := gateway.Batch
 	if (owner.Method == auth.MethodBasic || owner.Method == auth.MethodAPIKey) && g.interactive[owner.Method+":"+owner.Name] {
@@ -439,6 +477,26 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 			reject(403, "partition authorization changed")
 			return
 		}
+		hop, forwarded := r.Context().Value(peerHopKey{}).(peerHop)
+		if g.peer != nil && fragment == nil && op == "query" {
+			q := args.(queryRequest)
+			eligible := peerEligible(r, principal, q)
+			if forwarded {
+				if !eligible || hop.class != class || hop.identity != peerIdentity(principal) {
+					reject(403, "peer identity or class mismatch")
+					return
+				}
+				// The probe did not reserve a slot. A competing request may
+				// have taken it since. Let normal bounded admission handle
+				// contention under the original queue deadline.
+				if ready, _ := g.pool.peerCapacity(class); !ready {
+					reject(503, "no worker capacity")
+					return
+				}
+			} else if eligible && g.spill(w, r, class, principal, q, ev) {
+				return
+			}
+		}
 		if q, ok := args.(queryRequest); ok && fragment == nil && g.routing != nil && !q.DryRun {
 			admission, route = g.routing.prepare(admission, g.pool, class, principal, q)
 		}
@@ -483,6 +541,8 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 			reject(503, "gateway unavailable")
 			return
 		}
+		ticket := clusterTicket{Version: clusterVersion, Revision: g.revision, WorkerID: slot.WorkerID,
+			InstanceID: node.pin.InstanceID, RequestID: requestID(r), DeadlineMS: deadline.UnixMilli()}
 		if dedicated {
 			if g.pool.pools[slot.WorkerID] != class {
 				slot.Release()
@@ -493,7 +553,7 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 			// so an uncertain cancellation cannot free either reservation.
 			var lease quotaReservation
 			if g.coordinator != nil {
-				lease, err = g.coordinator.acquire(r.Context(), quotaAdmissionFor(s, p), limits)
+				lease, err = g.coordinator.acquireTracked(r.Context(), quotaAdmissionFor(s, p), limits, g.pool.recovery, ticket)
 			} else if local, ok := g.quotas.acquire(s, p, limits); ok {
 				lease = local
 			} else {
@@ -514,9 +574,8 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 		}
 		ev.WorkerID, ev.WorkerInstance = slot.WorkerID, node.pin.InstanceID
 		call := clusterCall{
-			clusterTicket: clusterTicket{Version: clusterVersion, Revision: g.revision, WorkerID: slot.WorkerID,
-				InstanceID: node.pin.InstanceID, RequestID: requestID(r), DeadlineMS: deadline.UnixMilli()},
-			ClientIP: s.clientIP(r), Principal: principal, Op: wireOp, Args: raw,
+			clusterTicket: ticket,
+			ClientIP:      s.clientIP(r), Principal: principal, Op: wireOp, Args: raw,
 		}
 		data, err := gatewayMarshal(call)
 		if err != nil || int64(len(data)) > 6*s.MaxBody+65536 {
@@ -536,6 +595,9 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 		if route != nil {
 			route.dispatched(g.pool, node)
 			dispatched = time.Now()
+		}
+		if forwarded && g.metrics != nil {
+			g.metrics.accepted.Inc()
 		}
 		status, abort := g.pool.relay(out, r.Context(), node, slot, call.clusterTicket, data, stream, ev)
 		if route != nil && !abort && status == http.StatusOK && ev.Error == "" && r.Context().Err() == nil {

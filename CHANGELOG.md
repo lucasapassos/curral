@@ -10,8 +10,33 @@ notes are taken from its section here.
 - Return cancellation or deadline status when DuckDB reports a native
   interrupt after the query context has ended. This also covers Flight SQL.
 
+### Configuration
+
+- [Versioned service settings](docs/settings.md), init profiles, local diagnostics,
+  editor schemas and a [generated reference](docs/settings-reference.md).
+- Separate [documents](docs/documents.md) and [agent](docs/agent.md) add-on files.
+- [Workload reservations](docs/sql-workloads.md) for authenticated dashboard,
+  ETL and agent clients on shared gateways.
+- [Helm deployment profiles](charts/curral/README.md) with optional service
+  files, per-pool resource budgets, scaling bounds and configurable storage.
+
 ### Added
 
+- [Opt-in Linux quota journal](docs/sql-gateway-recovery.md#gateway-restart-recovery)
+  for gateway restarts. The Kubernetes operator preserves worker inventory
+  during recovery and reports the measured startup horizon for burst decisions.
+- Optional Kubernetes gateway shard isolation and [local resilience and
+  capacity drills](docs/sql-gateway-wave1.md) for worker, gateway, network,
+  node and quorum failures.
+- [Gateway operations](docs/sql-gateway-operations.md) with opt-in Linux
+  worker restart proofs, persistent quota coordination through etcd,
+  authenticated one-hop overflow, Kubernetes backlog scaling and
+  `curral cluster` administration. The lab includes failover drills
+  and open-loop load with deadlines measured from scheduled arrivals.
+
+- [Helm chart](charts/curral/README.md) and a [rootless deployment lab](deploy/lab/README.md)
+  for the experimental gateway, with synthetic Iceberg snapshots, workload
+  comparisons, Prometheus and Grafana, TLS rotation and recovery drills.
 - Experimental `curral gateway` and `curral worker` commands for routing
   HTTP reads across mutually authenticated workers with identical read-only
   DuckDB snapshots. The gateway supports bounded queues, class reservations,

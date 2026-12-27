@@ -73,11 +73,10 @@ type coordinatedLease struct {
 	inspected bool
 }
 
-// No TTL, snapshot restore or epoch input. Losing this map fences the
-// entire generation. A lost acquire reply can therefore strand capacity
-// but cannot let two queries share it.
+// In persistent mode each transaction uses a private copy of the ledger.
 type quotaCoordinator struct {
 	gateway, epoch string
+	store          *quotaEtcd
 	mu             sync.Mutex
 	revision       string
 	ledger         clusterQuotaLedger
@@ -110,7 +109,13 @@ func (c *quotaCoordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	lease, status := c.apply(q)
+	var lease string
+	var status int
+	if c.store != nil {
+		lease, status = c.store.apply(r.Context(), c.epoch, q)
+	} else {
+		lease, status = c.apply(q)
+	}
 	if status != 200 {
 		w.WriteHeader(status)
 		return

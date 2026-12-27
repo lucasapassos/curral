@@ -1,0 +1,87 @@
+{
+  "uid": "curral-lab-gateways",
+  "title": "Curral Lab · Gateways",
+  "tags": ["curral", "lab"],
+  "schemaVersion": 41,
+  "editable": false,
+  "refresh": "5s",
+  "time": {"from": "now-15m", "to": "now"},
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "Scrape status and degradation",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "curral-lab-prometheus"},
+      "fieldConfig": {"defaults": {"min": 0, "max": 1}},
+      "targets": [
+        {"refId": "A", "expr": "up{job=\"curral-gateways\"}", "legendFormat": "{{gateway}} up"},
+        {"refId": "B", "expr": "curral_gateway_degraded{job=\"curral-gateways\"}", "legendFormat": "{{gateway}} degraded"}
+      ]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Ready workers and total capacity",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "curral-lab-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "curral_gateway_ready_workers{job=\"curral-gateways\"}", "legendFormat": "{{gateway}} ready workers"},
+        {"refId": "B", "expr": "curral_gateway_capacity{job=\"curral-gateways\"}", "legendFormat": "{{gateway}} total slots"},
+        {"refId": "C", "expr": "curral_gateway_pool_capacity{job=\"curral-gateways\"}", "legendFormat": "{{gateway}} {{class}} dedicated slots"}
+      ]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Active executions and admission queue",
+      "gridPos": {"x": 0, "y": 7, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "curral-lab-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "curral_gateway_active{job=\"curral-gateways\"}", "legendFormat": "{{gateway}} {{class}} active"},
+        {"refId": "B", "expr": "curral_gateway_queued{job=\"curral-gateways\"}", "legendFormat": "{{gateway}} {{class}} queued"}
+      ]
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "Admission attempts by HTTP status",
+      "gridPos": {"x": 12, "y": 7, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "curral-lab-prometheus"},
+      "description": "Counters appear with query traffic. Rates use a one-minute window.",
+      "fieldConfig": {"defaults": {"unit": "reqps"}},
+      "targets": [
+        {"refId": "A", "expr": "rate(curral_gateway_requests_total{job=\"curral-gateways\"}[1m])", "legendFormat": "{{gateway}} {{class}} HTTP {{status}}"}
+      ]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "Gateway latency p95 by stage",
+      "gridPos": {"x": 0, "y": 15, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "curral-lab-prometheus"},
+      "description": "Queue, first byte and total duration appear with query traffic.",
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.95, sum by (le, gateway, class, stage) (rate(curral_gateway_duration_seconds_bucket{job=\"curral-gateways\"}[1m])))", "legendFormat": "{{gateway}} {{class}} {{stage}}"}
+      ]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Worker telemetry and pressure",
+      "gridPos": {"x": 12, "y": 15, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "curral-lab-prometheus"},
+      "fieldConfig": {"defaults": {"min": 0, "max": 1}},
+      "targets": [
+        {"refId": "A", "expr": "curral_gateway_worker_pressure_valid{job=\"curral-gateways\"}", "legendFormat": "{{worker}} telemetry fresh"},
+        {"refId": "B", "expr": "curral_gateway_worker_pressure_hot{job=\"curral-gateways\"}", "legendFormat": "{{worker}} under pressure"}
+      ]
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Accepted inventory generation",
+      "gridPos": {"x": 0, "y": 23, "w": 12, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "curral-lab-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "curral_gateway_inventory_generation{job=\"curral-gateways\"}", "legendFormat": "{{gateway}}"}
+      ]
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "Firing alerts",
+      "gridPos": {"x": 12, "y": 23, "w": 12, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "curral-lab-prometheus"},
+      "fieldConfig": {"defaults": {"min": 0, "max": 1}},
+      "targets": [
+        {"refId": "A", "expr": "ALERTS{job=\"curral-gateways\",alertstate=\"firing\"}", "legendFormat": "{{alertname}} {{gateway}} {{class}}"}
+      ]
+    }
+  ]
+}

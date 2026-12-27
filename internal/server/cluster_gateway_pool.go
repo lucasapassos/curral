@@ -34,7 +34,13 @@ type gatewayNode struct {
 	lastOK     time.Time
 	pressure   *workerPressure
 	rejected   bool
+	exit       context.Context // canceled only by authenticated proof of this boot's exit
+	proveExit  context.CancelFunc
 	pending    map[clusterTicket]*pendingCancel
+}
+
+func (n *gatewayNode) fenced() bool {
+	return n.exit != nil && n.exit.Err() != nil
 }
 
 type gatewayPool struct {
@@ -54,8 +60,10 @@ type gatewayPool struct {
 	nodes      map[string]*gatewayNode
 	expires    time.Time
 	lastPin    map[string]clusterReady
-	seen       map[string]bool // instance ID -> protocol rejection
+	seen       map[string]bool // instance ID -> rejected or proven dead
 	retrySlots chan struct{}
+	recovered  atomic.Uint64
+	recovery   *gatewayRecovery
 }
 
 func gatewayTransport(c *tls.Config) (*http.Transport, error) {
@@ -200,7 +208,7 @@ func (p *gatewayPool) control(ctx context.Context, endpoint string, data []byte,
 	return resp.Header
 }
 
-func (p *gatewayPool) probe(ctx context.Context, origin string) (clusterReady, *workerPressure, bool) {
+func (p *gatewayPool) probe(ctx context.Context, origin string) (clusterReady, *workerPressure, string, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var info clusterReady
@@ -208,5 +216,9 @@ func (p *gatewayPool) probe(ctx context.Context, origin string) (clusterReady, *
 	headers := p.control(ctx, origin+"/readyz", nil, &info)
 	_, err := hex.DecodeString(info.InstanceID)
 	ok := headers != nil && ctx.Err() == nil && strings.ToLower(info.InstanceID) == info.InstanceID && info.Version == clusterVersion && info.Capacity > 0 && info.Capacity <= math.MaxInt/gatewayPinLimit && len(info.InstanceID) == 32 && err == nil
-	return info, parsePressure(headers, started, p.resources[info.WorkerID]), ok
+	var predecessor string
+	if values := headers.Values(predecessorHeader); len(values) == 1 {
+		predecessor = values[0]
+	}
+	return info, parsePressure(headers, started, p.resources[info.WorkerID]), predecessor, ok
 }

@@ -46,14 +46,29 @@ func (w *gatewayFirstWrite) Write(b []byte) (int, error) {
 // Worker labels come from the fixed pool map, never from requests or
 // dynamically discovered instances. Client identities never appear.
 type gatewayMetrics struct {
-	handler  http.Handler
-	duration *prometheus.HistogramVec
-	requests *prometheus.CounterVec
+	saturated, accepted prometheus.Counter
+	handler             http.Handler
+	duration            *prometheus.HistogramVec
+	requests            *prometheus.CounterVec
 }
 
 func newGatewayMetrics(pool *gatewayPool, routing *routingHistory) *gatewayMetrics {
 	snapshot := pool.snapshot
 	reg := prometheus.NewRegistry()
+	if r := pool.recovery; r != nil {
+		reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "curral_gateway_journal_pending", Help: "Unresolved journal entries blocking gateway admission.",
+		}, func() float64 { return float64(r.count()) }), prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "curral_gateway_journal_recovered_total", Help: "Quota journal entries reconciled after restart or ambiguous release.",
+		}, func() float64 { return float64(r.recovered.Load()) }), prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "curral_gateway_journal_failed", Help: "Persistent journal I/O failure blocking admission.",
+		}, func() float64 {
+			if r.failed.Load() {
+				return 1
+			}
+			return 0
+		}))
+	}
 	if routing != nil {
 		reg.MustRegister(routing.decisions, routing.observations, routing.cost, routing.capacity)
 		if routing.adaptive != nil {
@@ -61,7 +76,9 @@ func newGatewayMetrics(pool *gatewayPool, routing *routingHistory) *gatewayMetri
 		}
 	}
 	m := &gatewayMetrics{
-		handler: promhttp.HandlerFor(reg, promhttp.HandlerOpts{}),
+		saturated: prometheus.NewCounter(prometheus.CounterOpts{Name: "curral_gateway_peer_local_saturated_total", Help: "Eligible public reads finding all healthy local class slots occupied."}),
+		accepted:  prometheus.NewCounter(prometheus.CounterOpts{Name: "curral_gateway_peer_accepted_total", Help: "Incoming peer reads admitted to worker dispatch after quota and audit reservation."}),
+		handler:   promhttp.HandlerFor(reg, promhttp.HandlerOpts{}),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "curral_gateway_requests_total", Help: "Admission attempts by final gateway status, including pre-dispatch refusals.",
 		}, []string{"class", "status"}),
@@ -69,7 +86,20 @@ func newGatewayMetrics(pool *gatewayPool, routing *routingHistory) *gatewayMetri
 			Name: "curral_gateway_duration_seconds", Help: "Seconds waiting for admission, or from arrival to first body write or request completion.",
 		}, []string{"class", "stage"}),
 	}
-	reg.MustRegister(m.requests, m.duration, collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	reg.MustRegister(m.saturated, m.accepted, m.requests, m.duration, collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "curral_gateway_uncertain_pending", Help: "Unconfirmed reservations awaiting cancellation or worker exit proof.",
+	}, func() float64 {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		pending := 0
+		for _, n := range pool.nodes {
+			pending += len(n.pending)
+		}
+		return float64(pending)
+	}), prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "curral_gateway_uncertain_recovered_total", Help: "Unconfirmed reservations released through worker exit proof.",
+	}, func() float64 { return float64(pool.recovered.Load()) }))
 	if len(pool.pools) > 0 {
 		reg.MustRegister(&inventoryCollector{pool: pool})
 	}
@@ -85,7 +115,7 @@ func newGatewayMetrics(pool *gatewayPool, routing *routingHistory) *gatewayMetri
 		}
 		return 0
 	})
-	for _, class := range []gateway.Class{gateway.Interactive, gateway.Batch} {
+	for class := range pool.scheduler.Snapshot().Active {
 		labels := prometheus.Labels{"class": string(class)}
 		gauge("pool_capacity", "Healthy slots dedicated to this class, zero for shared workers.", labels, func(s gateway.Snapshot) int { return s.PoolCapacity[class] })
 		gauge("active", "Occupied slots including unconfirmed executions.", labels, func(s gateway.Snapshot) int { return s.Active[class] })

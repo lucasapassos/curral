@@ -28,6 +28,7 @@ type clusterWorker struct {
 	server      *Server
 	cfg         ClusterConfig
 	ready       clusterReady
+	predecessor string
 	access      *accessConfig
 	auth        *auth.Authenticator
 	lifetime    context.Context
@@ -45,7 +46,7 @@ func (s *Server) WorkerHandler(ctx context.Context, cfg ClusterConfig) (http.Han
 	if _, err := hex.DecodeString(cfg.Revision); err != nil || len(cfg.Revision) != 64 || strings.ToLower(cfg.Revision) != cfg.Revision {
 		return nil, errors.New("invalid worker revision")
 	}
-	if len(cfg.PartitionJobs) != 0 || cfg.RoutingMode != "" || len(cfg.Workers) != 0 || cfg.ClientTLS != nil || s.MCPEnabled || s.MaxRows < 0 || len(s.Engine.CachedDatabases()) != 0 {
+	if cfg.GatewayJournal != "" || len(cfg.PartitionJobs) != 0 || cfg.RoutingMode != "" || len(cfg.Workers) != 0 || cfg.ClientTLS != nil || s.MCPEnabled || s.MaxRows < 0 || len(s.Engine.CachedDatabases()) != 0 {
 		return nil, errors.New("unsupported worker settings")
 	}
 	if err := gateway.ValidateResources(cfg.Admission.Pools, cfg.WorkerResources); err != nil {
@@ -81,13 +82,23 @@ func (s *Server) WorkerHandler(ctx context.Context, cfg ClusterConfig) (http.Han
 			return nil, errors.New("worker requires read-only DuckDB attachments")
 		}
 	}
-	var id [16]byte
-	rand.Read(id[:])
+	var instance, predecessor string
+	if cfg.WorkerFenceFile != "" {
+		var err error
+		instance, predecessor, err = workerFence(cfg.WorkerFenceFile, cfg.WorkerID, cfg.Revision)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var id [16]byte
+		rand.Read(id[:])
+		instance = hex.EncodeToString(id[:])
+	}
 	return &clusterWorker{
-		server: s, cfg: cfg, lifetime: ctx, access: s.currentConfig(), auth: auth.New(cfg.Users, 0),
+		predecessor: predecessor, server: s, cfg: cfg, lifetime: ctx, access: s.currentConfig(), auth: auth.New(cfg.Users, 0),
 		ready: clusterReady{
 			Version: clusterVersion, WorkerID: cfg.WorkerID, Revision: cfg.Revision,
-			Capacity: cfg.Capacity, InstanceID: hex.EncodeToString(id[:]),
+			Capacity: cfg.Capacity, InstanceID: instance,
 		},
 	}, nil
 }
@@ -134,6 +145,9 @@ func (h *clusterWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if sample, ok := h.cfg.Telemetry(); ok {
 					setPressureHeader(w.Header(), sample)
 				}
+			}
+			if h.predecessor != "" {
+				w.Header().Set(predecessorHeader, h.predecessor)
 			}
 			writeJSON(w, http.StatusOK, h.ready)
 			return

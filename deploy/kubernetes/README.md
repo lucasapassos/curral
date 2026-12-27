@@ -1,5 +1,9 @@
 # Kubernetes worker scaling
 
+For an automated rehearsal run [the local lab](../lab/README.md).
+For a Helm release see [the chart](../../charts/curral/README.md). The
+standalone renderer below remains the reference for the generated objects.
+
 This experimental deployment scales **workers**. Send HTTPS traffic to
 Service `curral` on port 8443. Each gateway has a fixed, single-replica
 StatefulSet and owns two exclusive worker StatefulSets, one per class.
@@ -91,6 +95,10 @@ If the epoch file has not appeared, inspect the coordinator and repeat
 `deploy_pair` after the file is available. Check the Service endpoints,
 worker placement and actual query results before admitting clients.
 
+The following sizes and file names are reference renderer defaults.
+For custom resources, engine limits, queues, Secret keys, persistent storage
+and per-class scaling, use the [Helm profile settings](../../charts/curral/README.md#sizing-and-configuration).
+
 * Each pool starts with a floor of one plus `--interactive-warm` or
   `--batch-warm` (default zero). Maxima default to two each, range 1–32.
   Changes to the global ID map require a coordinated rollout. Use
@@ -114,6 +122,22 @@ worker placement and actual query results before admitting clients.
   It still reconciles the declared floor and outstanding changes.
 
 ## Reconciliation and recovery
+
+With the optional [gateway journal](../../docs/sql-gateway-recovery.md#gateway-restart-recovery),
+the operator suspends inventory withdrawal and replica deletion while
+recovery is pending or the journal reports failure. It may still provision
+an already published target needed to reach an original worker. Reconciliation
+requires fresh acknowledgements before any later deletion.
+
+After three successful boots the policy can defer growth due solely to
+high utilization with free slots, for up to the measured startup horizon
+from the first high sample, capped at 15 seconds. Saturation, slow waits,
+backlog, refusals and resource pressure can still drive growth. With one
+slot per worker and a maximum of two workers, full utilization triggers
+the normal reaction. Forecasting still requires recurring demand, a
+measured startup horizon, confidence and budget. Compare `decision`,
+`growth_deferred` and `ready` events in the operator log. A forecast is
+useful only if the new capacity can serve the next burst.
 
 The initializer reads replica counts and writes generation 1 on a new
 gateway Pod. A sidecar restart reuses the same Pod's inventory. The
@@ -141,11 +165,12 @@ missing endpoints, stalled Pods and exhausted storage. A gateway loses
 Service readiness if a class loses all capacity or quota readiness fails.
 Check gateway metrics on Pod loopback port 9090. If drain history is lost,
 keep the worker alive, block dispatch and reconcile outstanding attempts
-from worker and audit records. A fresh gateway cannot prove completion of
-its predecessor's work. Avoid forced Pod deletion and concurrent old and
+from worker and audit records. A gateway restart alone cannot prove completion.
+For recorded leases, restore the [gateway journal and original inventory](../../docs/sql-gateway-recovery.md#gateway-restart-recovery).
+Avoid forced Pod deletion and concurrent old and
 new instances. Never retry a query of uncertain outcome automatically.
 
-**Quota recovery is coordinated.** One in-memory coordinator serves both
+**In-memory quota recovery.** One in-memory coordinator serves both
 gateways. Losing it or changing its epoch blocks new admissions. A
 container restart cannot overwrite the existing epoch. Follow the
 [recovery procedure](../../docs/sql-gateway.md#coordinate-dedicated-pools-across-gateways).
@@ -204,6 +229,10 @@ kubectl -n "$ns" get sts
 
 Expect an interactive success during the long batch, a cross-gateway 429
 for the same identity, a second batch success and quota release. Confirm
-the pool actually returns to one replica. After the test stop both forwards,
+the pool actually returns to one replica. The `grew` timer starts at the
+first batch submission and includes the second batch probe. The `withdrawn`
+timer starts after the first batch finishes and ends once the gateway
+reports one ready batch slot again. Confirm Pod deletion separately.
+After the test stop both forwards,
 delete only the disposable namespace and securely discard its private
 fixture directory.

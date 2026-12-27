@@ -1,0 +1,6 @@
+# Mount the same immutable, cleanly closed snapshot on both nodes.
+databases:
+  - name: sales
+    path: /srv/snapshots/sales.duckdb
+    options: {READ_ONLY: true}
+default: sales

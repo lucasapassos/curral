@@ -1,0 +1,37 @@
+version: 1
+mode: gateway
+catalog: catalog.yaml
+auth:
+  users: users.yaml
+authorization:
+  policies: [policies/policy.rego, policies/roles.yaml]
+server:
+  tls:
+    cert: tls/public.pem
+    key: tls/public.key
+gateway:
+  listen: 127.0.0.1:8443
+  discovery:
+    type: file
+    path: cluster/workers.json
+  queue:
+    perClass: 8
+    perIdentity: 2
+    timeout: 5s
+  workloads:
+    dashboards:
+      slots: 1
+      principals: ["basic:reader"]
+cluster:
+  tls:
+    ca: tls/ca.pem
+    cert: tls/gateway.pem
+    key: tls/gateway.key
+engine:
+  threads: 2
+  memoryLimit: 512MB
+limits:
+  queryTimeout: 30s
+audit:
+  sql: hash
+  destination: gateway.jsonl

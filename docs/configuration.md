@@ -5,6 +5,12 @@ How to run `curral serve`: command-line flags, the catalog file, reloading, Dock
 For `curral gateway`, `curral worker`, `curral quota-coordinator` and
 `curral snapshot-manifest`, see the [experimental cluster guide](sql-gateway.md).
 
+For new installations, [start with `curral init`](settings.md) and the
+[service settings reference](settings-reference.md). The same CLI options
+work with or without a file. The YAML file keeps the
+[semantic documents](documents.md) and [agent](agent.md) add-ons separate.
+Changes to `curral.yaml` and `documents.yaml` require a restart.
+
 ## Running the server
 
 ```sh

@@ -4,7 +4,9 @@ import argparse
 from http.client import HTTPException
 import json
 import os
+import re
 import signal
+import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import time
@@ -30,6 +32,24 @@ class Inventory:
 
     def entries(self, counts):
         return sorted(self.origins[w] for name, pool in self.pools.items() for w in pool.workers[:counts[name]])
+
+    def desired(self, name):
+        """Read a complete, atomically installed override. Only absence means auto."""
+        path = self.path.with_name(name + ".desired")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("expected regular override file")
+            raw = os.read(fd, 6)  # 1024 bindings, optional LF, overflow byte
+        finally:
+            os.close(fd)
+        pool = self.pools[name]
+        if not re.fullmatch(rb"[1-9][0-9]{0,3}\n?", raw) or not pool.floor <= int(raw) <= pool.maximum:
+            raise ValueError("invalid desired replicas")
+        return int(raw)
 
     def load(self):
         data = json.loads(self.path.read_text())
@@ -66,8 +86,10 @@ class Operator:
         self.policies = {name: Policy(pool, budget=budget, predictive=predictive)
                          for name, pool in self.pools.items()}
         self.ack = None
+        self.transition = None
         self.boots = {}
         self.pending = {}
+        self.invalid = set()
 
     def scales(self):
         scales = {name: self.api.get_scale(sts) for name, sts in self.sets.items()}
@@ -76,7 +98,7 @@ class Operator:
         return scales
 
     def initialize(self):
-        # A new Pod has a new gateway and no outstanding reservations.
+        # A new Pod can inherit journaled work on the existing replicas.
         # A sidecar restart instead recovers the existing file and drain.
         if self.inventory.path.exists():
             self.inventory.load()
@@ -86,13 +108,35 @@ class Operator:
 
     def reset(self):
         self.ack = None
+        self.transition = None
         for policy in self.policies.values():
             policy.reset()
 
-    def waiting(self, key, now):
-        if now - self.pending.setdefault(key, now) >= 120:
-            log("reconciliation_pending", stage=key)
-            self.pending[key] = now
+    def waiting(self, key, now, **fields):
+        started, last = self.pending.setdefault(key, (now, now))
+        if now - last >= 120:
+            log("reconciliation_pending", stage=key, elapsed_seconds=round(now - started, 3), **fields)
+            self.pending[key] = started, now
+
+    def decide(self, name, now, view, size):
+        policy = self.policies[name]
+        try:
+            desired = self.inventory.desired(name)
+        except (OSError, ValueError):
+            if name not in self.invalid:
+                log("invalid_override", pool=name, file=name + ".desired")
+                self.invalid.add(name)
+            policy.unstable()
+            return None, None
+        self.invalid.discard(name)
+        if desired is None:
+            return policy.decide(now, view, name, size)
+        policy.unstable()
+        if desired > size:
+            return "grow", "admin"
+        if desired < size and view.workers[self.pools[name].workers[size - 1]][0] == 0:
+            return "shrink", "admin"
+        return None, None
 
     def tick(self):
         generation, counts = self.inventory.load()
@@ -103,10 +147,39 @@ class Operator:
             raise ValueError("missing gateway process identity")
         view = View.from_samples(samples, self.pools)
         now = time.monotonic()
+        if ((self.ack is not None and self.ack[1] != boot)
+                or (self.transition is not None and self.transition[1] != boot)):
+            self.reset()
+        # A new scheduler cannot see reservations inherited from a crashed
+        # gateway. Keep their origins in inventory until recovery is complete.
+        # Provision any already published target needed to collect proof.
+        journal = ("journal_pending", "journal_failed")
+        recovering = any(k in samples for k in journal) and any(samples.get(k) != 0 for k in journal)
+        if recovering:
+            self.waiting("gateway_journal", now)
+            self.reset()
+            if view.generation != generation:
+                return
+            for name, (size, version) in scales.items():
+                if size < counts[name]:
+                    self.api.set_scale(self.sets[name], counts[name], version)
+                    break
+            return
+        self.pending.pop("gateway_journal", None)
         if view.generation != generation:
             self.waiting("generation", now)
-            self.reset()
+            # The gateway polls every two seconds. A one-second controller
+            # scrape may legitimately see our previous generation. Observe
+            # demand only, never issue decisions or authorize a deletion.
+            if (self.transition is not None and self.transition[0] == view.generation == generation - 1
+                    and 0 < now - self.transition[2] <= 3):
+                for name, policy in self.policies.items():
+                    policy.unstable()
+                    policy.observe(now, view, name)
+            else:
+                self.reset()
             return
+        self.transition = None
         self.pending.pop("generation", None)
         confirmed = self.ack == (generation, boot)
         self.ack = generation, boot
@@ -116,7 +189,11 @@ class Operator:
             policy = self.policies[name]
             target, (size, version) = counts[name], scales[name]
             fence = self.inventory.path.with_name(name + ".drain")
+            if size >= target:
+                self.pending.pop(name + "_provision", None)
             if size != target:
+                policy.unstable()
+                self.pending.pop(name + "_readiness", None)
                 if size > target:
                     # Wait for a *later* scrape after acceptance. Never stop
                     # an ordinal with an active or uncertain reservation.
@@ -129,7 +206,10 @@ class Operator:
                         self.waiting(name + "_drain", now)
                         continue
                 else:
-                    self.boots.setdefault(name, now)
+                    self.boots.setdefault(name, (now, "reconcile", size))
+                    self.waiting(name + "_provision", now, pool=name, statefulset=self.sets[name],
+                                 target=target, replicas=size, pending=target - size,
+                                 hint="Check StatefulSet scale writes, permissions and conflicting controllers")
                 self.api.set_scale(self.sets[name], target, version)
                 policy.changed(now)
                 log("scale", pool=name, replicas=target, generation=generation)
@@ -138,38 +218,53 @@ class Operator:
             fence.unlink(missing_ok=True)
             self.pending.pop(name + "_drain", None)
             self.pending.pop(name + "_lost_drain_history", None)
-            ready = all(view.workers[w][1] for w in pool.workers[:size])
-            if not ready or view.pools[name].capacity != size * pool.slots:
-                self.waiting(name, now)
+            ready = sum(view.workers[w][1] for w in pool.workers[:size])
+            if ready != size or view.pools[name].capacity != size * pool.slots:
+                policy.unstable()
+                self.waiting(name + "_readiness", now, pool=name, statefulset=self.sets[name],
+                             target=target, replicas=size, ready=ready, pending=size - ready,
+                             capacity=view.pools[name].capacity, expected_capacity=size * pool.slots,
+                             hint="Check Pending Pod events, node capacity, image pulls and gateway worker probes")
                 continue
-            self.pending.pop(name, None)
+            self.pending.pop(name + "_readiness", None)
+            active = sum(view.workers[w][0] for w in pool.workers[:size])
+            load = dict(active=active, queued=view.pools[name].queued,
+                        capacity=view.pools[name].capacity)
             if name in self.boots:
-                seconds = now - self.boots.pop(name)
+                started, reason, prior = self.boots.pop(name)
+                seconds = now - started
                 policy.boot(seconds)
-                log("ready", pool=name, seconds=round(seconds, 3))
+                log("ready", pool=name, seconds=round(seconds, 3), reason=reason,
+                    previous_capacity=prior * pool.slots, **load, **policy.evidence(now))
             if self.hold:
                 continue
-            action, reason = policy.decide(now, view, name, size)
+            deferred = policy.deferred
+            action, reason = self.decide(name, now, view, size)
             if action is None:
+                if policy.deferred and not deferred:
+                    log("growth_deferred", pool=name, reason="utilization",
+                        **load, **policy.evidence(now))
                 continue
             desired = size + (1 if action == "grow" else -1)
             if not pool.floor <= desired <= pool.maximum:
                 raise ValueError("decision outside pool bounds")
             counts[name] = desired
-            if action == "grow":
-                self.boots[name] = now
-            else:
+            if action == "shrink":
                 # A stale or partial marker can never authorize deletion.
                 # The file survives a sidecar restart in this gateway Pod.
                 fence.write_text(f"{boot}:{desired}")
             self.inventory.publish(generation + 1, counts)
+            self.transition = generation, boot, now
             policy.changed(now)
             self.ack = None
-            log("decision", action=action, pool=name, reason=reason, replicas=desired)
+            log("decision", action=action, pool=name, reason=reason, replicas=desired,
+                generation=generation + 1, **load, **policy.evidence(now))
             # Start provisioning immediately. After an ambiguous reply the
             # next tick reads /scale instead of repeating a relative change.
             if action == "grow":
+                self.boots[name] = now, reason, size
                 self.api.set_scale(self.sets[name], desired, version)
+                log("scale", pool=name, replicas=desired, generation=generation + 1)
             return
 
 

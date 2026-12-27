@@ -25,6 +25,7 @@ def prepare(args):
             groups[name] = [(f"{name}-{j}", f"{name}-{j}.{name}.{ns}.svc.cluster.local", "serverAuth")
                             for j in range(2)]
     certificates(root, leaves=[("gateway", "curral-gateway", "clientAuth"), ("public", "localhost", "serverAuth"),
+                               *((f"peer{i}", f"curral-{i}-gateway.{ns}.svc.cluster.local", "serverAuth") for i in range(2)),
                                *(leaf for leaves in groups.values() for leaf in leaves)])
     for name, leaves in groups.items():
         folder = root / name
@@ -36,6 +37,8 @@ def prepare(args):
     for i in range(2):
         folder = root / f"curral-{i}-gateway"
         folder.mkdir()
+        for ext in (".pem", ".key"):
+            (root / f"peer{i}{ext}").rename(folder / ("peer" + ext))
         for key in ("gateway", "public"):
             for ext in (".pem", ".key"):
                 shutil.copyfile(root / (key + ext), folder / (key + ext))

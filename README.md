@@ -59,6 +59,18 @@ curral is the missing layer in between:
 
 ## Quickstart
 
+With a local Curral binary, start a private demo with two order rows and
+a generated reader password. See [your first query](docs/settings.md#first-local-query)
+and [the settings reference](docs/settings-reference.md).
+
+```sh
+curral init --dir analytics
+curral doctor --config analytics/curral.yaml
+curral serve --config analytics/curral.yaml
+```
+
+### Docker with the repository examples
+
 Run curral with the example configuration (two local DuckDB databases and
 three users: `admin`, `analyst` and `etl`):
 
@@ -215,7 +227,14 @@ and automatic HTTPS.
 
 | | |
 |---|---|
+| [YAML deployment profiles](docs/settings.md) | generate a standalone, gateway, worker or Kubernetes installation and [look up settings](docs/settings-reference.md) |
+| [Workload reservations](docs/sql-workloads.md) | configure dashboard, ETL and agent concurrency on shared workers |
+| [Semantic documents](docs/documents.md) | store configuration, schema scope, validation and search |
 | [Configuration](docs/configuration.md) | flags, environment variables, catalog file, R2/Iceberg, Docker, reload |
+| [Gateway operations](docs/sql-gateway-operations.md) | [manage pools from the CLI](docs/sql-gateway-admin.md), recover worker reservations, share quotas through etcd and route overflow between trusted gateways |
+| [Gateway resilience and capacity](docs/sql-gateway-wave1.md) | reproduce local failover drills, isolate gateway shards on Kubernetes and compare scheduled workloads across ten configurations |
+| [Gateway recovery and short bursts](docs/sql-gateway-wave2.md) | recover journaled quota leases on Linux and measure Kubernetes prewarming and deferral |
+| [Local deployment lab](deploy/lab/README.md) | rehearse Helm installation, worker scaling, monitoring, certificate rotation and recovery on rootless kind |
 | [Experimental SQL gateway](docs/sql-gateway.md) | route HTTP reads over mutual TLS, dedicate workers by policy, coordinate quotas across gateways and [scale pools on Kubernetes](deploy/kubernetes/README.md) or [manage workers manually](deploy/cluster/MANUAL.md) |
 | [API](docs/api.md) | `/v1/query`, `/v1/schema`, formats, errors, dry-run, CLI, Flight SQL for IDEs |
 | [Authentication](docs/authentication.md) | users, API keys, OIDC (Keycloak, Auth0, Entra, Google), TLS, brute-force protection |

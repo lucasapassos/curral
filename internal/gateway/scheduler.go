@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,21 +29,42 @@ type Scheduler struct {
 	active, healthy map[Class]int
 	owners          map[string]int
 	queues          map[Class]*classQueue
-	next            Class // next turn for surplus capacity
+	classes         []Class // ordered by reservation priority during capacity loss
+	reserved        map[Class]int
+	totalReserved   int
+	minimum         map[Class]int
+	next            int // next turn for surplus capacity
 }
 
 type workerUsage struct {
+	total    int
 	capacity int
 	active   map[Class]int
 }
 
 func NewScheduler(cfg Admission) (*Scheduler, error) {
-	if cfg.InteractiveSlots < 0 || cfg.BatchSlots < 0 || cfg.MaxPerIdentity < 0 ||
-		cfg.QueuePerClass < 0 || cfg.QueuePerIdentity < 0 || cfg.QueueTimeout < 0 {
+	classes := []Class{Interactive, Batch}
+	reserved := map[Class]int{Interactive: cfg.InteractiveSlots, Batch: cfg.BatchSlots}
+	if cfg.WorkloadMode() {
+		if cfg.InteractiveSlots != 0 || cfg.BatchSlots != 0 || len(cfg.Pools) != 0 {
+			return nil, errors.New("gateway: workload classes cannot use legacy reservations or dedicated pools")
+		}
+		classes = []Class{Dashboard, ETL, Agent, Default}
+		reserved = map[Class]int{Dashboard: cfg.DashboardSlots, ETL: cfg.ETLSlots, Agent: cfg.AgentSlots}
+	}
+	if cfg.MaxPerIdentity < 0 || cfg.QueuePerClass < 0 || cfg.QueuePerIdentity < 0 || cfg.QueueTimeout < 0 {
 		return nil, errors.New("gateway: admission limits must be nonnegative")
 	}
-	if cfg.InteractiveSlots > math.MaxInt-cfg.BatchSlots {
-		return nil, errors.New("gateway: combined reservations overflow")
+	total := 0
+	active := make(map[Class]int)
+	queues := make(map[Class]*classQueue)
+	for _, c := range classes {
+		if reserved[c] < 0 || reserved[c] > math.MaxInt-total {
+			return nil, errors.New("gateway: slot reservations must be nonnegative and their sum must fit in an int")
+		}
+		total += reserved[c]
+		active[c] = 0
+		queues[c] = newClassQueue()
 	}
 	if (cfg.QueuePerClass == 0) != (cfg.QueuePerIdentity == 0) ||
 		(cfg.QueuePerClass == 0) != (cfg.QueueTimeout == 0) || cfg.QueuePerIdentity > cfg.QueuePerClass {
@@ -67,16 +89,19 @@ func NewScheduler(cfg Admission) (*Scheduler, error) {
 	}
 	cfg.Pools = maps.Clone(cfg.Pools)
 	return &Scheduler{
-		poolCapacity: capacity,
-		lastWorker:   make(map[Class]string),
-		overrode:     make(map[Class]bool),
-		cfg:          cfg,
-		usage:        make(map[string]*workerUsage),
-		owners:       make(map[string]int),
-		active:       map[Class]int{Interactive: 0, Batch: 0},
-		healthy:      make(map[Class]int),
-		queues:       map[Class]*classQueue{Interactive: newClassQueue(), Batch: newClassQueue()},
-		next:         Interactive,
+		poolCapacity:  capacity,
+		lastWorker:    make(map[Class]string),
+		overrode:      make(map[Class]bool),
+		cfg:           cfg,
+		usage:         make(map[string]*workerUsage),
+		owners:        make(map[string]int),
+		active:        active,
+		healthy:       make(map[Class]int),
+		queues:        queues,
+		classes:       classes,
+		reserved:      reserved,
+		totalReserved: total,
+		minimum:       make(map[Class]int),
 	}, nil
 }
 
@@ -111,7 +136,7 @@ func (s *Scheduler) Update(workers []Worker) error {
 			if u.capacity != w.Capacity {
 				return fmt.Errorf("gateway: capacity changed with active reservations on %q", w.ID)
 			}
-			w.inFlight = u.active[Interactive] + u.active[Batch]
+			w.inFlight = u.total
 		}
 		if w.State != Ready {
 			continue
@@ -125,9 +150,16 @@ func (s *Scheduler) Update(workers []Worker) error {
 			capacities[w.pool] += w.Capacity
 		}
 		if u != nil {
-			healthy[Interactive] += u.active[Interactive]
-			healthy[Batch] += u.active[Batch]
+			for c, n := range u.active {
+				healthy[c] += n
+			}
 		}
+	}
+	// Clip minima in priority order without evicting running work.
+	remaining := capacity
+	for _, c := range s.classes {
+		s.minimum[c] = min(remaining, s.reserved[c])
+		remaining -= s.minimum[c]
 	}
 	s.poolCapacity = capacities
 	s.pool, s.ready, s.capacity, s.healthy = pool, ready, capacity, healthy
@@ -139,7 +171,7 @@ func (s *Scheduler) InFlight(id string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if u := s.usage[id]; u != nil {
-		return u.active[Interactive] + u.active[Batch]
+		return u.total
 	}
 	return 0
 }
@@ -147,7 +179,11 @@ func (s *Scheduler) InFlight(id string) int {
 func (s *Scheduler) Snapshot() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	degraded := s.capacity < s.cfg.InteractiveSlots+s.cfg.BatchSlots
+	queued := make(map[Class]int)
+	for c, q := range s.queues {
+		queued[c] = q.size
+	}
+	degraded := s.capacity < s.totalReserved
 	if s.poolCapacity != nil {
 		degraded = s.poolCapacity[Interactive] == 0 || s.poolCapacity[Batch] == 0
 	}
@@ -157,7 +193,7 @@ func (s *Scheduler) Snapshot() Snapshot {
 		Capacity:     s.capacity,
 		Degraded:     degraded,
 		Active:       maps.Clone(s.active),
-		Queued:       map[Class]int{Interactive: s.queues[Interactive].size, Batch: s.queues[Batch].size},
+		Queued:       queued,
 	}
 }
 
@@ -174,23 +210,6 @@ func (s *Scheduler) Close() {
 	s.dispatch()
 }
 
-func other(c Class) Class {
-	if c == Interactive {
-		return Batch
-	}
-	return Interactive
-}
-
-// In degraded mode keep the interactive minimum first. Never evict work
-// already running when the pool shrinks.
-func (s *Scheduler) minimum(c Class) int {
-	i := min(s.capacity, s.cfg.InteractiveSlots)
-	if c == Interactive {
-		return i
-	}
-	return min(s.capacity-i, s.cfg.BatchSlots)
-}
-
 func (s *Scheduler) capacityFor(c Class) int {
 	if s.poolCapacity != nil {
 		return s.poolCapacity[c]
@@ -202,8 +221,18 @@ func (s *Scheduler) available(c Class) bool {
 	if s.poolCapacity != nil {
 		return s.healthy[c] < s.poolCapacity[c]
 	}
-	o := other(c)
-	return s.healthy[c] < s.capacity-max(s.healthy[o], s.minimum(o))
+	// Protect every other minimum, including idle reservations. Subtract
+	// incrementally so a large reservation plus active work cannot overflow.
+	free := s.capacity - s.healthy[c]
+	for _, other := range s.classes {
+		if other != c {
+			free -= max(s.healthy[other], s.minimum[other])
+			if free <= 0 {
+				return false
+			}
+		}
+	}
+	return free > 0
 }
 
 func (s *Scheduler) capped(owner string) bool {
@@ -232,8 +261,8 @@ func (s *Scheduler) reserve(ctx context.Context, c Class, owner string) Reservat
 		s.lastWorker[pool] = id
 	}
 	w.inFlight++
-	if s.healthy[c] >= s.minimum(c) {
-		s.next = other(c)
+	if s.healthy[c] >= s.minimum[c] {
+		s.next = (slices.Index(s.classes, c) + 1) % len(s.classes)
 	}
 	s.healthy[c]++
 	s.active[c]++
@@ -243,6 +272,7 @@ func (s *Scheduler) reserve(ctx context.Context, c Class, owner string) Reservat
 		u = &workerUsage{capacity: w.Capacity, active: make(map[Class]int)}
 		s.usage[id] = u
 	}
+	u.total++
 	u.active[c]++
 	return Reservation{WorkerID: id, release: sync.OnceFunc(func() {
 		s.mu.Lock()
@@ -254,8 +284,9 @@ func (s *Scheduler) reserve(ctx context.Context, c Class, owner string) Reservat
 				s.healthy[c]--
 			}
 		}
+		u.total--
 		u.active[c]--
-		if u.active[Interactive] == 0 && u.active[Batch] == 0 {
+		if u.total == 0 {
 			delete(s.usage, id)
 		}
 		s.active[c]--
@@ -325,8 +356,12 @@ func (s *Scheduler) admit(ctx context.Context, c Class, owner string, arrived ti
 		}
 		return Reservation{}, nil, ErrNoCapacity
 	}
-	if q.count(owner)+s.queues[other(c)].count(owner) >= s.cfg.QueuePerIdentity {
-		return Reservation{}, nil, ErrIdentityLimit
+	remaining := s.cfg.QueuePerIdentity
+	for _, queue := range s.queues {
+		remaining -= queue.count(owner)
+		if remaining <= 0 {
+			return Reservation{}, nil, ErrIdentityLimit
+		}
 	}
 	if q.size >= s.cfg.QueuePerClass {
 		return Reservation{}, nil, ErrNoCapacity
@@ -336,18 +371,21 @@ func (s *Scheduler) admit(ctx context.Context, c Class, owner string, arrived ti
 	return Reservation{}, w, nil
 }
 
-// dispatch fills protected minima first and alternates contested surplus.
-// It runs synchronously so a new arrival cannot jump an eligible waiter.
+// Fill protected minima first, then rotate contested surplus. Dispatch
+// synchronously so a new arrival cannot jump an eligible waiter.
 func (s *Scheduler) dispatch() {
-	for {
-		first := s.next
-		if s.healthy[first] >= s.minimum(first) && s.healthy[other(first)] < s.minimum(other(first)) {
-			first = other(first)
-		}
-		if !s.dispatchOne(first) && !s.dispatchOne(other(first)) {
-			return
+	for s.dispatchNext(true) || s.dispatchNext(false) {
+	}
+}
+
+func (s *Scheduler) dispatchNext(protected bool) bool {
+	for i := range s.classes {
+		c := s.classes[(s.next+i)%len(s.classes)]
+		if (s.healthy[c] < s.minimum[c]) == protected && s.dispatchOne(c) {
+			return true
 		}
 	}
+	return false
 }
 
 func (s *Scheduler) dispatchOne(c Class) bool {

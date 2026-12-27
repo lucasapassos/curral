@@ -55,6 +55,19 @@ jobs:
           python3 -B -m unittest discover -s deploy/scale -p 'test_*.py'
           python3 -B -m unittest discover -s deploy/cluster -p 'test_*.py'
           python3 -B -m unittest discover -s deploy/kubernetes -p 'test_*.py'
+          python3 -B -m unittest discover -s deploy/lab -p 'test_*.py'
+          python3 -B -m unittest discover -s deploy/lab/coordination -p 'test_*.py'
+          python3 -B -m unittest discover -s deploy/lab/load -p 'test_*.py'
+
+      - name: verify gateway chart against the reference renderer
+        run: |
+          python3 -m venv "$RUNNER_TEMP/chart"
+          "$RUNNER_TEMP/chart/bin/python" -m pip install PyYAML==6.0.3
+          PYTHONPATH=deploy/lab "$RUNNER_TEMP/chart/bin/python" -B -c '
+          import os, runtime, sys
+          runtime.configure()
+          os.environ["HELM"] = str(runtime.install_helm())
+          os.execv(sys.executable, [sys.executable, "-B", "charts/curral/verify.py"])'
 
       - name: build
         run: |
@@ -64,6 +77,11 @@ jobs:
           # --agent is refused with a message saying how to get the agent.
           if ./bin/curral serve --agent agent.yaml 2> refusal.txt; then exit 1; fi
           grep -F "does not include the built-in chat agent" refusal.txt
+
+      - name: exercise generated configurations on loopback
+        run: |
+          "$RUNNER_TEMP/chart/bin/python" -m pip install duckdb==2.0.1 jsonschema==4.26.0
+          "$RUNNER_TEMP/chart/bin/python" -B tools/config_smoke.py ./bin/curral
 
       - name: partition jobs and worker loss
         run: |

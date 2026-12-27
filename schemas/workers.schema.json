@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Curral gateway worker inventory",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["generation", "workers"],
+  "properties": {
+    "generation": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+    "workers": {
+      "description": "Use distinct worker IDs and HTTPS DNS origins. An empty list drains every worker.",
+      "type": "array",
+      "maxItems": 1024,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "examples": ["a=https://localhost:9441"],
+        "pattern": "^[!-<>-~]{1,253}=https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:[.][A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+        "not": {"pattern": "=https://[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+:"}
+      }
+    }
+  }
+}

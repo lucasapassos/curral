@@ -90,9 +90,10 @@ func (p *gatewayPool) poll(ctx context.Context) {
 }
 
 type gatewayProbe struct {
-	pressure *workerPressure
-	ready    clusterReady
-	at       time.Time
+	pressure    *workerPressure
+	ready       clusterReady
+	predecessor string
+	at          time.Time
 }
 
 func (p *gatewayPool) refresh(ctx context.Context) error {
@@ -102,11 +103,11 @@ func (p *gatewayPool) refresh(ctx context.Context) error {
 	for _, origin := range desired.Workers {
 		probes[origin] = new(gatewayProbe)
 	}
-	// Even a drained origin may still owe proof for a lost response.
+	// Even a drained origin may still owe proof for a blocked relay or lost response.
 	// Bound extra probes independently of churn in the desired set.
 	extra := 32
 	for _, n := range p.nodes {
-		if extra > 0 && len(n.pending) > 0 && probes[n.origin] == nil {
+		if extra > 0 && probes[n.origin] == nil && !n.fenced() && p.scheduler.InFlight(n.pin.WorkerID) > 0 {
 			extra--
 			probes[n.origin] = new(gatewayProbe)
 		}
@@ -119,8 +120,8 @@ func (p *gatewayPool) refresh(ctx context.Context) error {
 			break
 		}
 		wg.Go(func() {
-			if info, pressure, ok := p.probe(ctx, origin); ok && info.Revision == p.revision {
-				result.pressure = pressure
+			if info, pressure, predecessor, ok := p.probe(ctx, origin); ok && info.Revision == p.revision {
+				result.pressure, result.predecessor = pressure, predecessor
 				result.ready, result.at = info, time.Now()
 			}
 		})
@@ -137,7 +138,18 @@ func (p *gatewayPool) refresh(ctx context.Context) error {
 	for id, n := range p.nodes {
 		n.lastOK = time.Time{}
 		result := probes[n.origin]
-		if result != nil && result.ready == n.pin && time.Since(result.at) < gatewayLease {
+		// A successor may have moved to the new inventory origin. Remember
+		// the proof even if an initial cancel or a retry is still in flight.
+		for _, candidate := range []*gatewayProbe{result, probes[desired.Workers[id]]} {
+			if candidate != nil && time.Since(candidate.at) < gatewayLease && candidate.provesExit(n.pin) && !p.seen[candidate.ready.InstanceID] {
+				n.proveExit()
+				p.seen[n.pin.InstanceID] = true
+				break
+			}
+		}
+		if n.fenced() {
+			p.retryLocked(ctx, n)
+		} else if result != nil && result.ready == n.pin && time.Since(result.at) < gatewayLease {
 			if desired.Workers[id] == n.origin {
 				n.lastOK, n.pressure = result.at, result.pressure
 			}
@@ -150,7 +162,7 @@ func (p *gatewayPool) refresh(ctx context.Context) error {
 		return err
 	}
 	for id, n := range p.nodes {
-		if desired.Workers[id] != n.origin && p.scheduler.InFlight(id) == 0 {
+		if desired.Workers[id] != n.origin && len(n.pending) == 0 && p.scheduler.InFlight(id) == 0 {
 			n.retired.Store(true)
 			delete(p.nodes, id)
 		}
@@ -162,7 +174,7 @@ func (p *gatewayPool) refresh(ctx context.Context) error {
 			continue
 		}
 		old := p.nodes[id]
-		if old != nil && (old.pin == pin && old.origin == origin || p.scheduler.InFlight(id) != 0) {
+		if old != nil && (old.pin == pin && old.origin == origin || len(old.pending) != 0 || p.scheduler.InFlight(id) != 0) {
 			continue
 		}
 		previous := p.lastPin[id]
@@ -186,13 +198,15 @@ func (p *gatewayPool) refresh(ctx context.Context) error {
 		}
 		p.lastPin[id] = pin
 		p.seen[pin.InstanceID] = false
-		p.nodes[id] = &gatewayNode{origin: origin, pin: pin, lastOK: result.at, pressure: result.pressure}
+		// The proof signal must outlive the probe and any individual caller.
+		exit, proveExit := context.WithCancel(context.Background())
+		p.nodes[id] = &gatewayNode{origin: origin, pin: pin, lastOK: result.at, pressure: result.pressure, exit: exit, proveExit: proveExit}
 	}
 	return p.publishLocked()
 }
 
 func (n *gatewayNode) eligible(now time.Time) bool {
-	return n != nil && !n.rejected && len(n.pending) == 0 && now.Before(n.lastOK.Add(gatewayLease))
+	return n != nil && !n.rejected && !n.fenced() && len(n.pending) == 0 && now.Before(n.lastOK.Add(gatewayLease))
 }
 
 func (p *gatewayPool) publishLocked() error {

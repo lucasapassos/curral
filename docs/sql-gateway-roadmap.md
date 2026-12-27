@@ -22,6 +22,19 @@ reação à demanda, reserva fixa e aquecimento antecipado no mesmo host.
 A [calibração automática](sql-gateway-calibration.md) mede as partidas por
 pool, estima a regularidade das chegadas e limita as reservas por minuto.
 
+## Validação de operação local
+
+As [entregas M13 a M20](sql-gateway-lab.md) cobrem revisão, instalação,
+troca de revisão, falhas e medições sintéticas. O [laboratório](../deploy/lab/README.md)
+reproduz a jornada. As [entregas M21 a M27](sql-gateway-operations.md)
+tratam as falhas observadas na recuperação de workers, na coordenação,
+no roteamento entre gateways, na expansão dos pools e na gestão do deploy.
+A [Onda 1, M28 e M29](sql-gateway-wave1.md) mede o efeito de falhas,
+o isolamento de grupos no Kubernetes e o custo de dez configurações locais.
+A [Onda 2, M30 e M31](sql-gateway-wave2.md) trata as reservas retidas
+após a queda de um gateway e mede o custo de reagir a rajadas curtas.
+A validação em máquinas independentes permanece como critério de aceite externo.
+
 ## O que falta para fechar o gateway HTTP
 
 O objetivo deste ciclo é atender mais consultas independentes e proteger
@@ -37,9 +50,11 @@ um worker sobre um snapshot de leitura. O aceite em produção continua aberto.
 Cada gateway no Kubernetes controla pools exclusivos. Assim, só o gateway
 proprietário precisa confirmar a retirada de um worker. Em instalações
 manuais com inventários sobrepostos, todos os gateways envolvidos precisam
-confirmar a drenagem. O coordenador de cotas atual usa memória e
-pode reter uma cota até uma reinicialização coordenada. Se a operação
-exigir recuperação automática, esse requisito permanece em aberto.
+confirmar a drenagem. O coordenador pode usar memória ou etcd. O journal
+opcional recupera reservas gravadas quando há prova de encerramento.
+O [risco residual aceito](sql-gateway-wave2.md#risco-residual-aceito)
+exige um [procedimento de recuperação](sql-gateway-wave2.md#recuperação-de-cota-retida)
+para concessões sem registro durável.
 
 Iceberg/R2 com serviços reais e Flight SQL com afinidade têm critérios
 próprios quando fizerem parte do ambiente escolhido. A execução de SQL

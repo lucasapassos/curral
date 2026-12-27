@@ -98,6 +98,31 @@ func TestClusterM5Flags(t *testing.T) {
 	}
 }
 
+func TestGatewayJournalFlags(t *testing.T) {
+	url := "--quota-coordinator=https://localhost:9537"
+	epoch := "--quota-epoch=" + strings.Repeat("a", 32)
+	dir := filepath.Join(t.TempDir(), "journal")
+	journal := "--gateway-journal=" + dir
+	for _, mode := range []string{"gateway", "worker"} {
+		base := clusterPoolTestArgs(t, mode)
+		f, err := parseClusterFlags(mode, append(base, url, epoch, journal))
+		if mode == "worker" {
+			if err == nil {
+				t.Fatal("worker accepted gateway journal")
+			}
+			continue
+		}
+		if err != nil || f.gatewayJournal != dir {
+			t.Fatalf("gateway journal configuration failed: %v", err)
+		}
+		for _, args := range [][]string{{journal}, {url, epoch, journal, journal}, {url, epoch, "--gateway-journal=relative"}} {
+			if _, err := parseClusterFlags(mode, append(base, args...)); err == nil {
+				t.Fatal("accepted invalid journal configuration")
+			}
+		}
+	}
+}
+
 // Two independent gateway processes must agree on both the outer key cap
 // and the stricter group discovered by the workers after inspection.
 func TestClusterM5(t *testing.T) {
