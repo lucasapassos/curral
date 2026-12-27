@@ -76,19 +76,36 @@ For the cost of row filters, masks and per-user quotas, see
 Releases are published from [GitHub releases](https://github.com/lucasapassos/curral/releases)
 and Docker Hub (`lucasapassos/curral`, multi-arch linux/amd64 and linux/arm64).
 
-To publish a version, add a `## [vX.Y.Z]` section to `CHANGELOG.md` and push
-the tag:
+Move the unreleased notes to a `## [vX.Y.Z]` section in `CHANGELOG.md`.
+Set `version: X.Y.Z` and `appVersion: "vX.Y.Z"` in `charts/curral/Chart.yaml`.
+Merge the tested pull request, then tag the **merged commit** and push
+that single tag. For example, with the version and merged SHA in the shell,
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+git fetch origin main --tags
+git merge-base --is-ancestor "$MERGED_SHA" origin/main &&
+  git tag "$VERSION" "$MERGED_SHA" &&
+  git push origin "refs/tags/$VERSION"
 ```
 
-The `release` workflow then:
+The release workflow checks metadata and tests both builds, prepares Linux
+amd64 and arm64 binaries plus Windows amd64, then publishes multi-architecture
+images in the same Docker Hub repository. It uses `DOCKERHUB_TOKEN` in the
+tag-restricted `release` environment. The default user is `lucasapassos`
+and the repository variable `DOCKERHUB_USERNAME` can override it.
 
-1. runs the tests;
-2. builds the binaries for both architectures;
-3. publishes the image to Docker Hub (needs the secret `DOCKERHUB_TOKEN` in the `release` environment, which only `v*` tags can use; the user name defaults to `lucasapassos` and can be overridden with the repository variable `DOCKERHUB_USERNAME`);
-4. creates the release with the notes from that changelog section.
+| Image suffix | Purpose |
+|---|---|
+| none | Standalone server |
+| `-agent` | Standalone with the optional chat agent |
+| `-cluster` | Gateway, workers and quota coordinator |
+| `-operator` | Kubernetes controller |
+
+Verify both platforms for each versioned tag and its matching `latest`
+alias. The GitHub release includes changelog notes, binary archives,
+editor schemas inside each archive, a Helm chart and `SHA256SUMS`. The
+manual workflow on main can restore missing GitHub assets from an unchanged
+tag. It skips Docker publication.
 
 The release tarballs (Linux, glibc 2.35+) ship with the `httpfs`, `avro` and
 `iceberg` extensions pre-installed:

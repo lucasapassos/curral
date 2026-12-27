@@ -126,6 +126,26 @@ workers:
   Kubernetes restricts changes to StatefulSet claim templates. Fixture
   mode keeps the lab ConfigMap and ephemeral audit storage.
 
+## Released images
+
+Download `curral-0.12.0.tgz` and `SHA256SUMS` from the
+[GitHub release](https://github.com/lucasapassos/curral/releases/tag/v0.12.0)
+and verify the chart checksum. Set these values in the deployment profile
+to use published images in place of the local lab builds.
+
+```yaml
+image:
+  repository: lucasapassos/curral
+  tag: v0.12.0-cluster
+operatorImage:
+  repository: lucasapassos/curral
+  tag: v0.12.0-operator
+```
+
+Use the same release on all nodes. Supply the required Secrets, snapshot
+and storage described above. Substitute the downloaded chart archive for
+`charts/curral` in the Helm commands and pass the profile with `-f`.
+
 ## Optional shard isolation
 
 For a fresh two-gateway application install, add `--set gateway.isolateShards=true`

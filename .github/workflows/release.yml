@@ -46,6 +46,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
+      - name: check release metadata before publishing images
+        if: github.event_name == 'push'
+        run: |
+          grep -F "## [$RELEASE_TAG]" CHANGELOG.md
+          grep -Fx "version: ${RELEASE_TAG#v}" charts/curral/Chart.yaml
+          grep -Fx "appVersion: \"$RELEASE_TAG\"" charts/curral/Chart.yaml
       - id: source
         run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -83,6 +89,9 @@ jobs:
       - name: build
         shell: bash
         run: |
+          if [ "${{ matrix.os }}" = windows ] && [ -f cmd/curral/partition_file_windows.go ]; then
+            go test cmd/curral/partition_file_windows.go cmd/curral/partition_file_test.go
+          fi
           version="$RELEASE_TAG"
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then version=ci; fi
           commit=$(git rev-parse HEAD)
@@ -98,6 +107,7 @@ jobs:
           "$bin" install-extensions --extension-dir "dist/$name/extensions" ${{ matrix.extensions }}
           cp README.md CHANGELOG.md LICENSE "dist/$name/"
           cp -r examples "dist/$name/"
+          if [ -d schemas ]; then cp -r schemas "dist/$name/"; fi
           printf '%s\n' "Bundled DuckDB extensions: ${{ matrix.extensions }}." > "dist/$name/EXTENSIONS.txt"
           if [ "${{ matrix.os }}" = windows ]; then
             printf '%s\n' 'Avro and Iceberg are unavailable for this Windows (MinGW) DuckDB build. Use Linux or Docker for those formats.' >> "dist/$name/EXTENSIONS.txt"
@@ -119,14 +129,17 @@ jobs:
     environment: release
     strategy:
       matrix:
-        # variant "default" is the distroless image (the Dockerfile's last
-        # stage); "agent" is the --target agent image (Node, Pi and the chart
-        # extension), tagged with the -agent suffix.
+        # Keep each image in the existing Docker Hub repository. The
+        # controller has a separate Dockerfile and runs only on Kubernetes.
         include:
           - { runner: ubuntu-latest, platform: linux/amd64, arch: amd64, variant: default, target: "" }
           - { runner: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64, variant: default, target: "" }
           - { runner: ubuntu-latest, platform: linux/amd64, arch: amd64, variant: agent, target: agent }
           - { runner: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64, variant: agent, target: agent }
+          - { runner: ubuntu-latest, platform: linux/amd64, arch: amd64, variant: cluster, target: cluster }
+          - { runner: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64, variant: cluster, target: cluster }
+          - { runner: ubuntu-latest, platform: linux/amd64, arch: amd64, variant: operator, target: "", dockerfile: deploy/kubernetes/Dockerfile }
+          - { runner: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64, variant: operator, target: "", dockerfile: deploy/kubernetes/Dockerfile }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,6 +154,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          file: ${{ matrix.dockerfile || 'Dockerfile' }}
           target: ${{ matrix.target }}
           platforms: ${{ matrix.platform }}
           build-args: |
@@ -170,6 +184,8 @@ jobs:
         include:
           - { variant: default, suffix: "" }
           - { variant: agent, suffix: "-agent" }
+          - { variant: cluster, suffix: "-cluster" }
+          - { variant: operator, suffix: "-operator" }
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -181,13 +197,13 @@ jobs:
         with:
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      # vX.Y.Z and latest for the default image; vX.Y.Z-agent and
-      # latest-agent for the agent image.
+      # Each variant gets a versioned tag and a floating alias.
       - name: tag multi-arch image
         working-directory: digests
         env:
           SUFFIX: ${{ matrix.suffix }}
         run: |
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 2
           docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME$SUFFIX" -t "$IMAGE:latest$SUFFIX" \
             $(printf "$IMAGE@sha256:%s " *)
           docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME$SUFFIX"
@@ -218,15 +234,22 @@ jobs:
           pattern: bin-*
           path: dist
           merge-multiple: true
+      - name: package Helm chart
+        if: hashFiles('charts/curral/Chart.yaml') != ''
+        run: |
+          tar -C charts -czf "dist/curral-${RELEASE_TAG#v}.tgz" \
+            curral/Chart.yaml curral/README.md curral/values.yaml curral/values.schema.json curral/templates
       - name: notes from CHANGELOG
         run: |
           # The section for this version: from its "## [vX.Y.Z]" heading to the next "## ".
           awk -v v="## [${RELEASE_TAG}]" 'index($0, v) == 1 {on=1; next} on && /^## / {exit} on' CHANGELOG.md > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no section for ${RELEASE_TAG}"; exit 1; }
           printf '\n**Bundled DuckDB extensions:** Linux includes `httpfs`, `avro`, and `iceberg`. Windows (MinGW) includes only `httpfs`; use Linux or Docker for Avro and Iceberg.\n' >> notes.md
+          sed -i -E "s#\]\(((docs|charts|deploy|tools|schemas|examples|clients|agent|internal|cmd|skills)/)#](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/\1#g" notes.md
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             printf '\n**Image:** `%s:%s` (linux/amd64, linux/arm64)\n' "$IMAGE" "$RELEASE_TAG" >> notes.md
             printf '\n**Agent image:** `%s:%s-agent` (Node, Pi and the chart extension for `curral serve --agent`; linux/amd64, linux/arm64)\n' "$IMAGE" "$RELEASE_TAG" >> notes.md
+            printf '\n**Cluster and Kubernetes operator images** `%s:%s-cluster` and `%s:%s-operator` (linux/amd64, linux/arm64)\n' "$IMAGE" "$RELEASE_TAG" "$IMAGE" "$RELEASE_TAG" >> notes.md
           fi
       - name: publish
         env:
@@ -238,6 +261,9 @@ jobs:
             "curral_${RELEASE_TAG}_linux_arm64.tar.gz"
             "curral_${RELEASE_TAG}_windows_amd64.zip"
           )
+          if [ -f "curral-${RELEASE_TAG#v}.tgz" ]; then
+            files+=("curral-${RELEASE_TAG#v}.tgz")
+          fi
           sha256sum "${files[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           gh release create "$RELEASE_TAG" "${files[@]}" SHA256SUMS \

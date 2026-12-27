@@ -64,7 +64,7 @@ func validateGatewayFlags(f *clusterFlags) error {
 
 func readPartitionJobs(path, auditPath string, cat *config.Catalog) (map[string]partition.Job, error) {
 	const limit = partition.MaxConfigBytes
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	f, err := openPartitionJobs(path)
 	if err != nil {
 		return nil, err
 	}

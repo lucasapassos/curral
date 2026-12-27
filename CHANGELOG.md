@@ -5,6 +5,13 @@ notes are taken from its section here.
 
 ## [Unreleased]
 
+## [v0.12.0] - 2026-12-27
+
+Standalone deployments keep their existing flags and environment settings.
+The experimental SQL gateway serves read-only snapshots. The new
+`-cluster` and `-operator` image tags and the packaged Helm chart provide
+the Kubernetes deployment. Worker autoscaling is exclusive to Kubernetes.
+
 ### Fixed
 
 - Return cancellation or deadline status when DuckDB reports a native
