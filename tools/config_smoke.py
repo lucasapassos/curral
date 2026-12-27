@@ -40,7 +40,9 @@ def certificates(work, gateway, worker):
 
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-nodes", "-days", "1", "-subj", "/CN=test CA", "-keyout", "ca.key",
-            "-addext", "basicConstraints=critical,CA:TRUE", "-out", "ca.pem")
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash", "-out", "ca.pem")
     for node in (gateway, worker):
         (node / "tls").mkdir()
         shutil.copy(work / "ca.pem", node / "tls")
@@ -49,7 +51,11 @@ def certificates(work, gateway, worker):
         openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                 "-nodes", "-subj", f"/CN={dns}", "-keyout", node / "tls" / f"{name}.key",
                 "-out", "req.pem")
-        (work / "ext").write_text(f"subjectAltName=DNS:{dns}\nbasicConstraints=CA:FALSE\n")
+        usage = "clientAuth" if name == "gateway" else "serverAuth"
+        (work / "ext").write_text(
+            f"subjectAltName=DNS:{dns}\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage={usage}\n"
+            "keyUsage=critical,digitalSignature\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
+        )
         openssl("x509", "-req", "-in", "req.pem", "-CA", "ca.pem", "-CAkey", "ca.key",
                 "-CAcreateserial", "-days", "1", "-extfile", "ext", "-out", node / "tls" / f"{name}.pem")
     return ssl.create_default_context(cafile=str(work / "ca.pem"))
@@ -83,7 +89,9 @@ def exercise(proc, node, address, context=None, username="reader"):
         try:
             with urlopen(url + ("/readyz" if context else "/healthz"), timeout=2, context=context):
                 break
-        except URLError:
+        except URLError as exc:
+            if isinstance(exc.reason, ssl.SSLCertVerificationError):
+                raise
             time.sleep(0.1)
     else:
         raise RuntimeError("service was not ready within the deadline")
