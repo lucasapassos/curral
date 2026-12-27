@@ -1,0 +1,5 @@
+# Public fixture bearer token: curral_local_scale_fixture
+api_keys:
+  - name: scale-client
+    key_sha256: e3ac74c0426f61c27bedcb26c9591f1f523047df6f615a1afecb4e84849597e0
+    roles: [scale_reader]

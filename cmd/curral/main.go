@@ -46,6 +46,10 @@ const usage = `curral - REST proxy for DuckDB with auth and Rego policies
 
 Usage:
   curral serve          [flags]   start the HTTP server
+  curral gateway        [flags]   route read-only HTTP requests to a worker pool
+  curral worker         [flags]   serve read-only DuckDB snapshots over private mTLS
+  curral quota-coordinator [flags] coordinate dedicated pools across HTTP gateways
+  curral snapshot-manifest [flags] sign or verify a local snapshot manifest
   curral check          [flags]   validate catalog, users and policy, then exit
   curral hash-password            read a password and print its bcrypt hash
   curral query          [flags] [SQL]  run a statement on a curral server (client)
@@ -63,7 +67,7 @@ Every flag can also be set with an environment variable CURRAL_<FLAG>,
 e.g. --max-concurrency -> CURRAL_MAX_CONCURRENCY. Repeatable flags take a
 comma-separated list from the environment.
 
-Run 'curral serve -h' for the flag list.
+Run 'curral serve -h', 'curral gateway -h' or 'curral worker -h' for flags.
 `
 
 func main() {
@@ -75,6 +79,12 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = runServe(os.Args[2:], false)
+	case "gateway", "worker":
+		err = runCluster(os.Args[1], os.Args[2:])
+	case "quota-coordinator":
+		err = runQuotaCoordinator(os.Args[2:])
+	case "snapshot-manifest":
+		err = runSnapshotManifest(os.Args[2:])
 	case "check":
 		err = runServe(os.Args[2:], true)
 	case "hash-password":
@@ -199,6 +209,17 @@ type serveFlags struct {
 func parseFlags(args []string) (*serveFlags, error) {
 	f := &serveFlags{}
 	fs := flag.NewFlagSet("curral serve", flag.ContinueOnError)
+	registerServeFlags(fs, f)
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if err := applyEnv(fs); err != nil {
+		return nil, err
+	}
+	return validateServeFlags(fs, f)
+}
+
+func registerServeFlags(fs *flag.FlagSet, f *serveFlags) {
 	fs.StringVar(&f.listen, "listen", "127.0.0.1:8080", "HTTP listen address")
 	fs.DurationVar(&f.httpIdleTimeout, "http-idle-timeout", 2*time.Minute, "public HTTP keep-alive idle timeout")
 	fs.DurationVar(&f.httpProgressTimeout, "http-progress-timeout", server.DefaultHTTPProgressTimeout, "public HTTP timeout for a blocked body read, write or flush")
@@ -284,13 +305,9 @@ func parseFlags(args []string) (*serveFlags, error) {
 	fs.StringVar(&f.logLevel, "log-level", "info", "debug, info, warn or error")
 	fs.StringVar(&f.logFormat, "log-format", "text", "text or json")
 	fs.StringVar(&f.agent, "agent", "", "agent file: a built-in chat agent (Slack, Telegram) answering people with their own identity, through Pi processes on a loopback listener; empty disables. Reloaded on SIGHUP"+agentFlagNote)
+}
 
-	if err := fs.Parse(args); err != nil {
-		return nil, err
-	}
-	if err := applyEnv(fs); err != nil {
-		return nil, err
-	}
+func validateServeFlags(fs *flag.FlagSet, f *serveFlags) (*serveFlags, error) {
 	_, f.listenExplicit = os.LookupEnv("CURRAL_LISTEN")
 	fs.Visit(func(fl *flag.Flag) {
 		if fl.Name == "listen" {

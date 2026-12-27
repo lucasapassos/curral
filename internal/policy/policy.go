@@ -24,6 +24,7 @@ import (
 
 type Policy struct {
 	query   rego.PreparedEvalQuery
+	pool    *rego.PreparedEvalQuery // optional dedicated worker pool
 	limits  *rego.PreparedEvalQuery // optional per-request limits
 	masks   *rego.PreparedEvalQuery // optional column masks
 	filters *rego.PreparedEvalQuery // optional row predicates
@@ -56,6 +57,7 @@ func Load(ctx context.Context, query string, files []string, limitsQuery ...stri
 
 // Queries names the rules a policy is evaluated with.
 type Queries struct {
+	Pool    string // optional, e.g. data.curral.pool
 	Allow   string // required decision, e.g. data.curral.allow
 	Limits  string // optional, e.g. data.curral.limits
 	Masks   string // optional, e.g. data.curral.masks
@@ -81,6 +83,13 @@ func LoadQueries(ctx context.Context, files []string, q Queries) (*Policy, error
 		return nil, fmt.Errorf("policy: %w", err)
 	}
 	p := &Policy{query: pq}
+	if q.Pool != "" {
+		route, err := prepare(q.Pool)
+		if err != nil {
+			return nil, fmt.Errorf("policy pool: %w", err)
+		}
+		p.pool = &route
+	}
 	if q.Limits != "" {
 		lq, err := prepare(q.Limits)
 		if err != nil {
@@ -144,6 +153,30 @@ func definesDocs(files []string) (bool, error) {
 	data, _ := loaded.Documents["curral"].(map[string]any)
 	_, ok := data["docs_allow"]
 	return ok, nil
+}
+
+// Pool requires exactly one supported string decision. There is no fallback
+// class for an unconfigured, undefined or ambiguous decision.
+func (p *Policy) Pool(ctx context.Context, input map[string]any) (string, error) {
+	if p == nil || p.pool == nil {
+		return "", fmt.Errorf("policy pool: query not configured")
+	}
+	v, err := ast.InterfaceToValue(input)
+	if err != nil {
+		return "", fmt.Errorf("policy pool input: %w", err)
+	}
+	rs, err := p.pool.Eval(ctx, rego.EvalParsedInput(v))
+	if err != nil {
+		return "", fmt.Errorf("policy pool: %w", err)
+	}
+	if len(rs) != 1 || len(rs[0].Expressions) != 1 {
+		return "", fmt.Errorf("policy pool: expected exactly one decision")
+	}
+	pool, ok := rs[0].Expressions[0].Value.(string)
+	if !ok || (pool != "interactive" && pool != "batch") {
+		return "", fmt.Errorf("policy pool: expected interactive or batch")
+	}
+	return pool, nil
 }
 
 // Limits narrow what an allowed request may use. Zero means no limit.

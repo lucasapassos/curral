@@ -11,6 +11,23 @@ import (
 	duckdb "github.com/duckdb/duckdb-go/v2"
 )
 
+// SnapshotTable checks an operator-defined job source on a read-only
+// DuckDB worker. A view can produce different keys at each evaluation.
+func (e *Engine) SnapshotTable(ctx context.Context, database, schema, table string) bool {
+	// Generated columns can be reevaluated on every scan. Require complete
+	// metadata and a stored column at every position, including unused ones.
+	var ok bool
+	err := e.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM duckdb_tables() t
+		JOIN duckdb_columns() c USING (database_oid, schema_oid, table_oid)
+		WHERE NOT t.internal AND NOT t.temporary
+		AND t.database_name = ? AND t.schema_name = ? AND t.table_name = ?
+		GROUP BY t.database_oid, t.schema_oid, t.table_oid, t.column_count
+		HAVING count(*) = t.column_count AND bool_and(c.is_generated IS FALSE)
+	)`, database, schema, table).Scan(&ok)
+	return err == nil && ok
+}
+
 // SchemaFilter narrows a schema listing; empty fields match everything.
 // Names match case-insensitively.
 type SchemaFilter struct {

@@ -1,0 +1,7 @@
+mode,profile,repeat,workload,scheduled,valid,in_time,valid_rps,p95_ms,p99_ms,worker_1,worker_2,gateway_cpu_s,gateway_end_rss_MiB
+off,interactive,1,interactive,160,160,160,39.99,9.61,9.982,80,80,0.25,56.12
+off,batch,1,batch,32,32,32,8.0,103.743,104.594,16,16,0.06,56.12
+off,interactive,2,interactive,160,160,160,39.99,9.579,10.194,80,80,0.24,56.99
+off,batch,2,batch,32,32,32,8.0,92.392,101.273,16,16,0.06,56.86
+off,interactive,3,interactive,160,160,160,39.99,9.529,10.018,80,80,0.22,56.9
+off,batch,3,batch,32,32,32,8.0,103.934,104.218,16,16,0.06,57.03

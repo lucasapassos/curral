@@ -1,5 +1,9 @@
 # Deploying on a server with Docker Compose
 
+For the experimental SQL gateway, use [manual worker registration](cluster/MANUAL.md)
+on Docker and independent machines. Automatic worker scaling runs only on
+[Kubernetes](kubernetes/README.md).
+
 This guide runs curral on a remote server, serving a **Cloudflare R2 Data
 Catalog** (Iceberg), with automatic HTTPS from Caddy (Let's Encrypt) and an
 unrestricted `admin` user.

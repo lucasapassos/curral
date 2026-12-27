@@ -2,6 +2,9 @@
 
 How to run `curral serve`: command-line flags, the catalog file, reloading, Docker and building from source.
 
+For `curral gateway`, `curral worker`, `curral quota-coordinator` and
+`curral snapshot-manifest`, see the [experimental cluster guide](sql-gateway.md).
+
 ## Running the server
 
 ```sh
@@ -242,7 +245,7 @@ For a production deployment behind Caddy with automatic TLS, see
 
 ## Build
 
-Requires Go 1.27+ and a C compiler (cgo, because of DuckDB).
+Requires Go 1.27.5+ and a C compiler (cgo, because of DuckDB).
 
 ```sh
 go build -tags duckdb_arrow -ldflags "-s -w" -o bin/curral ./cmd/curral

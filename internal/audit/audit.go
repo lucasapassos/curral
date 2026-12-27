@@ -25,6 +25,14 @@ type Event struct {
 	TS                time.Time           `json:"ts"`
 	Event             string              `json:"event"` // query, schema, auth_failure, doc_create, doc_update, doc_delete, ...
 	RequestID         string              `json:"request_id"`
+	WorkerID          string              `json:"worker_id,omitempty"`
+	WorkerInstance    string              `json:"worker_instance,omitempty"`
+	WorkloadClass     string              `json:"workload_class,omitempty"`
+	ClusterRevision   string              `json:"cluster_revision,omitempty"`
+	JobID             string              `json:"job_id,omitempty"`
+	JobName           string              `json:"job_name,omitempty"`
+	Partition         int                 `json:"partition,omitempty"`
+	Partitions        int                 `json:"partitions,omitempty"`
 	Actor             string              `json:"actor,omitempty"`
 	Identity          any                 `json:"identity,omitempty"`
 	Caller            any                 `json:"caller,omitempty"`

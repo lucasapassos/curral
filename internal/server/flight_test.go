@@ -601,11 +601,10 @@ allow if {
 	}
 	var ticketRefusal string
 	for _, db := range []string{"sales", "absent"} {
-		raw, err := flightsql.CreateStatementQueryTicket((flightStatement{SQL: "SELECT 1", Database: db}).handle())
+		fi, err := cl.Execute(metadata.AppendToOutgoingContext(analyst, "database", db), "SELECT 1")
 		if err != nil {
 			t.Fatal(err)
 		}
-		fi := &flight.FlightInfo{Endpoint: []*flight.FlightEndpoint{{Ticket: &flight.Ticket{Ticket: raw}}}}
 		_, _, err = fetch(analyst, cl, fi, nil)
 		wantCode(t, err, codes.PermissionDenied)
 		if got := status.Convert(err).Message(); ticketRefusal != "" && ticketRefusal != got {
@@ -646,6 +645,10 @@ func TestFlightCancel(t *testing.T) {
 	analyst := flightLogin(t, cl, "analyst")
 	etl := flightLogin(t, cl, "etl")
 
+	otherAddr, _ := startFlight(t)
+	other := flightClient(t, otherAddr)
+	otherAnalyst := flightLogin(t, other, "analyst")
+
 	// A slow query that cannot be constant-folded by DuckDB's optimizer.
 	info, err := cl.Execute(analyst, "SELECT sum(hash(range)) FROM range(200000000)")
 	if err != nil {
@@ -675,6 +678,12 @@ func TestFlightCancel(t *testing.T) {
 			t.Fatal("timed out waiting for query to become active")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The same user with a valid session on another listener cannot cancel it.
+	remote, err := other.CancelFlightInfo(otherAnalyst, &flight.CancelFlightInfoRequest{Info: info})
+	if err != nil || remote.GetStatus() != flight.CancelStatusNotCancellable {
+		t.Fatalf("cross-listener cancel: %v %v", remote, err)
 	}
 
 	// Ensure the query is still running after etl's rejected cancel attempt.

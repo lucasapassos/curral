@@ -274,11 +274,11 @@ func verbMatches(verb string, typ duckdb.StmtType) bool {
 	return false
 }
 
-func restartTx(ctx context.Context, c *duckdb.Conn) error {
+func restartTx(ctx context.Context, c *duckdb.Conn, beginSQL string) error {
 	if _, err := c.ExecContext(ctx, "ROLLBACK", nil); err != nil {
 		return err
 	}
-	_, err := c.ExecContext(ctx, "BEGIN TRANSACTION", nil)
+	_, err := c.ExecContext(ctx, beginSQL, nil)
 	return err
 }
 

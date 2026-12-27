@@ -14,7 +14,7 @@ authorization get extra scrutiny and need tests that prove they fail closed.
 
 ## Development setup
 
-Requirements: Go 1.27+ and a C compiler (cgo, for DuckDB).
+Requirements: Go 1.27.5+ and a C compiler (cgo, for DuckDB).
 
 ```sh
 go build -tags duckdb_arrow -o bin/curral ./cmd/curral

@@ -102,7 +102,7 @@ outside local tests.
 |---|---|
 | **Docker** | `docker pull lucasapassos/curral` (linux/amd64 and linux/arm64, distroless, non-root, ~190 MB) |
 | **Binary** | Linux amd64/arm64 tarballs (glibc 2.35+) on the [releases page](https://github.com/lucasapassos/curral/releases), with the `httpfs`, `avro` and `iceberg` extensions bundled so it runs offline |
-| **From source** | Go 1.27+ and a C compiler: `go install -tags duckdb_arrow github.com/lucasapassos/curral/cmd/curral@latest` |
+| **From source** | Go 1.27.5+ and a C compiler: `go install -tags duckdb_arrow github.com/lucasapassos/curral/cmd/curral@latest` |
 
 With the release tarball, point curral at the bundled extensions:
 
@@ -216,6 +216,7 @@ and automatic HTTPS.
 | | |
 |---|---|
 | [Configuration](docs/configuration.md) | flags, environment variables, catalog file, R2/Iceberg, Docker, reload |
+| [Experimental SQL gateway](docs/sql-gateway.md) | route HTTP reads over mutual TLS, dedicate workers by policy, coordinate quotas across gateways and [scale pools on Kubernetes](deploy/kubernetes/README.md) or [manage workers manually](deploy/cluster/MANUAL.md) |
 | [API](docs/api.md) | `/v1/query`, `/v1/schema`, formats, errors, dry-run, CLI, Flight SQL for IDEs |
 | [Authentication](docs/authentication.md) | users, API keys, OIDC (Keycloak, Auth0, Entra, Google), TLS, brute-force protection |
 | [Authorization](docs/authorization.md) | policy input, per-role limits, fairness, row-level security and masking |

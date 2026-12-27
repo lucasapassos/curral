@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -35,6 +36,7 @@ type Options struct {
 	TempDir        string
 	MaxTempSize    string
 	ExtensionDir   string
+	SpillHTTPFS    string   // private, digest-verified copy supplied by cluster startup
 	ExternalAccess bool     // keep enable_external_access on (needed by some remote sources)
 	AllowedPaths   []string // extra allowed_directories when external access is off
 	// SchemaCacheTTL is how long a schema listing (Schema) is reused before
@@ -92,6 +94,7 @@ type Engine struct {
 	schema         schemaCache
 	history        tableHistory
 	stored         storedDynamicSQL
+	readEffects    storedDynamicSQL // worker-only exclusions from immutable catalog definitions
 	log            *slog.Logger
 }
 
@@ -208,6 +211,11 @@ func (e *Engine) DuckDBVersion(ctx context.Context) string {
 	return v
 }
 
+// ResourceLimits returns the process-wide DuckDB settings supplied at boot.
+func (e *Engine) ResourceLimits() (threads int, memoryLimit, maxTempSize string) {
+	return e.opts.Threads, e.opts.MemoryLimit, e.opts.MaxTempSize
+}
+
 // Load reports queries executing, queries waiting for a slot, and the limit.
 func (e *Engine) Load() (running, waiting, limit int) {
 	return len(e.sem), int(e.waiting.Load()), cap(e.sem)
@@ -253,6 +261,20 @@ func (e *Engine) boot(ctx context.Context, cat *config.Catalog) error {
 		set("max_temp_directory_size", e.opts.MaxTempSize)
 	}
 	set("temp_file_encryption", true)
+	if path := e.opts.SpillHTTPFS; path != "" {
+		// DuckDB uses the crypto provider from httpfs for encrypted spill.
+		// Load only the staged, signed artifact. Never install it from the
+		// network or grant SQL access to the directory that contains it.
+		if !filepath.IsAbs(path) || filepath.Base(path) != "httpfs.duckdb_extension" ||
+			e.opts.ExternalAccess || len(e.opts.AllowedPaths) != 0 || e.opts.ExtensionDir != "" ||
+			len(cat.Extensions)+len(cat.Settings)+len(cat.InitSQL)+len(cat.Secrets) != 0 {
+			return errors.New("encrypted worker spill requires a local httpfs artifact and a restricted catalog")
+		}
+		set("autoinstall_known_extensions", false)
+		set("autoload_known_extensions", false)
+		set("allow_community_extensions", false)
+		stmts = append(stmts, stmt{"LOAD " + quoteString(path), "LOAD pinned httpfs"})
+	}
 	if e.opts.ExtensionDir != "" {
 		set("extension_directory", e.opts.ExtensionDir)
 	}
@@ -366,6 +388,9 @@ func (e *Engine) Ping(ctx context.Context) error { return e.db.PingContext(ctx) 
 
 // Request is one statement to run.
 type Request struct {
+	// ReadOnly requires a native SELECT inside a read-only transaction.
+	// For workers serving immutable, restricted DuckDB snapshots only.
+	ReadOnly    bool
 	SQL         string
 	Params      []any
 	Database    string        // catalog to USE; empty means the default
@@ -397,6 +422,17 @@ type Request struct {
 	IdentityJSON string
 	MaskSalt     string
 	Identity     string // who runs it, to tell rebuilt tables from other ones
+}
+
+func (req Request) beginSQL() string {
+	if req.ReadOnly {
+		// DuckDB 2.0.1 permits connection-local temporary writes for
+		// protection staging but rejects persistent writes, including
+		// sequence changes reached through views. The Go driver does not
+		// support sql.TxOptions.ReadOnly, so use DuckDB's SQL syntax.
+		return "BEGIN TRANSACTION READ ONLY"
+	}
+	return "BEGIN TRANSACTION"
 }
 
 // Description is what a statement takes and returns, read without running
@@ -541,6 +577,9 @@ func (e *Engine) Query(ctx context.Context, req Request,
 	if strings.ContainsRune(req.SQL, 0) {
 		return &QueryError{errors.New("sql contains a NUL byte")}
 	}
+	if req.ReadOnly && e.hasReadEffect(req.SQL) {
+		return ErrForbidden
+	}
 	if err := e.rejectDynamicSQL(req.SQL); err != nil {
 		return err
 	}
@@ -595,7 +634,7 @@ func (e *Engine) Query(ctx context.Context, req Request,
 	// One transaction around inspection and execution: both see the same
 	// snapshot, and remote catalogs (Iceberg REST) are only asked for table
 	// metadata once instead of once per prepare/EXPLAIN.
-	if _, err := conn.ExecContext(ctx, "BEGIN TRANSACTION"); err != nil {
+	if _, err := conn.ExecContext(ctx, req.beginSQL()); err != nil {
 		return err
 	}
 	committed := false
@@ -638,14 +677,19 @@ func (e *Engine) Query(ctx context.Context, req Request,
 			if strings.Contains(err.Error(), "multi-statement") {
 				return &QueryError{errors.New("one statement per request: send each statement in its own request, without ';' between them")}
 			}
-			return e.failedBeforePolicy(ctx, c, req.SQL, database, &QueryError{err}, authorize, req.Protect)
+			return e.failedBeforePolicy(ctx, c, req, database, &QueryError{err}, authorize)
 		}
 		st := ds.(*duckdb.Stmt)
 		defer st.Close()
 
 		typ, err := st.StatementType()
 		if err != nil {
-			return e.failedBeforePolicy(ctx, c, req.SQL, database, &QueryError{err}, authorize, req.Protect)
+			return e.failedBeforePolicy(ctx, c, req, database, &QueryError{err}, authorize)
+		}
+		// inspect normalizes EXPLAIN ANALYZE to its inner statement, so
+		// enforce the top-level kind here, before either dry run or execution.
+		if req.ReadOnly && typ != duckdb.STATEMENT_TYPE_SELECT {
+			return ErrForbidden
 		}
 		mayChangeMacros = !keepsMacros[typ]
 		if alwaysDenied[typ] {
@@ -670,7 +714,7 @@ func (e *Engine) Query(ctx context.Context, req Request,
 		}
 		if err != nil {
 			if insp.Resolved {
-				return e.failedBeforePolicy(ctx, c, req.SQL, database, err, authorize, req.Protect)
+				return e.failedBeforePolicy(ctx, c, req, database, err, authorize)
 			}
 			if aerr := authorize(ctx, insp); aerr != nil && !errors.Is(aerr, ErrDryRun) {
 				return aerr
@@ -783,6 +827,15 @@ func (e *Engine) Query(ctx context.Context, req Request,
 		}
 		return emit(cols, dr)
 	})
+	// DuckDB can return its native interrupt before the driver wraps the
+	// context error. Preserve cancellation/deadline status for HTTP and Flight
+	// without reclassifying unrelated SQL failures or policy denials.
+	if err != nil && execCtx.Err() != nil {
+		var native *duckdb.Error
+		if errors.As(err, &native) && native.Type == duckdb.ErrorTypeInterrupt {
+			return execCtx.Err()
+		}
+	}
 	if err != nil || req.Describe != nil {
 		return err // a description leaves nothing to commit
 	}
@@ -867,8 +920,8 @@ func bindMaskSalt(p Protection, salt string) Protection {
 // and table functions named in the parse tree: if it denies, the caller
 // gets exactly the refusal a valid statement would get; otherwise the error.
 // Syntax errors depend on the text alone and pass through.
-func (e *Engine) failedBeforePolicy(ctx context.Context, c *duckdb.Conn, query, database string, err error,
-	authorize func(context.Context, Inspection) error, protect *map[string]Protection,
+func (e *Engine) failedBeforePolicy(ctx context.Context, c *duckdb.Conn, req Request, database string, err error,
+	authorize func(context.Context, Inspection) error,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -879,14 +932,15 @@ func (e *Engine) failedBeforePolicy(ctx context.Context, c *duckdb.Conn, query, 
 	}
 	insp := Inspection{Database: database, Tables: []string{}, Targets: []string{}, Functions: []string{}}
 	// The failed statement may have aborted the transaction.
-	if restartTx(ctx, c) == nil {
+	query := req.SQL
+	if restartTx(ctx, c, req.beginSQL()) == nil {
 		if tables, funcs, aerr := astSources(ctx, c, query); aerr == nil {
 			insp.StatementType, insp.Resolved = "SELECT", true
 			insp.Functions = funcs
 			// Names alone would let a view stand in for the tables it
 			// reads: resolve each one as a query on it would be.
 			for _, t := range tables {
-				e.expandRef(ctx, c, e.qualify(t, database), database, &insp)
+				e.expandRef(ctx, c, e.qualify(t, database), database, &insp, req.beginSQL())
 			}
 		} else if verb, targets, reads, ok := writeTargets(query); ok {
 			// The lexer may miss reads of a write: let the policy fail closed.
@@ -911,13 +965,13 @@ func (e *Engine) failedBeforePolicy(ctx context.Context, c *duckdb.Conn, query, 
 	if aerr := authorize(ctx, insp); aerr != nil && !errors.Is(aerr, ErrDryRun) {
 		return aerr
 	}
-	return bindQueryError(ctx, protect, err)
+	return bindQueryError(ctx, req.Protect, err)
 }
 
 // expandRef adds to insp what "SELECT * FROM name" reads: a view's base
 // tables, a lake table's remote scan. A name that does not resolve (the
 // typo behind the error, say) is added as written.
-func (e *Engine) expandRef(ctx context.Context, c *duckdb.Conn, name, database string, insp *Inspection) {
+func (e *Engine) expandRef(ctx context.Context, c *duckdb.Conn, name, database string, insp *Inspection, beginSQL string) {
 	parts, err := tableDisplayParts(name)
 	if err != nil {
 		insp.Tables = append(insp.Tables, name)
@@ -934,7 +988,7 @@ func (e *Engine) expandRef(ctx context.Context, c *duckdb.Conn, name, database s
 			return
 		}
 	}
-	_ = restartTx(ctx, c) // a failed prepare may abort the transaction
+	_ = restartTx(ctx, c, beginSQL) // a failed prepare may abort the transaction
 	insp.Tables = append(insp.Tables, name)
 }
 
