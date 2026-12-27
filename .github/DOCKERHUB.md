@@ -41,6 +41,13 @@ local tests.
 | `latest` | the most recent release |
 | `vX.Y.Z` | a specific release ([changelog](https://github.com/lucasapassos/curral/blob/main/CHANGELOG.md)) |
 | `latest-agent`, `vX.Y.Z-agent` | the same release built with the built-in chat agent (`curral serve --agent`), plus Node, Pi and the chart extension |
+| `latest-cluster`, `vX.Y.Z-cluster` | SQL gateway, worker and quota coordinator, starting with v0.12.0 |
+| `latest-operator`, `vX.Y.Z-operator` | Kubernetes worker autoscaling controller, starting with v0.12.0 |
+
+Use matching version tags for the [Helm chart](https://github.com/lucasapassos/curral/tree/main/charts/curral).
+The experimental gateway routes concurrent HTTP reads to workers with
+identical read-only snapshots. For [Docker and manual deployments](https://github.com/lucasapassos/curral/blob/main/deploy/cluster/MANUAL.md),
+add and remove workers manually. The operator runs inside Kubernetes only.
 
 Images are multi-arch: `linux/amd64` and `linux/arm64`.
 
@@ -53,7 +60,7 @@ distroless, run as the `node` user, and add Pi at `/opt/curral/agent/pi`
 `pi` on `PATH`, the chart
 extension at `/opt/curral/agent/extension/index.ts` and a writable
 `/var/lib/curral/agent` for the agent's `session_dir`. The agent stays off
-until a file is named with `--agent` or `CURRAL_AGENT`. See the
+until enabled in `curral.yaml`, with `--agent` or with `CURRAL_AGENT`. See the
 [built-in chat agent](https://github.com/lucasapassos/curral/blob/main/docs/agent.md).
 
 ## About the image

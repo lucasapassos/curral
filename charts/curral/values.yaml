@@ -1,0 +1,86 @@
+image:
+  repository: localhost/curral
+  tag: lab
+operatorImage:
+  repository: localhost/curral-operator
+  tag: lab
+config:
+  existingSecret: curral-config
+  # Read gateway.yaml and worker.yaml from this Secret when enabled.
+  serviceFiles: false
+  # Extra JSON or YAML filenames in the same Secret, e.g. [roles.yaml].
+  policyData: []
+snapshot:
+  claimName: curral-snapshot
+audit:
+  size: 1Gi
+queryTimeout: 60s
+gateway:
+  resources:
+    requests: {cpu: "500m", memory: 512Mi, ephemeral-storage: 1536Mi}
+    limits: {cpu: "500m", memory: 512Mi, ephemeral-storage: 1536Mi}
+  tmpSize: 1200Mi
+  queue:
+    perClass: 16
+    perIdentity: 4
+    timeout: 5s
+  # Requires quota coordination and a private persistent Linux audit PVC.
+  journal: false
+  peerOverflow: false
+  # Fresh two-gateway installs only. Keep execution shards on disjoint hosts.
+  isolateShards: false
+  # Each gateway owns two separate worker sets.
+  replicas: 1
+quota:
+  only: false
+  epoch: ""
+  # etcd renders the coordinator alongside the application unless only is true.
+  backend: memory
+  replicas: 1
+  etcdEndpoints: ""
+  etcdKey: ""
+  etcdSecret: ""
+  etcdAuthToken: false
+# Requires a persistent, exclusively attached worker audit volume.
+workerFence: false
+certManager:
+  enabled: false
+  # Existing namespaced Issuers. Use a dedicated private CA for internal TLS.
+  internalIssuer: ""
+  publicIssuer: ""
+  publicDNSName: ""
+domain: cluster.local
+# Test only. Uses a ConfigMap snapshot and ephemeral audit storage.
+fixture: false
+workers:
+  # min includes the base worker and any warm capacity.
+  interactive:
+    min: 1
+    max: 2
+    # Optional min and max here override the legacy values above.
+    # Disable to pin the pool to its effective minimum.
+    autoscaling:
+      enabled: true
+    concurrency: 1
+    engine: {threads: 1, memoryMiB: 128, tempMiB: 1024}
+    tmpSize: 1200Mi
+    resources:
+      requests: {cpu: "1", memory: 768Mi, ephemeral-storage: 1536Mi}
+      limits: {cpu: "1", memory: 768Mi, ephemeral-storage: 1536Mi}
+  batch:
+    min: 1
+    max: 2
+    # Optional min and max here override the legacy values above.
+    # Disable to pin the pool to its effective minimum.
+    autoscaling:
+      enabled: true
+    concurrency: 1
+    engine: {threads: 1, memoryMiB: 128, tempMiB: 1024}
+    tmpSize: 1200Mi
+    resources:
+      requests: {cpu: "1", memory: 768Mi, ephemeral-storage: 1536Mi}
+      limits: {cpu: "1", memory: 768Mi, ephemeral-storage: 1536Mi}
+predictive: false
+forecastBudget: 20
+hold: false
+userLimit: 1

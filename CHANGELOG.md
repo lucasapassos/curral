@@ -5,6 +5,99 @@ notes are taken from its section here.
 
 ## [Unreleased]
 
+## [v0.12.0] - 2026-12-27
+
+Standalone deployments keep their existing flags and environment settings.
+The experimental SQL gateway serves read-only snapshots. The new
+`-cluster` and `-operator` image tags and the packaged Helm chart provide
+the Kubernetes deployment. Worker autoscaling is exclusive to Kubernetes.
+
+### Fixed
+
+- Return cancellation or deadline status when DuckDB reports a native
+  interrupt after the query context has ended. This also covers Flight SQL.
+
+### Configuration
+
+- [Versioned service settings](docs/settings.md), init profiles, local diagnostics,
+  editor schemas and a [generated reference](docs/settings-reference.md).
+- Separate [documents](docs/documents.md) and [agent](docs/agent.md) add-on files.
+- [Workload reservations](docs/sql-workloads.md) for authenticated dashboard,
+  ETL and agent clients on shared gateways.
+- [Helm deployment profiles](charts/curral/README.md) with optional service
+  files, per-pool resource budgets, scaling bounds and configurable storage.
+
+### Added
+
+- [Opt-in Linux quota journal](docs/sql-gateway-recovery.md#gateway-restart-recovery)
+  for gateway restarts. The Kubernetes operator preserves worker inventory
+  during recovery and reports the measured startup horizon for burst decisions.
+- Optional Kubernetes gateway shard isolation and [local resilience and
+  capacity drills](docs/sql-gateway-wave1.md) for worker, gateway, network,
+  node and quorum failures.
+- [Gateway operations](docs/sql-gateway-operations.md) with opt-in Linux
+  worker restart proofs, persistent quota coordination through etcd,
+  authenticated one-hop overflow, Kubernetes backlog scaling and
+  `curral cluster` administration. The lab includes failover drills
+  and open-loop load with deadlines measured from scheduled arrivals.
+
+- [Helm chart](charts/curral/README.md) and a [rootless deployment lab](deploy/lab/README.md)
+  for the experimental gateway, with synthetic Iceberg snapshots, workload
+  comparisons, Prometheus and Grafana, TLS rotation and recovery drills.
+- Experimental `curral gateway` and `curral worker` commands for routing
+  HTTP reads across mutually authenticated workers with identical read-only
+  DuckDB snapshots. The gateway supports bounded queues, class reservations,
+  per-identity caps, a reloadable worker inventory and loopback Prometheus
+  metrics. Dedicated pools support Rego routing and cross-pool quotas
+  for users, delegated actors and policy groups. Optional
+  `curral quota-coordinator` shares those limits across gateways for
+  one boot generation. `curral snapshot-manifest` signs and verifies
+  catalog metadata alongside full snapshot verification.
+  For encrypted spill, workers can load a locally provisioned,
+  digest-pinned httpfs extension. See the [cluster guide](docs/sql-gateway.md)
+  for operational limits.
+- [Per-worker DuckDB budgets](docs/sql-gateway.md#heterogeneous-workers)
+  for dedicated pools, with optional simulated and active capacity routing.
+- Experimental [adaptive routing](docs/sql-gateway.md#enable-adaptive-routing)
+  with optional cgroup v2 and spill measurements, shadow decisions and
+  per-worker pressure gauges on the gateway's loopback metrics listener.
+- Experimental [Kubernetes operator](deploy/kubernetes/README.md) for
+  demand-based scaling of dedicated worker pools, with bounded warm
+  capacity and drain confirmation before scale-in. Use the
+  [manual inventory tool](deploy/cluster/MANUAL.md) on independent hosts
+  and Docker. The `cluster` image target supports both deployments.
+- Single-host tests for [adaptive pool scaling](deploy/scale/AUTOSCALE.md#adaptive-scaling)
+  for the local Linux controller, with sustained pressure signals, recent
+  demand history and idle-worker selection before draining.
+- Single-host tests for [predictive scaling](deploy/scale/AUTOSCALE.md#predictive-scaling)
+  for recurring demand, with a local comparison of reactive scaling,
+  static warm capacity and prewarming one extra worker. Optional
+  [automatic calibration](deploy/scale/AUTOSCALE.md#automatic-lead-calibration)
+  uses recent boot times, burst regularity and a per-pool prewarm budget.
+- Optional [partition jobs](docs/sql-gateway.md#partition-jobs) for named
+  batch counts and integer sums across dedicated read-only workers.
+- Local scale experiments with isolated Curral replicas, optional Caddy load
+  balancing, per-pool autoscaling and an HTTP benchmark that checks query
+  results, live worker loss and draining. See the
+  [reference deployment](deploy/scale/README.md) and [load tool](tools/scale/README.md).
+- Optional [routing experiments](docs/sql-gateway.md#evaluate-routing-preferences)
+  for dedicated gateway pools. Observe a shadow decision, test affinity
+  on equal-load workers and measure cost estimates. The default keeps
+  rotating ties by occupancy. A separate [loopback lab](tools/transport/README.md)
+  compares HTTP and gRPC transfer of Arrow IPC and NDJSON.
+
+### Security
+
+- Bind Flight SQL statement tickets and prepared handles to their issuing
+  listener and authenticated identity. Reconnect and prepare again after
+  upgrades or restarts. See [listener affinity](docs/sql-gateway-flight.md).
+
+- Clear physical NULL slots in fixed-width Arrow IPC and Flight output,
+  including packed booleans and values hidden by nested NULLs. Do not
+  serialize a subsequent fixed-width row as padding at a row limit.
+- Require Go 1.27.5 or newer for standard library security fixes, including
+  fixes for HTTP and JSON handling.
+
 ## [v0.11.1] - 2026-12-26
 
 ### Added

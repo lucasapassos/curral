@@ -1,0 +1,9 @@
+databases:
+  - name: scale
+    path: ":memory:"
+default: scale
+init_sql:
+  - >
+    CREATE TABLE scale.main.samples AS
+    SELECT i AS id, (i % 100)::INTEGER AS amount
+    FROM range(100000) AS fixture(i)

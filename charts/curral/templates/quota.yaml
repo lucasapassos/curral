@@ -1,0 +1,122 @@
+{{- $q := .Values.quota }}
+{{- $etcd := eq $q.backend "etcd" }}
+{{- if or $q.only $etcd }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: curral-quota
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  selector: {app: curral-quota}
+  ports:
+    - {port: 9537, targetPort: 9537}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: curral-quota
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  {{- if $etcd }}
+  replicas: {{ $q.replicas }}
+  {{- end }}
+  serviceName: curral-quota
+  selector:
+    matchLabels: {app: curral-quota}
+  updateStrategy: {type: OnDelete}
+  template:
+    metadata:
+      labels: {app: curral-quota}
+    spec:
+      {{- include "curral.pod" . | nindent 6 }}
+      {{- if and $etcd (gt (int $q.replicas) 1) }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: {app: curral-quota}
+      {{- end }}
+      containers:
+        - name: quota
+          {{- include "curral.container" (dict "image" .Values.image "cpu" "100m" "memory" "128Mi") | nindent 10 }}
+          args:
+            - quota-coordinator
+            - --listen
+            - ":9537"
+            - --gateway-name
+            - curral-gateway
+            - --cluster-ca
+            - /tls/ca.pem
+            - --cluster-cert
+            - /tls/quota.pem
+            - --cluster-key
+            - /tls/quota.key
+            - --epoch-file
+            - /epoch/current
+            {{- if $etcd }}
+            - --etcd-endpoints
+            - {{ $q.etcdEndpoints | quote }}
+            - --etcd-key
+            - {{ $q.etcdKey | quote }}
+            - --etcd-ca
+            - /etcd/ca.pem
+            - --etcd-cert
+            - /etcd/client.pem
+            - --etcd-key-file
+            - /etcd/client.key
+            {{- if $q.etcdAuthToken }}
+            - --etcd-token-file
+            - /etcd/token
+            {{- end }}
+            - --etcd-readiness-listen
+            - ":9538"
+          readinessProbe:
+            httpGet: {port: 9538, path: /readyz}
+            timeoutSeconds: 2
+            periodSeconds: 2
+            {{- end }}
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+            - {name: epoch, mountPath: /epoch, readOnly: false}
+            {{- if $etcd }}
+            - {name: etcd, mountPath: /etcd, readOnly: true}
+            {{- else }}
+        - name: epoch
+          {{- include "curral.container" (dict "image" .Values.operatorImage "cpu" "20m" "memory" "32Mi") | nindent 10 }}
+          command: [python3, -IB]
+          args:
+            - "-c"
+            - "import signal,sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit()); signal.pause()"
+          volumeMounts:
+            - {name: epoch, mountPath: /epoch, readOnly: true}
+            {{- end }}
+      volumes:
+        {{- if $etcd }}
+        - name: etcd
+          secret:
+            secretName: {{ $q.etcdSecret | quote }}
+            defaultMode: 288
+            items:
+              - {key: ca.pem, path: ca.pem}
+              - {key: client.pem, path: client.pem}
+              - {key: client.key, path: client.key}
+              {{- if $q.etcdAuthToken }}
+              - {key: token, path: token}
+              {{- end }}
+        {{- end }}
+        - name: tls
+          {{- if .Values.certManager.enabled }}
+          projected:
+            defaultMode: 288
+            sources:
+              - secret:
+                  name: {{ .Values.config.existingSecret | quote }}
+                  items: [{key: ca.pem, path: ca.pem}]
+              {{- include "curral.pair" (list "curral-quota-server" "quota") | nindent 14 }}
+          {{- else }}
+          secret: {secretName: curral-quota, defaultMode: 288}
+          {{- end }}
+        - name: epoch
+          emptyDir: {}
+{{- end }}

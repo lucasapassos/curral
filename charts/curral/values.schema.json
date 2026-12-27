@@ -1,0 +1,434 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "image",
+    "operatorImage",
+    "gateway",
+    "quota",
+    "domain",
+    "fixture",
+    "workers",
+    "predictive",
+    "forecastBudget",
+    "hold",
+    "userLimit",
+    "workerFence",
+    "certManager",
+    "config",
+    "snapshot",
+    "audit",
+    "queryTimeout"
+  ],
+  "properties": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "tag"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[^@\\s/]+(/[^@\\s/:]+)*$"
+        },
+        "tag": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$"
+        }
+      }
+    },
+    "operatorImage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "tag"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[^@\\s/]+(/[^@\\s/:]+)*$"
+        },
+        "tag": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$"
+        }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "replicas",
+        "resources",
+        "tmpSize",
+        "queue"
+      ],
+      "properties": {
+        "replicas": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2
+        },
+        "journal": {
+          "type": "boolean"
+        },
+        "peerOverflow": {
+          "type": "boolean"
+        },
+        "isolateShards": {
+          "type": "boolean"
+        },
+        "resources": {
+          "$ref": "#/definitions/resources"
+        },
+        "tmpSize": {
+          "$ref": "#/definitions/quantity"
+        },
+        "queue": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "perClass",
+            "perIdentity",
+            "timeout"
+          ],
+          "properties": {
+            "perClass": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "perIdentity": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "timeout": {
+              "type": "string",
+              "pattern": "^(0s|([1-9][0-9]*(ms|s|m|h))+)$"
+            }
+          }
+        }
+      }
+    },
+    "quota": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "only",
+        "epoch",
+        "backend",
+        "replicas",
+        "etcdEndpoints",
+        "etcdKey",
+        "etcdSecret"
+      ],
+      "properties": {
+        "only": {
+          "type": "boolean"
+        },
+        "epoch": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{32})?$"
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "memory",
+            "etcd"
+          ]
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2
+        },
+        "etcdEndpoints": {
+          "type": "string",
+          "pattern": "^(https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[1-9][0-9]{0,4})?(,https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[1-9][0-9]{0,4})?)*)?$",
+          "maxLength": 4096
+        },
+        "etcdKey": {
+          "type": "string",
+          "pattern": "^((/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+)?$",
+          "maxLength": 512
+        },
+        "etcdSecret": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*)?$",
+          "maxLength": 253
+        },
+        "etcdAuthToken": {
+          "type": "boolean"
+        }
+      }
+    },
+    "domain": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
+    },
+    "fixture": {
+      "type": "boolean"
+    },
+    "workers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "interactive",
+        "batch"
+      ],
+      "properties": {
+        "interactive": {
+          "$ref": "#/definitions/worker"
+        },
+        "batch": {
+          "$ref": "#/definitions/worker"
+        }
+      }
+    },
+    "predictive": {
+      "type": "boolean"
+    },
+    "forecastBudget": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 60
+    },
+    "hold": {
+      "type": "boolean"
+    },
+    "userLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 128
+    },
+    "workerFence": {
+      "type": "boolean"
+    },
+    "certManager": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "internalIssuer",
+        "publicIssuer",
+        "publicDNSName"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "internalIssuer": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*)?$",
+          "maxLength": 253
+        },
+        "publicIssuer": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*)?$",
+          "maxLength": 253
+        },
+        "publicDNSName": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*)?$",
+          "maxLength": 253
+        }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "existingSecret",
+        "policyData"
+      ],
+      "properties": {
+        "serviceFiles": {"type": "boolean"},
+        "existingSecret": {
+          "$ref": "#/definitions/name"
+        },
+        "policyData": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\\.(json|yaml|yml)$",
+            "maxLength": 253
+          }
+        }
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "claimName"
+      ],
+      "properties": {
+        "claimName": {
+          "$ref": "#/definitions/name"
+        }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "size"
+      ],
+      "properties": {
+        "size": {
+          "$ref": "#/definitions/quantity"
+        }
+      }
+    },
+    "queryTimeout": {
+      "type": "string",
+      "pattern": "^([1-9][0-9]*(ms|s|m|h))+$"
+    }
+  },
+  "definitions": {
+    "quantity": {
+      "type": "string",
+      "pattern": "^([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)([KMGTPE]i|[kMGTPE]|m)?$"
+    },
+    "amounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpu",
+        "memory",
+        "ephemeral-storage"
+      ],
+      "properties": {
+        "cpu": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*|[1-9][0-9]*m)$"
+            },
+            {
+              "type": "number",
+              "minimum": 0.001
+            }
+          ]
+        },
+        "memory": {
+          "$ref": "#/definitions/quantity"
+        },
+        "ephemeral-storage": {
+          "$ref": "#/definitions/quantity"
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requests",
+        "limits"
+      ],
+      "properties": {
+        "requests": {
+          "$ref": "#/definitions/amounts"
+        },
+        "limits": {
+          "$ref": "#/definitions/amounts"
+        }
+      }
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$",
+      "maxLength": 253
+    },
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "min",
+        "max",
+        "autoscaling",
+        "resources",
+        "tmpSize",
+        "engine",
+        "concurrency"
+      ],
+      "properties": {
+        "min": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "autoscaling": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "min": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "max": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            }
+          }
+        },
+        "resources": {
+          "$ref": "#/definitions/resources"
+        },
+        "tmpSize": {
+          "$ref": "#/definitions/quantity"
+        },
+        "engine": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "threads",
+            "memoryMiB",
+            "tempMiB"
+          ],
+          "properties": {
+            "threads": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "memoryMiB": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "tempMiB": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            }
+          }
+        },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        }
+      }
+    }
+  }
+}

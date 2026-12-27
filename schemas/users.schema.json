@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Curral authentication and identity grants",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "users": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "password_hash"],
+        "properties": {
+          "name": {"$ref": "#/$defs/name"},
+          "password_hash": {"type": "string", "pattern": "^[$]2[aby][$][0-9]{2}[$][./A-Za-z0-9]{53}$"},
+          "roles": {"$ref": "#/$defs/roles"}
+        }
+      }
+    },
+    "api_keys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "key_sha256"],
+        "properties": {
+          "name": {"$ref": "#/$defs/name"},
+          "key_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+          "roles": {"$ref": "#/$defs/roles"},
+          "expires": {"type": "string", "anyOf": [{"format": "date"}, {"format": "date-time"}]},
+          "delegation": {"type": "boolean"},
+          "docs_write": {"type": "boolean"},
+          "allowed_roles": {"$ref": "#/$defs/roles"},
+          "max_concurrency": {"type": "integer", "minimum": 0},
+          "attributes": {
+            "type": "object",
+            "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"},
+            "additionalProperties": {"type": "string", "maxLength": 256, "pattern": "^[^\\r\\n\\x00]*$"}
+          }
+        },
+        "if": {"anyOf": [
+          {"required": ["docs_write"], "properties": {"docs_write": {"const": true}}},
+          {"required": ["allowed_roles"], "properties": {"allowed_roles": {"minItems": 1}}}
+        ]},
+        "then": {"required": ["delegation"], "properties": {"delegation": {"const": true}}}
+      }
+    },
+    "identities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["match", "roles"],
+        "properties": {
+          "match": {"type": "string", "pattern": "^(?:[*]@)?[^*]+$"},
+          "issuer": {"type": "string"},
+          "roles": {"$ref": "#/$defs/roles", "minItems": 1}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "name": {"type": "string", "minLength": 1},
+    "roles": {"type": "array", "items": {"$ref": "#/$defs/name"}}
+  }
+}

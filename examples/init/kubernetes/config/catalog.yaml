@@ -1,0 +1,6 @@
+# Mount the immutable curral-snapshot PVC at /data.
+databases:
+  - name: sales
+    path: /data/sales.duckdb
+    options: {READ_ONLY: true}
+default: sales

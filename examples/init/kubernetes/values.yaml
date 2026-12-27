@@ -1,0 +1,11 @@
+# Set image and operatorImage repositories and tags for your registry.
+fixture: false
+config:
+  serviceFiles: true
+gateway:
+  replicas: 1
+workers:
+  interactive:
+    autoscaling: {enabled: true, min: 1, max: 2}
+  batch:
+    autoscaling: {enabled: true, min: 1, max: 2}

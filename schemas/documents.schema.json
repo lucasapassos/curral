@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "dir": {
+      "description": "directory of semantic documents served at /v1/docs, one JSON file each; empty disables. Reloaded on SIGHUP. Relative paths resolve beside this YAML file.",
+      "minLength": 1,
+      "type": "string"
+    },
+    "jev": {
+      "additionalProperties": false,
+      "properties": {
+        "floor": {
+          "description": "when no document reaches --jev-threshold, return those at or above this as weak matches (below_threshold); 0 returns the best whatever their probability",
+          "type": "number"
+        },
+        "maxDocumentBytes": {
+          "description": "maximum encoded bytes per document sent to Jev (0 = no total cap)",
+          "type": "integer"
+        },
+        "threshold": {
+          "description": "minimum Jev probability (0-1) for a document to match a search",
+          "type": "number"
+        },
+        "timeout": {
+          "description": "time a search waits for Jev; documents not judged by then keep their BM25 place",
+          "examples": [
+            "5s",
+            "2m"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "maxBytes": {
+      "description": "maximum total bytes of stored document JSON files (0 = no limit)",
+      "type": "integer"
+    },
+    "maxCount": {
+      "description": "maximum stored semantic documents (0 = no limit)",
+      "type": "integer"
+    },
+    "maxSQLs": {
+      "description": "maximum SQL examples per semantic document (0 = no limit)",
+      "type": "integer"
+    },
+    "scope": {
+      "description": "reads require an effective role: all serves every document, schema serves scoped documents only to callers who may query a referenced table or a table in a referenced schema as in /v1/schema; needs --docs-dir",
+      "enum": [
+        "all",
+        "schema"
+      ],
+      "minLength": 1,
+      "type": "string"
+    },
+    "searchMaxQuestionBytes": {
+      "description": "maximum UTF-8 bytes per document search question (0 = no limit)",
+      "type": "integer"
+    },
+    "searchShortlist": {
+      "description": "best BM25 candidates a search hands to Jev",
+      "type": "integer"
+    },
+    "sqlValidationTimeout": {
+      "description": "time for SQL validation of one document write, including the entire batch (0 = no batch limit)",
+      "examples": [
+        "5s",
+        "2m"
+      ],
+      "type": "string"
+    },
+    "validateNames": {
+      "description": "what document writes do with context.tables and context.schemas: off (saved as written), warn (names resolving to one catalog object are qualified, the rest logged) or strict (a name not resolving to exactly one object is refused with 400); needs --docs-dir",
+      "enum": [
+        "off",
+        "warn",
+        "strict"
+      ],
+      "minLength": 1,
+      "type": "string"
+    },
+    "validateSQL": {
+      "description": "what document writes (and curral check) do with context.sqls[].sql: off, warn (prepare and log failures) or strict (refuse invalid SQL with 400); needs --docs-dir",
+      "enum": [
+        "off",
+        "warn",
+        "strict"
+      ],
+      "minLength": 1,
+      "type": "string"
+    },
+    "version": {
+      "const": 1
+    },
+    "writeQuery": {
+      "description": "Rego decision allowing writes to /v1/docs; if the policy does not define the default one, built-in rules let the role admin write any document and docs_writer its own (undefined = deny otherwise); used with --docs-dir",
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "version",
+    "dir"
+  ],
+  "title": "Curral semantic documents",
+  "type": "object"
+}

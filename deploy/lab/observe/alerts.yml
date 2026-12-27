@@ -1,0 +1,24 @@
+groups:
+  - name: curral-gateways
+    rules:
+      - alert: CurralGatewayScrapeDown
+        expr: up{job="curral-gateways"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Cannot scrape {{ $labels.gateway }} (check the local port-forward too)'
+      - alert: CurralGatewayDegraded
+        expr: curral_gateway_degraded{job="curral-gateways"} == 1
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.gateway }} reports degraded capacity'
+      - alert: CurralGatewayQueueBacklog
+        expr: curral_gateway_queued{job="curral-gateways"} > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.gateway }} has a sustained {{ $labels.class }} queue'

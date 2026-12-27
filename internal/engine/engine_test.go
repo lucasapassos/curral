@@ -336,6 +336,39 @@ func TestConcurrencyLimit(t *testing.T) {
 	}
 }
 
+func TestQueryNativeInterrupt(t *testing.T) {
+	e := newEngine(t, Options{})
+	for _, tc := range []struct {
+		name         string
+		cancel       bool
+		kind         duckdb.ErrorType
+		wantCanceled bool
+	}{
+		{"canceled interrupt", true, duckdb.ErrorTypeInterrupt, true},
+		{"unrelated failure", true, duckdb.ErrorTypeInvalid, false},
+		{"live context", false, duckdb.ErrorTypeInterrupt, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			native := &QueryError{Err: &duckdb.Error{Type: tc.kind, Msg: "native error"}}
+			err := e.Query(ctx, Request{SQL: "SELECT 1"}, allowAll, func([]Column, Rows) error {
+				if tc.cancel {
+					cancel()
+				}
+				return native
+			})
+			var want error = native
+			if tc.wantCanceled {
+				want = context.Canceled
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("got %v, want %v", err, want)
+			}
+		})
+	}
+}
+
 func TestQueryTimeout(t *testing.T) {
 	e := newEngine(t, Options{QueryTimeout: 100 * time.Millisecond})
 	start := time.Now()

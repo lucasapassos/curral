@@ -8,6 +8,7 @@ The endpoints curral exposes, their request and response formats, and the bundle
 |---|---|---|
 | `GET /v1/capabilities` | yes | the credential and its [delegation](delegation.md) contract |
 | `POST /v1/query` | yes | run a statement (or a dry run) |
+| `POST /v1/jobs` | yes | run a [named partition job](sql-gateway.md#partition-jobs) on a gateway with `--partition-jobs` |
 | `GET /v1/schema` | yes | tables, views and columns the caller may query |
 | `GET /v1/databases` | yes | attached databases |
 | `GET /v1/docs`, `GET /v1/docs/{id}` | yes | semantic documents (with `--docs-dir`) |
@@ -353,6 +354,10 @@ result arrives incomplete.
 A single-file client lives in [`clients/python`](../clients/python/README.md).
 
 ## Flight SQL (DBeaver, DataGrip, JDBC, ADBC)
+
+Keep login, fetch and cancellation on the same listener. After restart
+or upgrade, reconnect and prepare again. See [Flight SQL listener affinity](sql-gateway-flight.md)
+for ticket ownership, routing and recovery.
 
 `--flight-listen` (or `CURRAL_FLIGHT_LISTEN`) serves
 [Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html) over

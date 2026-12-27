@@ -28,9 +28,9 @@ func boundedEvent(e Event) Event {
 	// determine the number of names, and each name has its own size limit.
 	evidence := evidenceLimits{}
 	for _, s := range []*string{
-		&e.Event, &e.RequestID, &e.User, &e.AuthMethod, &e.Issuer, &e.RemoteAddr,
+		&e.Event, &e.RequestID, &e.JobID, &e.JobName, &e.User, &e.AuthMethod, &e.Issuer, &e.RemoteAddr,
 		&e.Database, &e.StatementType, &e.SQLSHA256, &e.Doc, &e.Decision,
-		&e.DecidedBy, &e.PolicySHA256, &e.Version,
+		&e.DecidedBy, &e.PolicySHA256, &e.Version, &e.WorkerID, &e.WorkerInstance, &e.WorkloadClass, &e.ClusterRevision,
 	} {
 		*s = evidence.name(*s)
 	}

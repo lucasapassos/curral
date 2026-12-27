@@ -7,6 +7,9 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"database/sql/driver"
 	"encoding/base64"
@@ -37,7 +40,6 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
@@ -91,6 +93,7 @@ func (s *Server) FlightWithLimits(tlsConf *tls.Config, limits FlightLimits) (*gr
 		active:   map[string]activeFlight{},
 		limits:   limits,
 	}
+	rand.Read(f.handleKey[:])
 	for id, v := range map[flightsql.SqlInfo]any{
 		flightsql.SqlInfoFlightSqlServerName:         "curral",
 		flightsql.SqlInfoFlightSqlServerVersion:      s.Version,
@@ -157,17 +160,17 @@ func (f *flightServer) serviceDesc() grpc.ServiceDesc {
 
 type flightServer struct {
 	flightsql.BaseServer
-	s        *Server
-	sessions *auth.Sessions
-	mu       sync.Mutex
-	active   map[string]activeFlight
-	limits   FlightLimits
+	s         *Server
+	sessions  *auth.Sessions
+	handleKey [32]byte
+	mu        sync.Mutex
+	active    map[string]activeFlight
+	limits    FlightLimits
 }
 
 type activeFlight struct {
-	owner  string
-	runID  string
-	cancel context.CancelFunc
+	owner flightOwner
+	runs  map[string]context.CancelFunc
 }
 
 // flightCall is an authenticated Flight SQL call.
@@ -286,6 +289,9 @@ func (f *flightServer) statementPrincipal(ctx context.Context, c *flightCall) (*
 	if err != nil {
 		f.s.delegationDenied(c.caller, p)
 		return nil, status.Error(codes.PermissionDenied, "execution identity refused")
+	}
+	if flightOwnerOf(effective) != flightOwnerOf(c.p) {
+		return nil, status.Error(codes.PermissionDenied, "execution identity changed")
 	}
 	return effective, nil
 }
@@ -410,9 +416,22 @@ func (f *flightServer) CloseSession(ctx context.Context, _ *flight.CloseSessionR
 	return &flight.CloseSessionResult{Status: flight.CloseSessionResultClosed}, nil
 }
 
-// flightStatement is both statement handle and ticket: the request itself,
-// so the server keeps no state between calls. It grants nothing: whoever
-// redeems it runs it with their own credentials and policy.
+// Handles carry the request, never authority. Authenticate them with a
+// listener-local key and the effective identity. Keep roles and policy out
+// of this binding so execution always uses their current values.
+type flightOwner [4]string
+
+func flightOwnerOf(p *auth.Principal) flightOwner {
+	return flightOwner{p.Method, p.Issuer, p.Actor, p.Name}
+}
+
+type handleKind byte
+
+const (
+	statementHandle handleKind = 1
+	preparedHandle  handleKind = 2
+)
+
 type flightStatement struct {
 	ID       string        `json:"id,omitempty"`
 	SQL      string        `json:"sql"`
@@ -439,17 +458,30 @@ func (f *flightServer) newStatement(ctx context.Context, query string, txn []byt
 	return flightStatement{ID: newRequestID(), SQL: query, Database: callOf(ctx).database}, nil
 }
 
-func decodeStatement(handle []byte) (flightStatement, error) {
+func (f *flightServer) handleMAC(ctx context.Context, kind handleKind, payload []byte) []byte {
+	mac := hmac.New(sha256.New, f.handleKey[:])
+	owner, _ := json.Marshal(flightOwnerOf(callOf(ctx).p))
+	mac.Write([]byte{byte(kind)})
+	mac.Write(owner)
+	mac.Write(payload)
+	return mac.Sum(nil)
+}
+
+func (f *flightServer) handle(ctx context.Context, kind handleKind, st flightStatement) []byte {
+	payload, _ := json.Marshal(st)
+	return append(payload, f.handleMAC(ctx, kind, payload)...)
+}
+
+func (f *flightServer) decodeStatement(ctx context.Context, kind handleKind, handle []byte) (flightStatement, error) {
 	var st flightStatement
-	if err := json.Unmarshal(handle, &st); err != nil || strings.TrimSpace(st.SQL) == "" {
+	n := len(handle) - sha256.Size
+	if n <= 0 || !hmac.Equal(handle[n:], f.handleMAC(ctx, kind, handle[:n])) {
+		return st, status.Error(codes.PermissionDenied, "invalid statement handle")
+	}
+	if err := json.Unmarshal(handle[:n], &st); err != nil || st.ID == "" || strings.TrimSpace(st.SQL) == "" {
 		return st, status.Error(codes.InvalidArgument, "invalid statement handle")
 	}
 	return st, nil
-}
-
-func (st flightStatement) handle() []byte {
-	b, _ := json.Marshal(st) // strings only: cannot fail
-	return b
 }
 
 // args turns the bound parameters into driver values.
@@ -529,57 +561,41 @@ func paramOf(col arrow.Array, i int) flightParam {
 	return flightParam{"string", col.ValueStr(i)}
 }
 
-func activeKeyFor(_ []byte, st flightStatement) string {
-	return st.ID
-}
-
-// extractTicketHandle pulls the opaque statement handle out of a Flight SQL
-// ticket (either TicketStatementQuery or CommandPreparedStatementQuery, both
-// wrapped in google.protobuf.Any with the handle in field 1).
-func extractTicketHandle(raw []byte) []byte {
-	var a anypb.Any
-	if err := proto.Unmarshal(raw, &a); err == nil && len(a.Value) > 0 {
-		b := a.Value
-		for len(b) > 0 {
-			num, typ, n := protowire.ConsumeTag(b)
-			if n < 0 {
-				break
-			}
-			b = b[n:]
-			if num == 1 && typ == protowire.BytesType {
-				v, m := protowire.ConsumeBytes(b)
-				if m >= 0 {
-					return v
-				}
-				break
-			}
-			m := protowire.ConsumeFieldValue(num, typ, b)
-			if m < 0 {
-				break
-			}
-			b = b[m:]
-		}
-	}
-	return raw
+// Only a verified DoGet can register work. Match the complete opaque
+// handle, including the binding and MAC, without retaining SQL in the map.
+func activeKeyFor(kind handleKind, handle []byte) string {
+	digest := sha256.Sum256(handle)
+	return string([]byte{byte(kind)}) + string(digest[:])
 }
 
 func ticketKey(raw []byte) string {
-	h := extractTicketHandle(raw)
-	if st, err := decodeStatement(h); err == nil {
-		return activeKeyFor(h, st)
+	var a anypb.Any
+	if proto.Unmarshal(raw, &a) != nil {
+		return ""
 	}
-	return string(h)
+	var stmt flightpb.TicketStatementQuery
+	var prepared flightpb.CommandPreparedStatementQuery
+	switch {
+	case a.MessageIs(&stmt) && a.UnmarshalTo(&stmt) == nil:
+		return activeKeyFor(statementHandle, stmt.GetStatementHandle())
+	case a.MessageIs(&prepared) && a.UnmarshalTo(&prepared) == nil:
+		return activeKeyFor(preparedHandle, prepared.GetPreparedStatementHandle())
+	}
+	return ""
 }
 
-func (f *flightServer) registerActive(key, owner, runID string, cancel context.CancelFunc) {
+func (f *flightServer) registerActive(key string, owner flightOwner, runID string, cancel context.CancelFunc) {
 	if key == "" {
 		return
 	}
 	f.mu.Lock()
-	if existing, ok := f.active[key]; !ok || existing.owner == owner {
-		f.active[key] = activeFlight{owner: owner, runID: runID, cancel: cancel}
+	defer f.mu.Unlock()
+	entry, ok := f.active[key]
+	if !ok {
+		entry = activeFlight{owner: owner, runs: make(map[string]context.CancelFunc)}
+		f.active[key] = entry
 	}
-	f.mu.Unlock()
+	entry.runs[runID] = cancel
 }
 
 func (f *flightServer) unregisterActive(key, runID string) {
@@ -587,10 +603,13 @@ func (f *flightServer) unregisterActive(key, runID string) {
 		return
 	}
 	f.mu.Lock()
-	if existing, ok := f.active[key]; ok && existing.runID == runID {
-		delete(f.active, key)
+	defer f.mu.Unlock()
+	if entry, ok := f.active[key]; ok {
+		delete(entry.runs, runID)
+		if len(entry.runs) == 0 {
+			delete(f.active, key)
+		}
 	}
-	f.mu.Unlock()
 }
 
 // CancelFlightInfo cancels an in-flight Flight SQL query belonging to the
@@ -611,7 +630,7 @@ func (f *flightServer) CancelFlightInfo(ctx context.Context, req *flight.CancelF
 		key := ticketKey(raw)
 		f.mu.Lock()
 		entry, ok := f.active[key]
-		if ok && entry.owner != c.p.Name {
+		if ok && entry.owner != flightOwnerOf(c.p) {
 			f.mu.Unlock()
 			return flight.CancelFlightInfoResult{}, status.Error(codes.PermissionDenied, "cannot cancel another user's query")
 		}
@@ -621,7 +640,9 @@ func (f *flightServer) CancelFlightInfo(ctx context.Context, req *flight.CancelF
 		}
 		f.mu.Unlock()
 		if ok {
-			entry.cancel()
+			for _, cancel := range entry.runs {
+				cancel()
+			}
 		}
 	}
 	if cancelled {
@@ -653,7 +674,7 @@ func (f *flightServer) query(ctx context.Context, activeKey string, st flightSta
 	}
 	qctx, cancel := context.WithCancel(ctx)
 	runID := newRequestID()
-	f.registerActive(activeKey, p.Name, runID, cancel)
+	f.registerActive(activeKey, flightOwnerOf(p), runID, cancel)
 
 	type start struct {
 		schema *arrow.Schema
@@ -829,7 +850,7 @@ func (f *flightServer) GetFlightInfoStatement(ctx context.Context, cmd flightsql
 	if err != nil {
 		return nil, err
 	}
-	tkt, err := flightsql.CreateStatementQueryTicket(st.handle())
+	tkt, err := flightsql.CreateStatementQueryTicket(f.handle(ctx, statementHandle, st))
 	if err != nil {
 		return nil, err
 	}
@@ -843,11 +864,11 @@ func (f *flightServer) GetFlightInfoStatement(ctx context.Context, cmd flightsql
 
 func (f *flightServer) DoGetStatement(ctx context.Context, tkt flightsql.StatementQueryTicket) (*arrow.Schema, <-chan flight.StreamChunk, error) {
 	handle := tkt.GetStatementHandle()
-	st, err := decodeStatement(handle)
+	st, err := f.decodeStatement(ctx, statementHandle, handle)
 	if err != nil {
 		return nil, nil, err
 	}
-	return f.query(ctx, activeKeyFor(handle, st), st)
+	return f.query(ctx, activeKeyFor(statementHandle, handle), st)
 }
 
 func (f *flightServer) DoPutCommandStatementUpdate(ctx context.Context, cmd flightsql.StatementUpdate) (int64, error) {
@@ -879,7 +900,7 @@ func (f *flightServer) CreatePreparedStatement(ctx context.Context, req flightsq
 	for i, t := range d.Params {
 		params[i] = arrow.Field{Name: "$" + strconv.Itoa(i+1), Type: arrowType(t), Nullable: true}
 	}
-	res.Handle, res.ParameterSchema = st.handle(), arrow.NewSchema(params, nil)
+	res.Handle, res.ParameterSchema = f.handle(ctx, preparedHandle, st), arrow.NewSchema(params, nil)
 	rows := engine.ReturnsRows(st.SQL)
 	if rows {
 		cols := make([]arrow.Field, len(d.Columns))
@@ -922,12 +943,13 @@ func (f *flightServer) describe(ctx context.Context, st flightStatement) (engine
 	return d, nil
 }
 
-func (f *flightServer) ClosePreparedStatement(context.Context, flightsql.ActionClosePreparedStatementRequest) error {
-	return nil // handles hold no server state
+func (f *flightServer) ClosePreparedStatement(ctx context.Context, cmd flightsql.ActionClosePreparedStatementRequest) error {
+	_, err := f.decodeStatement(ctx, preparedHandle, cmd.GetPreparedStatementHandle())
+	return err // handles hold no server state
 }
 
-func (f *flightServer) GetFlightInfoPreparedStatement(_ context.Context, cmd flightsql.PreparedStatementQuery, desc *flight.FlightDescriptor) (*flight.FlightInfo, error) {
-	if _, err := decodeStatement(cmd.GetPreparedStatementHandle()); err != nil {
+func (f *flightServer) GetFlightInfoPreparedStatement(ctx context.Context, cmd flightsql.PreparedStatementQuery, desc *flight.FlightDescriptor) (*flight.FlightInfo, error) {
+	if _, err := f.decodeStatement(ctx, preparedHandle, cmd.GetPreparedStatementHandle()); err != nil {
 		return nil, err
 	}
 	return info(desc, nil), nil
@@ -935,17 +957,17 @@ func (f *flightServer) GetFlightInfoPreparedStatement(_ context.Context, cmd fli
 
 func (f *flightServer) DoGetPreparedStatement(ctx context.Context, cmd flightsql.PreparedStatementQuery) (*arrow.Schema, <-chan flight.StreamChunk, error) {
 	handle := cmd.GetPreparedStatementHandle()
-	st, err := decodeStatement(handle)
+	st, err := f.decodeStatement(ctx, preparedHandle, handle)
 	if err != nil {
 		return nil, nil, err
 	}
-	return f.query(ctx, activeKeyFor(handle, st), st)
+	return f.query(ctx, activeKeyFor(preparedHandle, handle), st)
 }
 
 // DoPutPreparedStatementQuery binds parameters by returning a new handle
 // that carries them.
-func (f *flightServer) DoPutPreparedStatementQuery(_ context.Context, cmd flightsql.PreparedStatementQuery, rdr flight.MessageReader, _ flight.MetadataWriter) ([]byte, error) {
-	st, err := decodeStatement(cmd.GetPreparedStatementHandle())
+func (f *flightServer) DoPutPreparedStatementQuery(ctx context.Context, cmd flightsql.PreparedStatementQuery, rdr flight.MessageReader, _ flight.MetadataWriter) ([]byte, error) {
+	st, err := f.decodeStatement(ctx, preparedHandle, cmd.GetPreparedStatementHandle())
 	if err != nil {
 		return nil, err
 	}
@@ -956,13 +978,13 @@ func (f *flightServer) DoPutPreparedStatementQuery(_ context.Context, cmd flight
 	if len(sets) == 1 {
 		st.Params = sets[0]
 	}
-	return st.handle(), nil
+	return f.handle(ctx, preparedHandle, st), nil
 }
 
 // DoPutPreparedStatementUpdate runs the statement once per parameter set
 // sent (or once with the parameters already bound) and adds up the counts.
 func (f *flightServer) DoPutPreparedStatementUpdate(ctx context.Context, cmd flightsql.PreparedStatementUpdate, rdr flight.MessageReader) (int64, error) {
-	st, err := decodeStatement(cmd.GetPreparedStatementHandle())
+	st, err := f.decodeStatement(ctx, preparedHandle, cmd.GetPreparedStatementHandle())
 	if err != nil {
 		return 0, err
 	}

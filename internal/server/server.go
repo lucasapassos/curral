@@ -684,6 +684,9 @@ func (s *Server) httpCaller(r *http.Request) caller {
 }
 
 func (s *Server) newEvent(r *http.Request, kind string, p *auth.Principal) *audit.Event {
+	if e := workerOf(r.Context()); e != nil {
+		return e.event
+	}
 	return s.event(s.httpCaller(r), kind, p)
 }
 
@@ -811,23 +814,27 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request, p *auth.Principal
 		})
 		if s.Audit != nil {
 			ev.Decision, ev.DecidedBy, ev.Status, ev.Error = "error", "request", status, msg
-			s.Audit.Record(ev)
+			s.recordRequest(r.Context(), ev)
 		}
 	}
 
 	var req queryRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, s.MaxBody))
-	dec.UseNumber()
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		reject(http.StatusBadRequest, "invalid request body: "+err.Error())
-		return
+	if e := workerOf(r.Context()); e != nil {
+		req = e.query
+	} else {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, s.MaxBody))
+		dec.UseNumber()
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			reject(http.StatusBadRequest, "invalid request body: "+err.Error())
+			return
+		}
+		r, p = s.refreshHTTPPrincipal(w, r, p, surfaceRead)
+		if p == nil {
+			return
+		}
+		ev = s.newEvent(r, "query", p)
 	}
-	r, p = s.refreshHTTPPrincipal(w, r, p, surfaceRead)
-	if p == nil {
-		return
-	}
-	ev = s.newEvent(r, "query", p)
 	s.setSQL(ev, req.SQL)
 	ev.ParamsCount = len(req.Params)
 	ev.Database = req.Database
@@ -863,7 +870,7 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request, p *auth.Principal
 		h := w.Header()
 		h.Set("Content-Type", format.ContentType())
 		h.Set("X-Curral-Statement-Type", insp.StatementType)
-		h.Set("Trailer", "X-Curral-Error, X-Curral-Row-Count")
+		h.Add("Trailer", "X-Curral-Error, X-Curral-Row-Count")
 		if maxRows > 0 {
 			// Clients that cannot read trailers can still tell that a
 			// result with exactly this many rows may have been cut.
@@ -932,7 +939,7 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request, p *auth.Principal
 		dryRun: req.DryRun, format: string(format), sink: sink,
 	})
 	if req.DryRun {
-		s.finishDryRun(w, ev, run)
+		s.finishDryRun(r.Context(), w, ev, run)
 		return
 	}
 	if run.err != nil && !started {
@@ -1082,7 +1089,7 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		if s.Audit != nil && !q.dryRun {
 			ev.Status, ev.Decision, ev.DecidedBy, ev.Error = run.status, "error", "concurrency", oneLine(err.Error())
 			ev.TimingMS = map[string]float64{"total": ms(total)}
-			s.Audit.Record(ev)
+			s.recordRequest(ctx, ev)
 		}
 		return run
 	}
@@ -1092,7 +1099,8 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 	// agent fanning out across subjects cannot saturate global slots or EXPLAIN
 	// workers. If the policy later sets a different limit or concurrency_group,
 	// authorize reconciles heldGroup while heldActorGroup stays as the outer cap.
-	if !q.quotaHeld {
+	pooled := workerOf(ctx).pooled()
+	if !q.quotaHeld && !pooled {
 		if p.Actor != "" {
 			if actorLimit := minLimit(s.MaxConcurrencyPerActor, p.ActorMaxConcurrency); actorLimit > 0 {
 				actorGroup := "actor:" + p.Actor
@@ -1109,7 +1117,15 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 			s.Log.Error("query admission limits failed", "request_id", ev.RequestID, "err", err)
 			if s.Audit != nil && !q.dryRun {
 				ev.Status, ev.Decision, ev.DecidedBy, ev.Error = run.status, "error", "policy", oneLine(err.Error())
-				s.Audit.Record(ev)
+				s.recordRequest(ctx, ev)
+			}
+			return run
+		}
+		if workerOf(ctx).unsupported(limits) {
+			run.err, run.status = errWorkerQuota, http.StatusServiceUnavailable
+			if !q.dryRun {
+				ev.Status, ev.Decision, ev.DecidedBy, ev.Error = run.status, "error", "concurrency", run.err.Error()
+				s.recordRequest(ctx, ev)
 			}
 			return run
 		}
@@ -1129,6 +1145,9 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 	var enforcement map[string]engine.Protection
 	authorize := func(ctx context.Context, i engine.Inspection) error {
 		run.insp = i
+		if e := workerOf(ctx); e != nil && !e.worker.readable(i) {
+			return engine.ErrForbidden
+		}
 		run.policyCalled = true
 		input := map[string]any{
 			"user":           p.Name,
@@ -1153,6 +1172,10 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 			// Limits are part of the decision: if they cannot be
 			// computed, the request is not allowed.
 			run.limits, err = pol.Limits(ctx, input)
+			if err == nil && workerOf(ctx).unsupported(run.limits) {
+				run.policyCalled = false
+				return errWorkerQuota
+			}
 			execTimeout = run.limits.Timeout
 			if err == nil {
 				// Row filters and masks, like limits, are part of the
@@ -1171,9 +1194,22 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		if !ok {
 			return engine.ErrForbidden
 		}
+		if e := workerOf(ctx); e != nil && e.fragment != nil {
+			if !s.authorizePartition(ctx, e, p, input, i, run.limits, enforcement) {
+				return engine.ErrForbidden
+			}
+		}
 		run.allowed = true
 		// Reconcile with the limits of the resolved statement.
-		if max := s.concurrencyLimit(p, run.limits); !q.quotaHeld && max > 0 {
+		if pooled {
+			if err := workerOf(ctx).approve(ctx, run.limits); err != nil {
+				throttled = errors.Is(err, errConcurrency)
+				// A dry run must surface a failed handshake as an error,
+				// even though the statement passed its access policy.
+				run.policyCalled = false
+				return err
+			}
+		} else if max := s.concurrencyLimit(p, run.limits); !q.quotaHeld && max > 0 {
 			group, label := userGroup(p), userLabel
 			if run.limits.ConcurrencyGroup != "" {
 				group, label = policyGroup(run.limits.ConcurrencyGroup), run.limits.ConcurrencyGroup
@@ -1207,7 +1243,7 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		}
 		// Fail closed: nothing executes without room to record it.
 		if s.Audit != nil {
-			if reservation, auditE = s.Audit.Reserve(time.Second); auditE != nil {
+			if reservation, auditE = s.requestReservation(ctx, ev, false); auditE != nil {
 				s.Log.Error("query refused: audit unavailable", "request_id", ev.RequestID, "err", auditE)
 				return errAudit
 			}
@@ -1250,6 +1286,7 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 			}
 		}
 		return s.Engine.Query(ctx, engine.Request{
+			ReadOnly:  workerOf(ctx) != nil,
 			EmitArrow: emitArrow, Describe: q.describe,
 			SQL: q.sql, Params: q.params, Database: q.database, Timing: &timing, ExecTimeout: &execTimeout,
 			Protect: &enforcement, User: p.Name, Issuer: p.Issuer, Roles: sqlRoles, Identity: userGroup(p), IdentityJSON: identityJSON(p.Identity),
@@ -1295,8 +1332,10 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 	s.Log.Info(ev.Event, attrs...)
 
 	decision, decidedBy := decisionOf(err, run.allowed, run.policyCalled, run.policyE, auditE)
-	if throttled {
+	if throttled || errors.Is(err, errQuotaUnavailable) {
 		decision, decidedBy = "error", "concurrency"
+	}
+	if throttled {
 		s.Metrics.Throttled()
 	}
 	if protectionDenied {
@@ -1357,7 +1396,7 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 	if reservation != nil {
 		reservation.Write(ev)
 	} else {
-		s.Audit.Record(ev)
+		s.recordRequest(ctx, ev)
 	}
 	return run
 }
@@ -1380,15 +1419,14 @@ func eachRecord(rr array.RecordReader, maxRows int64, fn func(arrow.RecordBatch)
 		rec := rr.RecordBatch()
 		rows := rec.NumRows()
 		if maxRows > 0 && n+rows > maxRows {
-			cut := rec.NewSlice(0, maxRows-n)
-			err := fn(cut)
-			cut.Release()
-			if err != nil {
-				return n, err
+			if remaining := maxRows - n; remaining > 0 {
+				if err := emitArrowBatch(rec, remaining, fn); err != nil {
+					return n, err
+				}
 			}
 			return maxRows, engine.ErrMaxRows
 		}
-		if err := fn(rec); err != nil {
+		if err := emitArrowBatch(rec, rows, fn); err != nil {
 			return n, err
 		}
 		n += rows
@@ -1408,7 +1446,7 @@ func (s *Server) DryRunForPrincipal(ctx context.Context, p *auth.Principal, sql,
 		sink: resultSink{started: func() bool { return false }},
 	})
 	rec := &bufferResponseWriter{header: http.Header{}}
-	s.finishDryRun(rec, ev, run)
+	s.finishDryRun(ctx, rec, ev, run)
 	if rec.code == 0 {
 		rec.code = http.StatusOK
 	}
@@ -1430,7 +1468,7 @@ func (b *bufferResponseWriter) Write(p []byte) (int, error) {
 
 // finishDryRun answers a dry run with the inspection and the decision. SQL
 // errors and policy failures are reported as for a real query.
-func (s *Server) finishDryRun(w http.ResponseWriter, ev *audit.Event, run queryRun) {
+func (s *Server) finishDryRun(ctx context.Context, w http.ResponseWriter, ev *audit.Event, run queryRun) {
 	insp, err := run.dryInsp, run.err
 	resp := dryRunResponse{
 		DryRun: true, PolicySHA256: ev.PolicySHA256,
@@ -1505,7 +1543,7 @@ func (s *Server) finishDryRun(w http.ResponseWriter, ev *audit.Event, run queryR
 		} else {
 			ev.Decision, ev.DecidedBy = "error", "engine"
 			switch {
-			case errors.Is(err, errConcurrency):
+			case errors.Is(err, errConcurrency), errors.Is(err, errQuotaUnavailable):
 				ev.DecidedBy = "concurrency"
 			case run.policyE != nil:
 				ev.DecidedBy = "policy"
@@ -1517,7 +1555,7 @@ func (s *Server) finishDryRun(w http.ResponseWriter, ev *audit.Event, run queryR
 				ev.Error = oneLine(err.Error())
 			}
 		}
-		s.Audit.Record(ev)
+		s.recordRequest(ctx, ev)
 	}
 }
 
@@ -1612,7 +1650,7 @@ func statusOf(err, policyErr error) int {
 		return http.StatusForbidden
 	case errors.Is(err, errConcurrency):
 		return http.StatusTooManyRequests
-	case errors.Is(err, engine.ErrBusy), errors.Is(err, errAudit):
+	case errors.Is(err, engine.ErrBusy), errors.Is(err, errAudit), errors.Is(err, errWorkerQuota), errors.Is(err, errQuotaUnavailable):
 		return http.StatusServiceUnavailable
 	case errors.Is(err, context.DeadlineExceeded):
 		return http.StatusGatewayTimeout
@@ -1688,7 +1726,7 @@ func (s *Server) listDatabases(ctx context.Context, p *auth.Principal, ev *audit
 	fail := func(status int, msg, decidedBy string) ([]engine.DatabaseInfo, int, string) {
 		if s.Audit != nil && ev != nil {
 			ev.Decision, ev.DecidedBy, ev.Status, ev.Error = "error", decidedBy, status, msg
-			s.Audit.Record(ev)
+			s.recordRequest(ctx, ev)
 		}
 		return nil, status, msg
 	}
@@ -1707,11 +1745,11 @@ func (s *Server) listDatabases(ctx context.Context, p *auth.Principal, ev *audit
 		s.Log.Info("databases", "user", p.Name, "status", status, "err", err)
 		if ev != nil && s.Audit != nil {
 			ev.Decision, ev.DecidedBy, ev.Status, ev.Error = "error", decidedBy, status, oneLine(err.Error())
-			s.Audit.Record(ev)
+			s.recordRequest(ctx, ev)
 		}
 		return nil, status, msg
 	}
-	reservation, err := s.reserveListing(ev)
+	reservation, err := s.requestReservation(ctx, ev, true)
 	if err != nil {
 		return fail(http.StatusServiceUnavailable, errAudit.Error(), "audit")
 	}
@@ -1807,6 +1845,10 @@ func schemaPolicyInput(p *auth.Principal, t engine.TableSchema, i engine.Inspect
 // metadata listings (/v1/schema, /v1/databases, docs_scope). Fails closed if
 // policy limits evaluation errors.
 func (s *Server) acquireListingSlot(ctx context.Context, pol *policy.Policy, p *auth.Principal) (func(), int, string, string) {
+	if workerOf(ctx).pooled() {
+		// The gateway already holds the listing's admission quotas.
+		return func() {}, http.StatusOK, "", ""
+	}
 	var actorGroup string
 	if p.Actor != "" {
 		if actorLimit := minLimit(s.MaxConcurrencyPerActor, p.ActorMaxConcurrency); actorLimit > 0 {
@@ -1835,6 +1877,9 @@ func (s *Server) acquireListingSlot(ctx context.Context, pol *policy.Policy, p *
 	if err != nil {
 		s.Log.Error("listing policy limits failed", "user", p.Name, "issuer", p.Issuer, "err", err)
 		return nil, http.StatusInternalServerError, "policy evaluation failed", "policy"
+	}
+	if workerOf(ctx).unsupported(lim) {
+		return nil, http.StatusServiceUnavailable, errWorkerQuota.Error(), "concurrency"
 	}
 	max := s.concurrencyLimit(p, lim)
 	group, label := userGroup(p), "user:"+p.Name
@@ -1954,7 +1999,7 @@ func (s *Server) listSchema(ctx context.Context, p *auth.Principal, ev *audit.Ev
 	fail := func(status int, msg, decidedBy string) ([]engine.TableSchema, int, string) {
 		if s.Audit != nil {
 			ev.Decision, ev.DecidedBy, ev.Status, ev.Error = "error", decidedBy, status, msg
-			s.Audit.Record(ev)
+			s.recordRequest(ctx, ev)
 		}
 		return nil, status, msg
 	}
@@ -1994,12 +2039,12 @@ func (s *Server) listSchema(ctx context.Context, p *auth.Principal, ev *audit.Ev
 		if s.Audit != nil {
 			ev.Decision, ev.DecidedBy = decisionOf(err, false, false, policyE, nil)
 			ev.Status, ev.Error = status, oneLine(err.Error())
-			s.Audit.Record(ev)
+			s.recordRequest(ctx, ev)
 		}
 		return nil, status, msg
 	}
 
-	reservation, err := s.reserveListing(ev)
+	reservation, err := s.requestReservation(ctx, ev, true)
 	if err != nil {
 		return fail(http.StatusServiceUnavailable, errAudit.Error(), "audit")
 	}

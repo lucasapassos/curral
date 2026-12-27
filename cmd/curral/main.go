@@ -45,8 +45,17 @@ import (
 const usage = `curral - REST proxy for DuckDB with auth and Rego policies
 
 Usage:
+  curral init           [--profile standalone|gateway|worker|kubernetes] [--dir PATH]
+  curral config show    [--config PATH] [flags]   print effective settings with secrets hidden
+  curral config schema                          print the curral.yaml JSON Schema
+  curral doctor         [--config PATH] [flags]   check local deployment prerequisites
   curral serve          [flags]   start the HTTP server
-  curral check          [flags]   validate catalog, users and policy, then exit
+  curral gateway        [flags]   route read-only HTTP requests to a worker pool
+  curral cluster        <command> [flags]   administer a Kubernetes gateway shard
+  curral worker         [flags]   serve read-only DuckDB snapshots over private mTLS
+  curral quota-coordinator [flags] coordinate dedicated pools across HTTP gateways
+  curral snapshot-manifest [flags] sign or verify a local snapshot manifest
+  curral check          [flags]   validate the configured service without listening
   curral hash-password            read a password and print its bcrypt hash
   curral query          [flags] [SQL]  run a statement on a curral server (client)
   curral schema         [flags] [filters...]  list tables and columns you may query
@@ -59,11 +68,11 @@ Usage:
   curral healthcheck    [URL]     GET URL (default http://127.0.0.1:8080/healthz), exit 0 if 200
   curral version                  print version information
 
-Every flag can also be set with an environment variable CURRAL_<FLAG>,
+Except for cluster, flags can also be set with an environment variable CURRAL_<FLAG>,
 e.g. --max-concurrency -> CURRAL_MAX_CONCURRENCY. Repeatable flags take a
 comma-separated list from the environment.
 
-Run 'curral serve -h' for the flag list.
+Run 'curral serve -h', 'curral gateway -h' or 'curral worker -h' for flags.
 `
 
 func main() {
@@ -73,10 +82,22 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "init":
+		err = runInit(os.Args[2:])
+	case "config":
+		err = runConfigCommand(os.Args[2:], os.Stdout)
+	case "doctor", "check":
+		err = runDiagnostics(os.Args[1], os.Args[2:])
 	case "serve":
 		err = runServe(os.Args[2:], false)
-	case "check":
-		err = runServe(os.Args[2:], true)
+	case "gateway", "worker":
+		err = runCluster(os.Args[1], os.Args[2:])
+	case "cluster":
+		err = runClusterAdmin(os.Args[2:], os.Stdout)
+	case "quota-coordinator":
+		err = runQuotaCoordinator(os.Args[2:])
+	case "snapshot-manifest":
+		err = runSnapshotManifest(os.Args[2:])
 	case "hash-password":
 		err = runHash()
 	case "gen-api-key":
@@ -102,7 +123,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
 		os.Exit(2)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "curral:", err)
 		os.Exit(1)
 	}
@@ -199,6 +220,14 @@ type serveFlags struct {
 func parseFlags(args []string) (*serveFlags, error) {
 	f := &serveFlags{}
 	fs := flag.NewFlagSet("curral serve", flag.ContinueOnError)
+	registerServeFlags(fs, f)
+	if err := parseSettings(fs, "serve", args); err != nil {
+		return nil, err
+	}
+	return validateServeFlags(fs, f)
+}
+
+func registerServeFlags(fs *flag.FlagSet, f *serveFlags) {
 	fs.StringVar(&f.listen, "listen", "127.0.0.1:8080", "HTTP listen address")
 	fs.DurationVar(&f.httpIdleTimeout, "http-idle-timeout", 2*time.Minute, "public HTTP keep-alive idle timeout")
 	fs.DurationVar(&f.httpProgressTimeout, "http-progress-timeout", server.DefaultHTTPProgressTimeout, "public HTTP timeout for a blocked body read, write or flush")
@@ -284,13 +313,9 @@ func parseFlags(args []string) (*serveFlags, error) {
 	fs.StringVar(&f.logLevel, "log-level", "info", "debug, info, warn or error")
 	fs.StringVar(&f.logFormat, "log-format", "text", "text or json")
 	fs.StringVar(&f.agent, "agent", "", "agent file: a built-in chat agent (Slack, Telegram) answering people with their own identity, through Pi processes on a loopback listener; empty disables. Reloaded on SIGHUP"+agentFlagNote)
+}
 
-	if err := fs.Parse(args); err != nil {
-		return nil, err
-	}
-	if err := applyEnv(fs); err != nil {
-		return nil, err
-	}
+func validateServeFlags(fs *flag.FlagSet, f *serveFlags) (*serveFlags, error) {
 	_, f.listenExplicit = os.LookupEnv("CURRAL_LISTEN")
 	fs.Visit(func(fl *flag.Flag) {
 		if fl.Name == "listen" {

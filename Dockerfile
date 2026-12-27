@@ -8,7 +8,7 @@ ARG DISTROLESS=debian13
 # version and its whole dependency tree are locked in agent/pi/.
 ARG NODE_VERSION=24.24.0
 
-FROM golang:${GO_VERSION}-${DEBIAN} AS build
+FROM golang:${GO_VERSION}-${DEBIAN} AS build-core
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
@@ -20,6 +20,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
       -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
       -o /out/curral ./cmd/curral
 
+FROM build-core AS build
 # Extensions are installed at build time with the binary's own DuckDB, so the
 # container boots offline and always gets the same extension builds.
 ARG EXTENSIONS="httpfs avro iceberg"
@@ -91,6 +92,13 @@ EXPOSE 8080 9090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s CMD ["/usr/local/bin/curral", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/curral"]
 CMD ["serve"]
+
+# Gateway, worker and quota coordinator. Keep standalone-only settings
+# out of this image because cluster commands reject unsupported variables.
+FROM gcr.io/distroless/cc-${DISTROLESS}:nonroot AS cluster
+COPY --from=build-core /out/curral /usr/local/bin/curral
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/curral"]
 
 # Default image (`docker build .` builds this last stage).
 FROM gcr.io/distroless/cc-${DISTROLESS}:nonroot

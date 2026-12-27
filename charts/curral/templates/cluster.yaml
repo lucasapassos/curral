@@ -1,0 +1,377 @@
+{{- $v := .Values -}}
+{{- $ns := .Release.Namespace -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $ns) }}
+  {{- fail "invalid namespace" }}
+{{- end }}
+{{- if and $v.predictive $v.hold }}
+  {{- fail "hold and predictive are mutually exclusive" }}
+{{- end }}
+{{- $workersByClass := include "curral.workers" . | fromJson }}
+{{- $queue := $v.gateway.queue }}
+{{- $disabled := eq (int $queue.perClass) 0 }}
+{{- if or (gt (int $queue.perIdentity) (int $queue.perClass))
+          (ne $disabled (eq (int $queue.perIdentity) 0))
+          (ne $disabled (eq $queue.timeout "0s")) }}
+  {{- fail "gateway.queue requires 0 < perIdentity <= perClass and positive timeout, or 0, 0 and 0s" }}
+{{- end }}
+{{- $q := $v.quota }}
+{{- if and $v.gateway.journal (or $v.fixture $q.only (not $q.epoch)) }}
+  {{- fail "gateway.journal requires a shared quota epoch and persistent audit storage" }}
+{{- end }}
+{{- if and $v.workerFence $v.fixture }}
+  {{- fail "workerFence requires persistent audit storage" }}
+{{- end }}
+{{- if eq $q.backend "etcd" }}
+  {{- if not (and $q.etcdEndpoints $q.etcdKey $q.etcdSecret) }}
+    {{- fail "etcd requires quota.etcdEndpoints, quota.etcdKey and quota.etcdSecret" }}
+  {{- end }}
+  {{- $origins := splitList "," $q.etcdEndpoints }}
+  {{- if gt (len $origins) 8 }}
+    {{- fail "quota.etcdEndpoints accepts at most eight origins" }}
+  {{- end }}
+  {{- range $origin := $origins }}
+    {{- if gt (atoi (trimPrefix ":" (regexFind ":[0-9]+$" $origin))) 65535 }}
+      {{- fail "invalid etcd port" }}
+    {{- end }}
+  {{- end }}
+  {{- if and (not $q.only) (not $q.epoch) }}
+    {{- fail "combined etcd deployment requires preinitialized quota.epoch" }}
+  {{- end }}
+{{- else if or (ne (int $q.replicas) 1) $q.etcdEndpoints $q.etcdKey $q.etcdSecret $q.etcdAuthToken }}
+  {{- fail "multiple coordinators and etcd settings require quota.backend=etcd" }}
+{{- end }}
+{{- if and $v.gateway.peerOverflow (or $q.only (ne (int $v.gateway.replicas) 2) (not $q.epoch)) }}
+  {{- fail "peerOverflow requires two gateways and a shared quota epoch" }}
+{{- end }}
+{{- if and $v.gateway.isolateShards (or $q.only (ne (int $v.gateway.replicas) 2)) }}
+  {{- fail "gateway.isolateShards requires two gateways" }}
+{{- end }}
+{{- if not $v.quota.only }}
+{{- if and (eq (int $v.gateway.replicas) 2) (not $v.quota.epoch) }}
+  {{- fail "two gateways require quota.epoch from the running coordinator" }}
+{{- end }}
+
+{{/* All participants need the same ordered resource map for the quota revision. */}}
+{{- $shards := list }}
+{{- $resources := list }}
+{{- range $i := until (int $v.gateway.replicas) }}
+  {{- $pools := list }}
+  {{- range $class := list "interactive" "batch" }}
+    {{- $pool := index $workersByClass $class }}
+    {{- $engine := printf "%d:%d:%d" (int $pool.engine.threads) (int $pool.engine.memoryMiB) (int $pool.engine.tempMiB) }}
+    {{- $workers := list }}
+    {{- range $ordinal := until (int $pool.max) }}
+      {{- $id := printf "curral-%d-%s-%d" $i $class $ordinal }}
+      {{- $workers = append $workers (quote $id) }}
+      {{- $resources = concat $resources (list "--pool-worker" (printf "%s=%s" $class $id) "--worker-resources" (printf "%s=%s" $id $engine)) }}
+    {{- end }}
+    {{/* Keep the renderer's JSON order, including interactive before batch. */}}
+    {{- $pools = append $pools (printf `"%s": {"workers": [%s], "max": %d, "min": 1, "warm": %d, "slots": %d}` $class (join ", " $workers) (int $pool.max) (sub $pool.min 1) (int $pool.concurrency)) }}
+  {{- end }}
+  {{- $shards = append $shards (printf "{%s}" (join ", " $pools)) }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: curral
+  namespace: {{ $ns | quote }}
+spec:
+  selector: {curral-role: gateway}
+  ports:
+    - {port: 8443, targetPort: 8443}
+{{- range $i, $pools := $shards }}
+{{- $prefix := printf "curral-%d" $i }}
+{{- $account := printf "%s-gateway" $prefix }}
+{{- $operator := dict "values" $v "namespace" $ns "pools" $pools }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $account }}
+  namespace: {{ $ns | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $account }}
+  namespace: {{ $ns | quote }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["statefulsets/scale"]
+    verbs: ["get", "update"]
+    resourceNames: [{{ $prefix }}-interactive, {{ $prefix }}-batch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $account }}
+  namespace: {{ $ns | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $account }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $account }}
+    namespace: {{ $ns | quote }}
+{{- range $class := list "interactive" "batch" "gateway" }}
+{{- $name := printf "%s-%s" $prefix $class }}
+{{- $gateway := eq $class "gateway" }}
+{{- $settings := ternary $v.gateway (index $workersByClass $class) $gateway }}
+{{- $port := ternary 8443 9443 $gateway }}
+{{- $labels := dict "app" $name }}
+{{- $separate := dict "app" $name }}
+{{- if $gateway }}
+  {{- $separate = dict "curral-role" "gateway" }}
+  {{- $_ := set $labels "curral-role" "gateway" }}
+{{- end }}
+{{- $podLabels := deepCopy $labels }}
+{{- if $v.gateway.isolateShards }}
+  {{- $_ := set $podLabels "curral-shard" (toString $i) }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns | quote }}
+spec:
+  selector: {app: {{ $name }}}
+  ports:
+    {{- if and $gateway $v.gateway.peerOverflow }}
+    - {name: https, port: 8443, targetPort: 8443}
+    - {name: peer, port: 9543, targetPort: 9543}
+    {{- else }}
+    - {port: {{ $port }}, targetPort: {{ $port }}}
+    {{- end }}
+  clusterIP: None
+  publishNotReadyAddresses: true
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns | quote }}
+spec:
+  {{/* Omit replicas. Only the operator writes worker scale. */}}
+  serviceName: {{ $name }}
+  selector:
+    matchLabels: {{ $labels | mustToJson }}
+  updateStrategy: {type: OnDelete}
+  {{- if not $v.fixture }}
+  volumeClaimTemplates:
+    - metadata: {name: audit}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: {{ $v.audit.size | quote }}}
+  {{- end }}
+  template:
+    metadata:
+      labels: {{ $podLabels | mustToJson }}
+    spec:
+      {{- include "curral.pod" $ | nindent 6 }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: {{ $separate | mustToJson }}
+            {{- if $v.gateway.isolateShards }}
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: {curral-shard: {{ sub 1 $i | quote }}}
+            {{- end }}
+      {{- if $gateway }}
+      serviceAccountName: {{ $account }}
+      initContainers:
+        - name: initialize
+          args: ["--init"]
+          {{- include "curral.operator" $operator | nindent 10 }}
+      {{- end }}
+      containers:
+        - name: {{ ternary "gateway" "worker" $gateway }}
+          {{- include "curral.container" (dict "image" $v.image "resources" $settings.resources) | nindent 10 }}
+          args:
+            - {{ ternary "gateway" "worker" $gateway }}
+            {{- if $v.config.serviceFiles }}
+            - --config
+            - {{ ternary "/config/gateway.yaml" "/config/worker.yaml" $gateway }}
+            {{- end }}
+            - --catalog
+            - /config/catalog.yaml
+            - --users
+            - /config/users.yaml
+            - --policy
+            - /config/policy.rego
+            - --policy
+            - /config/pools.rego
+            {{- range $file := $v.config.policyData }}
+            - --policy
+            - {{ printf "/config/%s" $file | quote }}
+            {{- end }}
+            - --policy-pool-query
+            - data.curral.pool
+            - --policy-limits-query
+            - data.curral.limits
+            - --cluster-ca
+            - /config/ca.pem
+            - --audit-log
+            - /audit/events.jsonl
+            - --audit-sql
+            - hash
+            - --query-timeout
+            - {{ $v.queryTimeout | quote }}
+            - --max-concurrency-per-user
+            - {{ $v.userLimit | quote }}
+            - --max-concurrency-per-actor
+            - {{ $v.userLimit | quote }}
+            {{- if $v.quota.epoch }}
+            - --quota-coordinator
+            - https://curral-quota.{{ $ns }}.svc.{{ $v.domain }}:9537
+            - --quota-epoch
+            - {{ $v.quota.epoch | quote }}
+            {{- end }}
+            {{- range $arg := $resources }}
+            - {{ $arg | quote }}
+            {{- end }}
+            {{- if $gateway }}
+            - --listen
+            - ":8443"
+            - --metrics-listen
+            - 127.0.0.1:9090
+            - --tls-cert
+            - /tls/public.pem
+            - --tls-key
+            - /tls/public.key
+            - --cluster-cert
+            - /tls/gateway.pem
+            - --cluster-key
+            - /tls/gateway.key
+            {{- if $v.gateway.journal }}
+            - --gateway-journal
+            - /audit/gateway-journal
+            {{- end }}
+            {{- if $v.gateway.peerOverflow }}
+            - --peer-gateway
+            - https://curral-{{ sub 1 $i }}-gateway.{{ $ns }}.svc.{{ $v.domain }}:9543
+            - --peer-listen
+            - ":9543"
+            - --peer-cert
+            - /tls/peer.pem
+            - --peer-key
+            - /tls/peer.key
+            - --peer-client-name
+            - curral-gateway
+            {{- end }}
+            - --worker-file
+            - /inventory/workers.json
+            - --queue-per-class
+            - {{ $queue.perClass | quote }}
+            - --queue-per-identity
+            - {{ $queue.perIdentity | quote }}
+            - --queue-timeout
+            - {{ $queue.timeout | quote }}
+            {{- else }}
+            {{- if $v.workerFence }}
+            - --worker-fence-file
+            - /audit/worker.fence
+            {{- end }}
+            - --worker-id
+            - $(POD_NAME)
+            - --gateway-name
+            - curral-gateway
+            - --cluster-cert
+            - /worker.pem
+            - --cluster-key
+            - /worker.key
+            - --worker-telemetry
+            - --listen
+            - ":9443"
+            - --max-concurrency
+            - {{ $settings.concurrency | quote }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            {{- end }}
+          readinessProbe:
+            periodSeconds: 2
+            {{- if $gateway }}
+            httpGet: {scheme: HTTPS, port: 8443, path: /readyz}
+            timeoutSeconds: 2
+            {{- else }}
+            tcpSocket: {port: 9443}
+            {{- end }}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: snapshot, mountPath: /data, readOnly: true}
+            - {name: tmp, mountPath: /tmp, readOnly: false}
+            - {name: audit, mountPath: /audit, readOnly: false}
+            {{- if $gateway }}
+            - {name: tls, mountPath: /tls, readOnly: true}
+            - {name: inventory, mountPath: /inventory, readOnly: true}
+        - name: operator
+          args: []
+          {{- include "curral.operator" $operator | nindent 10 }}
+          readinessProbe:
+            exec:
+              command: [python3, -EB, /app/controller.py, --check]
+            periodSeconds: 5
+            failureThreshold: 1
+            timeoutSeconds: 4
+            {{- else }}
+            - {name: tls, mountPath: /worker.pem, readOnly: true, subPathExpr: "$(POD_NAME).pem"}
+            - {name: tls, mountPath: /worker.key, readOnly: true, subPathExpr: "$(POD_NAME).key"}
+            {{- end }}
+      volumes:
+        - name: config
+          secret: {secretName: {{ $v.config.existingSecret | quote }}, defaultMode: 288}
+        - name: snapshot
+          {{- if $v.fixture }}
+          configMap: {name: curral-snapshot}
+          {{- else }}
+          persistentVolumeClaim: {claimName: {{ $v.snapshot.claimName | quote }}, readOnly: true}
+          {{- end }}
+        - name: tmp
+          emptyDir: {sizeLimit: {{ $settings.tmpSize | quote }}}
+        {{- if $v.fixture }}
+        - name: audit
+          emptyDir: {}
+        {{- end }}
+        - name: tls
+          {{- if $v.certManager.enabled }}
+          projected:
+            defaultMode: 288
+            sources:
+              {{- if $gateway }}
+              {{- if $v.gateway.peerOverflow }}
+              {{- include "curral.pair" (list (printf "%s-peer" $name) "peer") | nindent 14 }}
+              {{- end }}
+              {{- include "curral.pair" (list (printf "%s-public" $name) "public") | nindent 14 }}
+              {{- include "curral.pair" (list (printf "%s-client" $name) "gateway") | nindent 14 }}
+              {{- else }}
+              {{- range $ordinal := until (int (index $workersByClass $class).max) }}
+              {{- $pod := printf "%s-%d" $name $ordinal }}
+              {{- include "curral.pair" (list $pod $pod) | nindent 14 }}
+              {{- end }}
+              {{- end }}
+          {{- else }}
+          secret: {secretName: {{ $name }}, defaultMode: 288}
+          {{- end }}
+        {{- if $gateway }}
+        - name: inventory
+          emptyDir: {}
+        - name: api
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - {key: ca.crt, path: ca.crt}
+        {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

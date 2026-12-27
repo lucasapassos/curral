@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -162,6 +163,7 @@ func (e *Engine) findStoredDynamicSQL(ctx context.Context, conn *sql.Conn) error
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	e.indexReadEffects(pending)
 	// Each pass can reveal objects that use one found in the pass before.
 	for found := true; found; {
 		found = false
@@ -238,4 +240,50 @@ func (e *Engine) checkInitSQL(database, entry string) error {
 		e.stored.add(storedObject{!view, NewTableName(parts[0], parts[1], parts[2])}, function)
 	}
 	return nil
+}
+
+// DuckDB's transaction protects persistent data, but a dry run never starts
+// execution and a plan may omit scalar calls. Reuse the stored SQL name
+// checks for known sequence, session and logging effects, including chains
+// of views and macros. This index is only consulted by immutable workers.
+//
+// This is not an inventory of arbitrary extensions or a proof of scalar
+// purity. Workers require trusted snapshot definitions and protection SQL,
+// no extra extensions, and the engine's locked external-access settings.
+// Recheck built-ins and temporary-write semantics when upgrading DuckDB.
+var workerEffectFunctions = [...]string{"nextval", "setval", "setseed", "write_log"}
+
+func (e *Engine) indexReadEffects(defs []storedDefinition) {
+	for _, name := range workerEffectFunctions {
+		// Like a macro, block a function only when it is called.
+		e.readEffects.add(storedObject{macro: true, name: NewTableName("", "", name)}, name)
+	}
+	for {
+		changed := false
+		for _, d := range defs {
+			if _, known := e.readEffects.objects[d.storedObject]; known {
+				continue
+			}
+			if d.sql == "" || e.hasReadEffect(d.sql) {
+				e.readEffects.add(d.storedObject, "effect")
+				changed = true
+			}
+		}
+		if !changed {
+			return
+		}
+	}
+}
+
+func (e *Engine) hasReadEffect(query string) bool {
+	// The index is frozen at boot. Skip tokenization for ordinary queries
+	// when no stored definitions transitively reach an effect.
+	if len(e.readEffects.objects) == len(workerEffectFunctions) {
+		lower := strings.ToLower(query)
+		if !slices.ContainsFunc(workerEffectFunctions[:], func(name string) bool { return strings.Contains(lower, name) }) {
+			return false
+		}
+	}
+	name, ambiguous := e.readEffects.mentioned(query)
+	return ambiguous || name != ""
 }

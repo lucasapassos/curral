@@ -1,0 +1,7 @@
+databases:
+  - name: sales
+    path: ":memory:"
+default: sales
+init_sql:
+  - CREATE TABLE sales.main.orders (id INTEGER, amount INTEGER)
+  - INSERT INTO sales.main.orders VALUES (1, 25), (2, 40)
