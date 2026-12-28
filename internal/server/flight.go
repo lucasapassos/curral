@@ -75,6 +75,33 @@ func (s *Server) Flight(tlsConf *tls.Config) (*grpc.Server, error) {
 }
 
 func (s *Server) FlightWithLimits(tlsConf *tls.Config, limits FlightLimits) (*grpc.Server, error) {
+	return s.flightWithLimits(tlsConf, limits, nil)
+}
+
+// GatewayWithFlight builds both public listeners around one scheduler,
+// quota ledger and worker inventory. Neither listener is started here.
+func (s *Server) GatewayWithFlight(ctx context.Context, cfg ClusterConfig, tlsConf *tls.Config, limits FlightLimits) (http.Handler, *grpc.Server, error) {
+	route := &flightGateway{timeout: cfg.QueryTimeout, done: ctx.Done()}
+	rpc, err := s.flightWithLimits(tlsConf, limits, route)
+	if err != nil {
+		return nil, nil, err
+	}
+	httpHandler, err := s.gatewayHandler(ctx, cfg, route)
+	if err != nil {
+		rpc.Stop()
+		return nil, nil, err
+	}
+	return httpHandler, rpc, nil
+}
+
+// The gateway pointer is bound once during construction, before Serve.
+type flightGateway struct {
+	gateway *sqlGateway
+	timeout time.Duration
+	done    <-chan struct{}
+}
+
+func (s *Server) flightWithLimits(tlsConf *tls.Config, limits FlightLimits, route *flightGateway) (*grpc.Server, error) {
 	if !engine.ArrowAvailable {
 		return nil, errors.New("flight sql needs a build with -tags duckdb_arrow")
 	}
@@ -89,6 +116,7 @@ func (s *Server) FlightWithLimits(tlsConf *tls.Config, limits FlightLimits) (*gr
 	}
 	f := &flightServer{
 		s:        s,
+		route:    route,
 		sessions: auth.NewSessions(FlightSessionTTL),
 		active:   map[string]activeFlight{},
 		limits:   limits,
@@ -98,7 +126,7 @@ func (s *Server) FlightWithLimits(tlsConf *tls.Config, limits FlightLimits) (*gr
 		flightsql.SqlInfoFlightSqlServerName:         "curral",
 		flightsql.SqlInfoFlightSqlServerVersion:      s.Version,
 		flightsql.SqlInfoFlightSqlServerArrowVersion: arrow.PkgVersion,
-		flightsql.SqlInfoFlightSqlServerReadOnly:     false,
+		flightsql.SqlInfoFlightSqlServerReadOnly:     route != nil,
 		flightsql.SqlInfoFlightSqlServerSql:          true,
 		flightsql.SqlInfoFlightSqlServerSubstrait:    false,
 		// Each statement runs in its own transaction.
@@ -106,8 +134,8 @@ func (s *Server) FlightWithLimits(tlsConf *tls.Config, limits FlightLimits) (*gr
 		flightsql.SqlInfoTransactionsSupported:      false,
 		flightsql.SqlInfoFlightSqlServerCancel:      true,
 		flightsql.SqlInfoDDLCatalog:                 false,
-		flightsql.SqlInfoDDLSchema:                  true,
-		flightsql.SqlInfoDDLTable:                   true,
+		flightsql.SqlInfoDDLSchema:                  route == nil,
+		flightsql.SqlInfoDDLTable:                   route == nil,
 		flightsql.SqlInfoIdentifierQuoteChar:        `"`,
 		flightsql.SqlInfoSearchStringEscape:         `\`,
 		flightsql.SqlInfoCatalogTerm:                "database",
@@ -161,6 +189,7 @@ func (f *flightServer) serviceDesc() grpc.ServiceDesc {
 type flightServer struct {
 	flightsql.BaseServer
 	s         *Server
+	route     *flightGateway
 	sessions  *auth.Sessions
 	handleKey [32]byte
 	mu        sync.Mutex
@@ -375,10 +404,9 @@ func (f *flightServer) SetSessionOptions(ctx context.Context, req *flight.SetSes
 		}
 		cookie := &http.Cookie{Name: catalogCookie, Path: "/", MaxAge: -1} // unset: delete it
 		if v.GetOptionValue() != nil {
-			c := callOf(ctx)
-			dbs, code, msg := f.s.listDatabases(ctx, c.p, nil)
-			if code != http.StatusOK {
-				return nil, status.Error(grpcCode(code), msg)
+			dbs, err := f.flightDatabases(ctx, false)
+			if err != nil {
+				return nil, err
 			}
 			i := slices.IndexFunc(dbs, func(d engine.DatabaseInfo) bool { return strings.EqualFold(d.Name, v.GetStringValue()) })
 			if i < 0 {
@@ -665,10 +693,6 @@ func (f *flightServer) query(ctx context.Context, activeKey string, st flightSta
 	if err != nil {
 		return nil, nil, err
 	}
-	ev := f.s.event(callerAt(c.caller, ctx), "query", p)
-	f.s.setSQL(ev, st.SQL)
-	ev.ParamsCount, ev.Database = len(args), st.Database
-
 	if !f.s.requests.begin() {
 		return nil, nil, status.Error(codes.Unavailable, "server is shutting down")
 	}
@@ -703,29 +727,50 @@ func (f *flightServer) query(ctx context.Context, activeKey string, st flightSta
 				sendError(f.panicError(ctx, "DoGet query"))
 			}
 		}()
+		begin := func(schema *arrow.Schema) {
+			started = true
+			first <- start{schema: schema}
+		}
+		send := func(execCtx context.Context, rec arrow.RecordBatch) error {
+			if err := execCtx.Err(); err != nil {
+				return err
+			}
+			rec.Retain()
+			select {
+			case chunks <- flight.StreamChunk{Data: rec}:
+				return nil
+			case <-execCtx.Done():
+				rec.Release()
+				return execCtx.Err()
+			}
+		}
+		if f.route != nil {
+			w := flightQuery(st, args, false)
+			w.consume = func(ctx context.Context, r io.Reader) (int64, error) {
+				return readFlightIPC(ctx, r, begin, send)
+			}
+			if err := f.dispatchFlight(qctx, p, "query", engine.SchemaFilter{}, w, nil); err != nil {
+				sendError(err)
+			} else if reason := w.header.Get("X-Curral-Error"); reason != "" {
+				_ = grpc.SetTrailer(ctx, metadata.Pairs("x-curral-error", reason))
+			}
+			return
+		}
+		ev := f.s.event(callerAt(c.caller, ctx), "query", p)
+		f.s.setSQL(ev, st.SQL)
+		ev.ParamsCount, ev.Database = len(args), st.Database
+
 		run := f.s.runQuery(qctx, p, ev, queryCall{
 			sql: st.SQL, params: args, database: st.Database, format: "flight",
 			sink: resultSink{
 				records: func(_ engine.Inspection, maxRows int64, rr array.RecordReader) (_, _ int64, retErr error) {
 					defer f.recoverCall(ctx, "DoGet records", &retErr)
 					execCtx := rr.(interface{ ExecutionContext() context.Context }).ExecutionContext()
-					schema := rr.Schema()
-					started = true
-					first <- start{schema: schema}
+					begin(rr.Schema())
 					var bytes int64
 					n, err := eachRecord(rr, maxRows, func(rec arrow.RecordBatch) error {
-						if err := execCtx.Err(); err != nil {
-							return err
-						}
 						bytes += util.TotalRecordSize(rec)
-						rec.Retain() // the reader reuses its batch; DoGet releases ours
-						select {
-						case chunks <- flight.StreamChunk{Data: rec}:
-							return nil
-						case <-execCtx.Done():
-							rec.Release()
-							return execCtx.Err()
-						}
+						return send(execCtx, rec)
 					})
 					return n, bytes, err
 				},
@@ -872,6 +917,9 @@ func (f *flightServer) DoGetStatement(ctx context.Context, tkt flightsql.Stateme
 }
 
 func (f *flightServer) DoPutCommandStatementUpdate(ctx context.Context, cmd flightsql.StatementUpdate) (int64, error) {
+	if f.route != nil {
+		return 0, status.Error(codes.PermissionDenied, "the SQL gateway is read-only")
+	}
 	st, err := f.newStatement(ctx, cmd.GetQuery(), cmd.GetTransactionId())
 	if err != nil {
 		return 0, err
@@ -927,6 +975,15 @@ func (f *flightServer) describe(ctx context.Context, st flightStatement) (engine
 	p, err := f.statementPrincipal(ctx, c)
 	if err != nil {
 		return engine.Description{}, err
+	}
+	if f.route != nil {
+		if !f.s.requests.begin() {
+			return engine.Description{}, status.Error(codes.Unavailable, "server is shutting down")
+		}
+		defer f.s.requests.end()
+		var d engine.Description
+		err = f.dispatchFlight(ctx, p, "query", engine.SchemaFilter{}, flightQuery(st, args, true), &d)
+		return d, err
 	}
 	ev := f.s.event(callerAt(c.caller, ctx), "prepare", p)
 	f.s.setSQL(ev, st.SQL)
@@ -984,6 +1041,9 @@ func (f *flightServer) DoPutPreparedStatementQuery(ctx context.Context, cmd flig
 // DoPutPreparedStatementUpdate runs the statement once per parameter set
 // sent (or once with the parameters already bound) and adds up the counts.
 func (f *flightServer) DoPutPreparedStatementUpdate(ctx context.Context, cmd flightsql.PreparedStatementUpdate, rdr flight.MessageReader) (int64, error) {
+	if f.route != nil {
+		return 0, status.Error(codes.PermissionDenied, "the SQL gateway is read-only")
+	}
 	st, err := f.decodeStatement(ctx, preparedHandle, cmd.GetPreparedStatementHandle())
 	if err != nil {
 		return 0, err
@@ -1008,13 +1068,21 @@ func (f *flightServer) DoPutPreparedStatementUpdate(ctx context.Context, cmd fli
 }
 
 // listSchema lists what the caller may query, as GET /v1/schema does.
-func (f *flightServer) listSchema(ctx context.Context, filter engine.SchemaFilter, match func(engine.TableSchema) bool) ([]engine.TableSchema, error) {
+func (f *flightServer) listSchema(ctx context.Context, filter engine.SchemaFilter, match func(engine.TableSchema) bool) (schemaResponse, error) {
+	if f.route != nil {
+		result, err := f.gatewayMetadata(ctx, "schema", filter)
+		if err != nil {
+			return schemaResponse{}, err
+		}
+		result.Tables = slices.DeleteFunc(result.Tables, func(t engine.TableSchema) bool { return !match(t) })
+		return result, nil
+	}
 	c := callOf(ctx)
 	tables, code, msg := f.s.listSchema(ctx, c.p, f.s.event(c.caller, "schema", c.p), filter, match)
 	if code != http.StatusOK {
-		return nil, status.Error(grpcCode(code), msg)
+		return schemaResponse{}, status.Error(grpcCode(code), msg)
 	}
-	return tables, nil
+	return schemaResponse{Tables: tables}, nil
 }
 
 // likePattern reads a Flight SQL filter pattern (SQL LIKE: % any run, _ any
@@ -1090,10 +1158,9 @@ func (f *flightServer) GetFlightInfoCatalogs(_ context.Context, desc *flight.Fli
 
 // DoGetCatalogs lists the attached databases the caller may access, as GET /v1/databases does.
 func (f *flightServer) DoGetCatalogs(ctx context.Context) (*arrow.Schema, <-chan flight.StreamChunk, error) {
-	c := callOf(ctx)
-	dbs, code, msg := f.s.listDatabases(ctx, c.p, f.s.event(c.caller, "databases", c.p))
-	if code != http.StatusOK {
-		return nil, nil, status.Error(grpcCode(code), msg)
+	dbs, err := f.flightDatabases(ctx, true)
+	if err != nil {
+		return nil, nil, err
 	}
 	return batch(schema_ref.Catalogs, func(b *array.RecordBuilder) {
 		for _, d := range dbs {
@@ -1114,14 +1181,18 @@ func (f *flightServer) DoGetDBSchemas(ctx context.Context, cmd flightsql.GetDBSc
 	if err != nil {
 		return nil, nil, err
 	}
-	tables, err := f.listSchema(ctx, engine.SchemaFilter{Database: catalog, Schema: schema},
+	listing, err := f.listSchema(ctx, engine.SchemaFilter{Database: catalog, Schema: schema},
 		func(t engine.TableSchema) bool { return matchSchema(t.Schema) })
 	if err != nil {
 		return nil, nil, err
 	}
-	dbs, code, msg := f.s.listDatabases(ctx, callOf(ctx).p, nil)
-	if code != http.StatusOK {
-		return nil, nil, status.Error(grpcCode(code), msg)
+	// The worker's schema response already includes visible catalogs.
+	dbs := listing.Databases
+	if f.route == nil {
+		dbs, err = f.flightDatabases(ctx, false)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	var found [][2]string
 	for _, d := range dbs {
@@ -1129,7 +1200,7 @@ func (f *flightServer) DoGetDBSchemas(ctx context.Context, cmd flightsql.GetDBSc
 			found = append(found, [2]string{d.Name, d.Schema})
 		}
 	}
-	for _, t := range tables {
+	for _, t := range listing.Tables {
 		found = append(found, [2]string{t.Database, t.Schema})
 	}
 	slices.SortFunc(found, func(a, b [2]string) int { return strings.Compare(a[0]+"\x00"+a[1], b[0]+"\x00"+b[1]) })
@@ -1162,7 +1233,7 @@ func (f *flightServer) DoGetTables(ctx context.Context, cmd flightsql.GetTables)
 		return nil, nil, err
 	}
 	types := cmd.GetTableTypes()
-	tables, err := f.listSchema(ctx, engine.SchemaFilter{Database: catalog, Schema: schema, Table: table},
+	listing, err := f.listSchema(ctx, engine.SchemaFilter{Database: catalog, Schema: schema, Table: table},
 		func(t engine.TableSchema) bool {
 			return matchSchema(t.Schema) && matchTable(t.Name) &&
 				(len(types) == 0 || slices.ContainsFunc(types, func(k string) bool { return strings.EqualFold(k, t.Kind) }))
@@ -1175,7 +1246,7 @@ func (f *flightServer) DoGetTables(ctx context.Context, cmd flightsql.GetTables)
 		out = schema_ref.TablesWithIncludedSchema
 	}
 	return batch(out, func(b *array.RecordBuilder) {
-		for _, t := range tables {
+		for _, t := range listing.Tables {
 			b.Field(0).(*array.StringBuilder).Append(t.Database)
 			b.Field(1).(*array.StringBuilder).Append(t.Schema)
 			b.Field(2).(*array.StringBuilder).Append(t.Name)

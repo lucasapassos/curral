@@ -95,11 +95,21 @@ def exercise(proc, node, address, context=None, username="reader"):
             time.sleep(0.1)
     else:
         raise RuntimeError("service was not ready within the deadline")
-    query = Request(url + "/v1/query", b'{"sql":"SELECT * FROM orders ORDER BY id"}', headers)
+    payload = {"sql": "SELECT * FROM orders ORDER BY id"}
+    path = "/v1/query"
+    if username == "chat":
+        path = "/mcp"
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "curral_query", "arguments": payload}}
+    query = Request(url + path, json.dumps(payload).encode(), headers)
     with urlopen(query, context=context, timeout=5) as response:
-        rows = json.load(response)["data"]
-        if rows != [{"id": 1, "amount": 25}, {"id": 2, "amount": 40}]:
-            raise RuntimeError("wrong SQL result")
+        result = json.load(response)
+    if path == "/mcp":
+        if result["result"].get("isError"):
+            raise RuntimeError("gateway MCP query failed")
+        result = json.loads(result["result"]["content"][0]["text"])
+    if result["data"] != [{"id": 1, "amount": 25}, {"id": 2, "amount": 40}]:
+        raise RuntimeError("wrong SQL result")
     if context is None:
         with urlopen(Request(url + "/v1/docs", headers=headers), timeout=5) as response:
             json.load(response)
@@ -137,6 +147,7 @@ def main(binary, work):
     shutil.copy(users_path, worker)
     path = gateway / "curral.yaml"
     settings = yaml.safe_load(path.read_text())
+    settings["gateway"]["mcp"] = True
     workloads = settings["gateway"]["workloads"]
     workloads["etl"] = dict(slots=1, principals=["basic:loader"])
     workloads["agents"] = dict(slots=1, principals=["basic:chat"])
@@ -167,7 +178,7 @@ def main(binary, work):
     observed = [json.loads(event).get("workload_class") for event in events]
     if [c for c in observed if c] != list(cases.values()):
         raise RuntimeError(f"unexpected workload admissions in audit: {observed}")
-    print("OK: generated profiles, schemas, semantic documents, authenticated SQL, mTLS and workload audit")
+    print("OK: generated profiles, schemas, semantic documents, authenticated SQL, MCP, mTLS and workload audit")
 
 
 if __name__ == "__main__":

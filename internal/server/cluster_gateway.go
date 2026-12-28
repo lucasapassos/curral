@@ -49,6 +49,10 @@ type gatewayArrivalKey struct{}
 // GatewayHandler registers the initial pool before accepting traffic.
 // ctx controls polling for the lifetime of the public listener.
 func (s *Server) GatewayHandler(ctx context.Context, cfg ClusterConfig) (http.Handler, error) {
+	return s.gatewayHandler(ctx, cfg, nil)
+}
+
+func (s *Server) gatewayHandler(ctx context.Context, cfg ClusterConfig, flight *flightGateway) (http.Handler, error) {
 	config := s.currentConfig()
 	if config.auth == nil || config.policy == nil || s.Audit == nil || s.AuditSQL != AuditSQLHash || s.MaxBody <= 0 || s.MaxBody > (math.MaxInt64-65536)/6 || cfg.QueryTimeout <= 0 {
 		return nil, errors.New("gateway requires authentication, policy, hash audit and positive body and time limits")
@@ -56,7 +60,7 @@ func (s *Server) GatewayHandler(ctx context.Context, cfg ClusterConfig) (http.Ha
 	if _, err := hex.DecodeString(cfg.Revision); err != nil || len(cfg.Revision) != 64 || strings.ToLower(cfg.Revision) != cfg.Revision {
 		return nil, errors.New("invalid gateway revision")
 	}
-	if s.Docs != nil || s.MCPEnabled || cfg.WorkerFenceFile != "" || cfg.WorkerID != "" || cfg.GatewayName != "" || cfg.Capacity != 0 || cfg.Telemetry != nil {
+	if s.Docs != nil || cfg.WorkerFenceFile != "" || cfg.WorkerID != "" || cfg.GatewayName != "" || cfg.Capacity != 0 || cfg.Telemetry != nil {
 		return nil, errors.New("unsupported gateway settings")
 	}
 	if err := gateway.ValidateResources(cfg.Admission.Pools, cfg.WorkerResources); err != nil {
@@ -149,6 +153,9 @@ func (s *Server) GatewayHandler(ctx context.Context, cfg ClusterConfig) (http.Ha
 	if peer != nil {
 		cfg.RegisterPeerServer(g.peerServer(ctx))
 	}
+	if flight != nil {
+		flight.gateway = g
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
@@ -169,14 +176,21 @@ func (s *Server) GatewayHandler(ctx context.Context, cfg ClusterConfig) (http.Ha
 	}
 	api.HandleFunc("GET /v1/schema", s.authed(g.dispatch("schema")))
 	api.HandleFunc("GET /v1/databases", s.authed(g.dispatch("databases")))
-	mux.Handle("/v1/", withCompression(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	publicAPI := withCompression(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if ctx.Err() != nil || !g.localReady() {
 			writeError(w, 503, "gateway unavailable")
 			return
 		}
 		api.ServeHTTP(w, r)
-	})))
+	}))
+	mux.Handle("/v1/", publicAPI)
+	if s.MCPEnabled {
+		// Keep tool calls on this gateway's authenticated API. The internal
+		// request inherits the outer deadline and admission arrival time.
+		s.mcpRoute(api)
+		mux.Handle("/mcp", publicAPI)
+	}
 	h := s.trackHTTP(withRequestID(s.browserRequests(mux)))
 	standalone := WithHTTPProgress(h, DefaultHTTPProgressTimeout)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -359,6 +373,7 @@ func (g *sqlGateway) dispatch(op string) handler {
 func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 	return func(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 		s := g.s
+		flight, _ := w.(*flightResponse)
 		ev := s.newEvent(r, "dispatch", p)
 		ev.ClusterRevision = g.revision
 		reject := func(status int, msg string) {
@@ -394,7 +409,9 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 		switch op {
 		case "query":
 			var q queryRequest
-			if fragment != nil {
+			if flight != nil {
+				q = flight.query
+			} else if fragment != nil {
 				ev.JobID, ev.Partition = fragment.ticket.JobID, fragment.ticket.Index+1
 				q = fragment.query
 				check := &gatewayAuthResponse{ResponseWriter: w}
@@ -451,7 +468,15 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 			wireOp = "partition"
 			args = fragmentArgs{JobID: fragment.ticket.JobID, Index: fragment.ticket.Index, Job: fragment.job, Timeout: fragment.timeout}
 		}
-		raw, err := json.Marshal(args)
+		wireArgs := args
+		if flight != nil && op == "query" {
+			wireOp, wireArgs = flight.operation()
+		}
+		raw, err := json.Marshal(wireArgs)
+		if flight != nil && int64(len(raw)) > s.MaxBody {
+			reject(400, "request exceeds gateway limit")
+			return
+		}
 		if err != nil {
 			reject(400, "invalid arguments")
 			return
@@ -478,7 +503,7 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 			return
 		}
 		hop, forwarded := r.Context().Value(peerHopKey{}).(peerHop)
-		if g.peer != nil && fragment == nil && op == "query" {
+		if flight == nil && g.peer != nil && fragment == nil && op == "query" {
 			q := args.(queryRequest)
 			eligible := peerEligible(r, principal, q)
 			if forwarded {
@@ -522,7 +547,14 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 			// identity and policy snapshot at dispatch as at admission.
 			var refreshed *auth.Principal
 			check := &gatewayAuthResponse{ResponseWriter: w}
-			r, refreshed = s.refreshHTTPPrincipal(check, r, p, surfaceRead)
+			if flight != nil {
+				refreshed, check.status = flight.refresh(r.Context())
+				if refreshed == nil {
+					writeError(w, check.status, "authentication failed after admission")
+				}
+			} else {
+				r, refreshed = s.refreshHTTPPrincipal(check, r, p, surfaceRead)
+			}
 			if refreshed == nil {
 				slot.Release()
 				ev.Decision, ev.DecidedBy, ev.Status, ev.Error = "deny", "auth", check.status, "authentication failed after admission"
@@ -600,6 +632,15 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 			g.metrics.accepted.Inc()
 		}
 		status, abort := g.pool.relay(out, r.Context(), node, slot, call.clusterTicket, data, stream, ev)
+		if flight != nil {
+			if abort {
+				flight.body.Reset() // Never surface an unverified worker error.
+			} else if status == http.StatusOK && flight.result != nil && json.Unmarshal(flight.body.Bytes(), flight.result) != nil {
+				status, ev.Error = http.StatusServiceUnavailable, "invalid worker metadata"
+				flight.body.Reset()
+			}
+			flight.code = status
+		}
 		if route != nil && !abort && status == http.StatusOK && ev.Error == "" && r.Context().Err() == nil {
 			route.completed(node, time.Since(dispatched), ev.Bytes)
 		}
@@ -616,7 +657,7 @@ func (g *sqlGateway) dispatchRequest(op string, fragment *jobFragment) handler {
 		reservation.Write(ev)
 		if fragment != nil {
 			fragment.complete = !abort && status == 200 && ev.Error == ""
-		} else if abort {
+		} else if abort && flight == nil {
 			panic(http.ErrAbortHandler)
 		}
 	}

@@ -355,6 +355,10 @@ A single-file client lives in [`clients/python`](../clients/python/README.md).
 
 ## Flight SQL (DBeaver, DataGrip, JDBC, ADBC)
 
+For a read-only cluster, see [Flight SQL on the gateway](sql-gateway-flight.md).
+The examples below use standalone. Updates require a writable standalone
+deployment.
+
 Keep login, fetch and cancellation on the same listener. After restart
 or upgrade, reconnect and prepare again. See [Flight SQL listener affinity](sql-gateway-flight.md)
 for ticket ownership, routing and recovery.

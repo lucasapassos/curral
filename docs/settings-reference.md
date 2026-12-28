@@ -127,9 +127,16 @@ Every service file takes `version: 1` and a `mode` matching the command. Set `--
 | `gateway.discovery.path` | string | — | `--worker-file` | `CURRAL_WORKER_FILE` | path to a versioned JSON worker inventory (exclusive with --worker). Relative paths resolve beside this YAML file. |
 | `gateway.discovery.type` | string | — | — | — | Use file with a versioned inventory path or static with a list of workers. |
 | `gateway.discovery.workers` | array | — | `--worker` | `CURRAL_WORKER` | worker ID=https://HOST:PORT (repeatable, required without --worker-file) |
+| `gateway.flight.listen` | string | — | `--flight-listen` | `CURRAL_FLIGHT_LISTEN` | experimental public read-only Flight SQL address (empty disables). Uses the gateway public TLS certificate, required outside loopback |
+| `gateway.flight.maxMessageBytes` | integer | `4194304` | `--flight-max-message-bytes` | `CURRAL_FLIGHT_MAX_MESSAGE_BYTES` | maximum bytes in an incoming Flight SQL message |
+| `gateway.flight.maxParameterBytes` | integer | `16777216` | `--flight-max-parameter-bytes` | `CURRAL_FLIGHT_MAX_PARAMETER_BYTES` | maximum bytes per Flight SQL parameter stream, also applied separately to decoded parameters |
+| `gateway.flight.maxParameterSets` | integer | `100000` | `--flight-max-parameter-sets` | `CURRAL_FLIGHT_MAX_PARAMETER_SETS` | maximum Flight SQL parameter sets (gateway prepared queries accept one set and updates are disabled) |
+| `gateway.flight.maxPatternBytes` | integer | `65536` | `--flight-max-pattern-bytes` | `CURRAL_FLIGHT_MAX_PATTERN_BYTES` | maximum bytes in a Flight SQL metadata filter pattern |
+| `gateway.flight.maxStreams` | integer | `64` | `--flight-max-streams` | `CURRAL_FLIGHT_MAX_STREAMS` | maximum concurrent streams per Flight SQL connection |
 | `gateway.journal` | string | — | `--gateway-journal` | `CURRAL_GATEWAY_JOURNAL` | private persistent Linux directory for recovering coordinated quota leases. Relative paths resolve beside this YAML file. |
 | `gateway.listen` | string | — | `--listen` | `CURRAL_LISTEN` | TCP listen address in host:port form (required) |
 | `gateway.maxActivePerIdentity` | integer | `0` | `--max-active-per-identity` | `CURRAL_MAX_ACTIVE_PER_IDENTITY` | maximum active requests per authenticated identity (0 disables the cap) |
+| `gateway.mcp` | boolean | `false` | `--mcp` | `CURRAL_MCP` | enable the Streamable HTTP MCP endpoint at POST /mcp |
 | `gateway.partitionJobs` | string | — | `--partition-jobs` | `CURRAL_PARTITION_JOBS` | local JSON file defining experimental batch jobs (requires dedicated pools). Relative paths resolve beside this YAML file. |
 | `gateway.peer.cert` | string | — | `--peer-cert` | `CURRAL_PEER_CERT` | peer server certificate chain signed by the cluster CA. Relative paths resolve beside this YAML file. |
 | `gateway.peer.clientName` | string | — | `--peer-client-name` | `CURRAL_PEER_CLIENT_NAME` | exact gateway client certificate DNS SAN for peers |

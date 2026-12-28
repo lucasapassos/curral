@@ -127,7 +127,8 @@ func (s settingField) values(n *yaml.Node, base string) ([]string, error) {
 				return nil, invalid
 			}
 		default:
-			if node.ShortTag() != "!!str" || strings.TrimSpace(v) == "" {
+			emptyAllowed := v == "" && s.allowsEmptyString()
+			if node.ShortTag() != "!!str" || (!emptyAllowed && strings.TrimSpace(v) == "") {
 				return nil, invalid
 			}
 		}

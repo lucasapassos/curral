@@ -14,9 +14,13 @@ type settingField struct {
 	prefix           string // class prefix for a --pool-worker entry
 }
 
+func (s settingField) allowsEmptyString() bool {
+	return s.path == "gateway.flight.listen"
+}
+
 var settingGroups = map[string]string{
 	"":                             "catalog",
-	"server":                       "http-idle-timeout http-progress-timeout shutdown-timeout shutdown-drain-timeout serve-skill mcp metrics=metrics-listen trustedProxies=trusted-proxy",
+	"server":                       "http-idle-timeout http-progress-timeout shutdown-timeout shutdown-drain-timeout serve-skill metrics=metrics-listen trustedProxies=trusted-proxy",
 	"server.tls":                   "cert=tls-cert key=tls-key",
 	"engine":                       "threads memory-limit temp-dir max-temp-size extension-dir external-access allowedPaths=allowed-path schema-cache-ttl spill-httpfs spill-httpfs-sha256",
 	"limits":                       "max-concurrency max-concurrency-per-user max-concurrency-per-actor query-timeout max-rows max-body",
@@ -98,6 +102,9 @@ func settingFields(fs *flag.FlagSet, mode string) map[string]settingField {
 		} else if mode == "documents" {
 			continue
 		}
+		if group == "flight" && mode == "gateway" {
+			group = "gateway.flight"
+		}
 		for _, entry := range strings.Fields(entries) {
 			key, name, explicit := strings.Cut(entry, "=")
 			if !explicit {
@@ -126,6 +133,7 @@ func settingFields(fs *flag.FlagSet, mode string) map[string]settingField {
 	}
 	section := map[string]string{"serve": "server", "gateway": "gateway", "worker": "worker", "quota-coordinator": "quota"}[mode]
 	add(section+".listen", "listen", "")
+	add(section+".mcp", "mcp", "")
 	add(section+".gatewayName", "gateway-name", "")
 	if mode == "gateway" {
 		add("gateway.queue.timeout", "queue-timeout", "")

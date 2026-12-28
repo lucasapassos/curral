@@ -74,7 +74,9 @@ func modeSchema(mode string) schemaObject {
 			leaf["minItems"] = 1
 			leaf["items"] = schemaObject{"type": "string", "minLength": 1}
 		case "string":
-			leaf["minLength"] = 1
+			if !f.allowsEmptyString() {
+				leaf["minLength"] = 1
+			}
 		}
 		switch key {
 		case "scope":

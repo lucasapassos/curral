@@ -121,6 +121,43 @@ and per-class scaling, use the [Helm profile settings](../../charts/curral/READM
   `--hold` without prediction for a fresh fixed-capacity benchmark.
   It still reconciles the declared floor and outstanding changes.
 
+## Gateway MCP
+
+Add `--mcp` to the application render command to enable authenticated
+`POST /mcp` on the existing gateway HTTPS listener. This option defaults
+to off. Use the shared `curral:8443` Service without session affinity.
+No additional Service, worker listener or Flight port is required.
+
+## Experimental Flight SQL
+
+Add `--flight-port 31337` to the application render command with Arrow-enabled
+images on gateways and workers. Zero (default) disables Flight. Use a port
+from 1024 through 65535 except 8443, 9090 and 9543. The renderer passes
+`--flight-listen :31337` only to gateways. Ordinary HTTP requests, including
+Arrow IPC, can use the shared `curral:8443` Service without affinity.
+
+For Flight, use separate private targets. For example, in namespace `analytics`
+with two gateways and the default cluster domain, an operator-managed proxy
+can assign one stable client endpoint per upstream.
+
+| Client endpoint | Private upstream |
+| --- | --- |
+| `sql.example.com:31337` | `curral-0-gateway.analytics.svc.cluster.local:31337` |
+| `sql.example.com:31338` | `curral-1-gateway.analytics.svc.cluster.local:31337` |
+
+Keep each gateway StatefulSet at one replica. Restrict Flight ingress to
+trusted callers with network policy and keep worker and peer ports private.
+Use TLS passthrough with the client hostname on the gateway certificate,
+or gRPC over HTTP/2 with verified upstream TLS. Check HTTPS `/readyz` on
+each gateway before assigning sessions because headless DNS includes
+unready Pods.
+
+The manifests supply no proxy or session affinity. Keep login, prepare,
+fetch and cancellation on the same gateway process across all channels.
+Round robin and connection-only pinning can split a session. Drain old
+sessions before replacing a Pod. After a failure, start a fresh session
+and recreate handles. See [Flight routing and recovery](../../docs/sql-gateway-flight.md).
+
 ## Reconciliation and recovery
 
 With the optional [gateway journal](../../docs/sql-gateway-recovery.md#gateway-restart-recovery),

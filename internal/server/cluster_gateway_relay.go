@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lucasapassos/curral/internal/audit"
+	"github.com/lucasapassos/curral/internal/encode"
 	"github.com/lucasapassos/curral/internal/engine"
 	"github.com/lucasapassos/curral/internal/gateway"
 )
@@ -103,6 +104,23 @@ func relayGatewayResponse(w http.ResponseWriter, ctx context.Context, resp *http
 	}
 	w.WriteHeader(resp.StatusCode)
 	*committed = true
+	// Flight consumes one IPC message at a time in this goroutine. The
+	// ordinary read loop below must then see an immediate, proven EOF.
+	var consumed bool
+	if out, ok := w.(*gatewayFirstWrite); ok && stream {
+		if flight, ok := out.ResponseWriter.(*flightResponse); ok {
+			if resp.Header.Get("Content-Type") != encode.Arrow.ContentType() || flight.consume == nil {
+				return fail()
+			}
+			var err error
+			ev.Rows, err = flight.consume(ctx, io.TeeReader(resp.Body, w))
+			ev.Bytes = flight.bytes
+			if err != nil {
+				return fail()
+			}
+			consumed = true
+		}
+	}
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 32<<10)
 	for {
@@ -115,6 +133,9 @@ func relayGatewayResponse(w http.ResponseWriter, ctx context.Context, resp *http
 			return fail()
 		}
 		if n > 0 {
+			if consumed {
+				return fail()
+			}
 			written, err := w.Write(buf[:n])
 			ev.Bytes += int64(written)
 			if err != nil || written != n {
@@ -138,7 +159,7 @@ func relayGatewayResponse(w http.ResponseWriter, ctx context.Context, resp *http
 			return fail()
 		}
 		rows, err := strconv.ParseUint(counts[0], 10, 63)
-		if err != nil {
+		if err != nil || consumed && ev.Rows != int64(rows) {
 			return fail()
 		}
 		ev.Rows = int64(rows)

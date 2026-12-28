@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lucasapassos/curral/internal/config"
+	"github.com/lucasapassos/curral/internal/engine"
 )
 
 func writeSettingsFile(t *testing.T, body string) string {
@@ -30,7 +31,8 @@ catalog: catalog.yaml
 auth: {users: users.yaml}
 authorization: {policies: [policy.rego, roles.yaml]}
 engine: {threads: 3, memoryLimit: 512MB}
-server: {listen: "127.0.0.1:8089"}
+server: {listen: "127.0.0.1:8089", mcp: true}
+flight: {listen: "127.0.0.1:31337"}
 limits: {queryTimeout: 2m}
 `)
 	t.Setenv("CURRAL_CONFIG", path)
@@ -39,6 +41,9 @@ limits: {queryTimeout: 2m}
 	f, err := parseFlags([]string{"--threads=7"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !f.mcpEnabled || f.flightListen != "127.0.0.1:31337" {
+		t.Fatal("standalone MCP or Flight setting was lost")
 	}
 	if f.threads != 7 || !f.listenExplicit || f.catalog != filepath.Join(filepath.Dir(path), "catalog.yaml") || f.queryTimeout != 2*time.Minute || !slices.Equal(f.policies, []string{"env.rego", "env.yaml"}) {
 		t.Fatal("incorrect override")
@@ -110,6 +115,61 @@ addons:
 	fs := serviceFlags("serve")
 	if err := parseSettings(fs, "serve", []string{"--config", path}); err != nil || fs.Lookup("agent").Value.String() != filepath.Join(filepath.Dir(path), "agent.yaml") {
 		t.Fatal("agent path", err)
+	}
+}
+
+func TestGatewayPublicSettings(t *testing.T) {
+	disabled := writeSettingsFile(t, `version: 1
+mode: gateway
+gateway: {flight: {listen: ""}}
+`)
+	if f, err := parseClusterFlags("gateway", append(clusterTestArgs(t, "gateway"), "--config", disabled)); err != nil || f.flightListen != "" || f.mcpEnabled {
+		t.Fatalf("expected disabled public features: %v", err)
+	}
+	path := writeSettingsFile(t, `version: 1
+mode: gateway
+gateway:
+  mcp: true
+  flight:
+    listen: "[::1]:31337"
+    maxPatternBytes: 512
+    maxParameterBytes: 65536
+    maxParameterSets: 2
+    maxMessageBytes: 32768
+    maxStreams: 8
+`)
+	args := append(clusterTestArgs(t, "gateway"), "--config", path)
+	f, err := parseClusterFlags("gateway", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := f.flightLimits
+	if !f.mcpEnabled || f.flightListen != "[::1]:31337" || l.PatternBytes != 512 ||
+		l.ParameterBytes != 65536 || l.ParameterSets != 2 || l.MessageBytes != 32768 || l.Streams != 8 {
+		t.Fatal("gateway public settings were not applied")
+	}
+	if !engine.ArrowAvailable {
+		if err := runDiagnostics("check", args); err == nil || !strings.Contains(err.Error(), "duckdb_arrow") {
+			t.Fatalf("check missed disabled Arrow support: %v", err)
+		}
+	}
+	err = runDiagnostics("doctor", append(args, "--flight-listen=127.0.0.1:8080"))
+	if err == nil || !strings.Contains(err.Error(), "--flight-listen conflicts with --listen") {
+		t.Fatalf("doctor missed listener conflict: %v", err)
+	}
+	t.Setenv("CURRAL_MCP", "false")
+	t.Setenv("CURRAL_FLIGHT_LISTEN", ":31337")
+	t.Setenv("CURRAL_FLIGHT_MAX_STREAMS", "4")
+	f, err = parseClusterFlags("gateway", append(args, "--tls-cert=public.pem", "--tls-key=public.key"))
+	if err != nil || f.mcpEnabled || f.flightListen != ":31337" || f.flightLimits.Streams != 4 {
+		t.Fatalf("public TLS and environment overrides: %v", err)
+	}
+	f, err = parseClusterFlags("gateway", append(args, "--flight-listen=", "--mcp"))
+	if err != nil || !f.mcpEnabled || f.flightListen != "" {
+		t.Fatalf("command line overrides: %v", err)
+	}
+	if _, err := parseClusterFlags("worker", clusterTestArgs(t, "worker")); err == nil {
+		t.Fatal("worker accepted gateway environment")
 	}
 }
 

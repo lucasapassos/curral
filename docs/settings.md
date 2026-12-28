@@ -146,14 +146,31 @@ deployments in image build contexts.
 
 ## Gateway and workers
 
-Use the gateway for concurrent HTTP reads over identical, immutable DuckDB
-snapshots. One ordinary statement executes on one worker. Use standalone
-for writes, remote catalogs, Flight SQL and built-in add-ons.
+Use the gateway for concurrent HTTP, [MCP](agents.md#mcp-on-a-gateway) or [Flight SQL](sql-gateway-flight.md)
+reads over identical, immutable DuckDB snapshots. One ordinary statement
+executes on one worker. Use standalone for writes, remote catalogs and
+built-in add-ons.
 
 ```sh
 curral init --profile gateway --dir ./edge
 curral init --profile worker --dir ./node-a
 ```
+
+To use both optional interfaces, merge these keys into the existing
+`gateway` mapping in `edge/curral.yaml`. Keep the discovery and workload
+settings. MCP shares the public HTTP port. Flight SQL needs an Arrow build
+and its own TCP port. Both are disabled by default.
+
+```yaml
+gateway:
+  mcp: true
+  flight:
+    listen: 127.0.0.1:31337
+```
+
+For standalone use `server.mcp` and `flight.listen`. Workers accept neither
+public interface. On Kubernetes, use the [chart values](../charts/curral/README.md)
+`gateway.mcp` and `gateway.flightPort` to configure the application release.
 
 The [gateway](../examples/init/gateway/curral.yaml) and
 [worker](../examples/init/worker/curral.yaml) examples form one loopback

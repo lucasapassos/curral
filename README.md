@@ -235,7 +235,7 @@ and automatic HTTPS.
 | [Gateway resilience and capacity](docs/sql-gateway-wave1.md) | reproduce local failover drills, isolate gateway shards on Kubernetes and compare scheduled workloads across ten configurations |
 | [Gateway recovery and short bursts](docs/sql-gateway-wave2.md) | recover journaled quota leases on Linux and measure Kubernetes prewarming and deferral |
 | [Local deployment lab](deploy/lab/README.md) | rehearse Helm installation, worker scaling, monitoring, certificate rotation and recovery on rootless kind |
-| [Experimental SQL gateway](docs/sql-gateway.md) | route HTTP reads over mutual TLS, dedicate workers by policy, coordinate quotas across gateways and [scale pools on Kubernetes](deploy/kubernetes/README.md) or [manage workers manually](deploy/cluster/MANUAL.md) |
+| [Experimental SQL gateway](docs/sql-gateway.md) | route HTTP, [Flight SQL](docs/sql-gateway-flight.md) and [MCP](docs/agents.md#mcp-on-a-gateway) reads to workers over mutual TLS, dedicate workers by policy, coordinate quotas across gateways and [scale pools on Kubernetes](deploy/kubernetes/README.md) or [manage workers manually](deploy/cluster/MANUAL.md) |
 | [API](docs/api.md) | `/v1/query`, `/v1/schema`, formats, errors, dry-run, CLI, Flight SQL for IDEs |
 | [Authentication](docs/authentication.md) | users, API keys, OIDC (Keycloak, Auth0, Entra, Google), TLS, brute-force protection |
 | [Authorization](docs/authorization.md) | policy input, per-role limits, fairness, row-level security and masking |

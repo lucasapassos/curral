@@ -45,8 +45,10 @@ local tests.
 | `latest-operator`, `vX.Y.Z-operator` | Kubernetes worker autoscaling controller, starting with v0.12.0 |
 
 Use matching version tags for the [Helm chart](https://github.com/lucasapassos/curral/tree/main/charts/curral).
-The experimental gateway routes concurrent HTTP reads to workers with
-identical read-only snapshots. For [Docker and manual deployments](https://github.com/lucasapassos/curral/blob/main/deploy/cluster/MANUAL.md),
+The experimental gateway routes concurrent reads to workers with identical
+read-only snapshots. Starting with v0.13.0, enable [Flight SQL](https://github.com/lucasapassos/curral/blob/main/docs/sql-gateway-flight.md)
+with `--flight-listen` and [MCP](https://github.com/lucasapassos/curral/blob/main/docs/agents.md#mcp-on-a-gateway)
+on the HTTPS port with `--mcp`. For [Docker and manual deployments](https://github.com/lucasapassos/curral/blob/main/deploy/cluster/MANUAL.md),
 add and remove workers manually. The operator runs inside Kubernetes only.
 
 Images are multi-arch: `linux/amd64` and `linux/arm64`.

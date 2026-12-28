@@ -20,7 +20,9 @@ The driver creates private temporary directories, starts loopback services
 and removes them on exit. It validates generated inputs, enables the
 documents add-on, queries the standalone service, creates a read-only
 snapshot and supplies one-day TLS identities to a worker and gateway. It
-then queries as four separate Basic owners. The expected audit sequence is
+then queries as four separate Basic owners. The chat client uses
+`curral_query` over HTTPS at `/mcp`, and the other three use `/v1/query`.
+The expected audit sequence is
 `dashboard`, `etl`, `agent`, `default`. A successful query alone would
 not prove the class assignments.
 

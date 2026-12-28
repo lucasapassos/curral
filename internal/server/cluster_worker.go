@@ -242,13 +242,14 @@ func validWorkerRequestID(id string) bool {
 }
 
 type workerExecution struct {
-	ticket      clusterTicket
-	writer      http.ResponseWriter
-	worker      *clusterWorker
-	query       queryRequest
-	fragment    *fragmentArgs
-	event       *audit.Event
-	reservation *audit.Reservation
+	ticket       clusterTicket
+	writer       http.ResponseWriter
+	worker       *clusterWorker
+	query        queryRequest
+	flightParams []any
+	fragment     *fragmentArgs
+	event        *audit.Event
+	reservation  *audit.Reservation
 }
 type workerExecutionKey struct{}
 
@@ -270,6 +271,25 @@ func (h *clusterWorker) execute(ctx context.Context, w http.ResponseWriter, c cl
 	var handle handler
 	var fragment fragmentArgs
 	switch c.Op {
+	case "prepare", "flight_query":
+		var st clusterFlightStatement
+		if !workerDecode(c.Args, &st) || strings.TrimSpace(st.SQL) == "" {
+			workerReject(w, http.StatusBadRequest)
+			return
+		}
+		params, err := (flightStatement{Params: st.Params}).args()
+		if err != nil {
+			workerReject(w, http.StatusBadRequest)
+			return
+		}
+		e.query = queryRequest{SQL: st.SQL, Database: st.Database, Format: "arrow"}
+		if c.Op == "prepare" {
+			handle = h.server.workerDescribe
+		} else {
+			e.flightParams = params
+			handle = h.server.query
+		}
+		c.Op = "query" // Both operations require the normal query pool and quota.
 	case "partition":
 		if h.cfg.Admission.Pools[h.cfg.WorkerID] != gateway.Batch || !workerDecode(c.Args, &fragment) ||
 			!validWorkerRequestID(fragment.JobID) || fragment.JobID == c.RequestID {

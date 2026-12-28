@@ -74,6 +74,8 @@ func newClusterOptions(mode string) *clusterOptions {
 		"schema-cache-ttl":          "how long workers reuse the /v1/schema listing before a background refresh (0 = load on every request)",
 		"audit-log":                 "audit destination (required). Use a JSON Lines file or '-' for stdout",
 		"audit-sql":                 "SQL audit format (must be hash)",
+		"flight-max-parameter-sets": "maximum Flight SQL parameter sets (gateway prepared queries accept one set and updates are disabled)",
+		"flight-listen":             "experimental public read-only Flight SQL address (empty disables). Uses the gateway public TLS certificate, required outside loopback",
 		"tls-cert":                  "public gateway TLS certificate (PEM, full chain). Required outside loopback. Changes require a restart",
 		"tls-key":                   "private key for --tls-cert (PEM). Changes require a restart",
 	}
@@ -106,6 +108,8 @@ func newClusterOptions(mode string) *clusterOptions {
 	fs.StringVar(&f.quotaCoordinator, "quota-coordinator", "", "shared quota service HTTPS origin for dedicated pools")
 	fs.StringVar(&f.quotaEpoch, "quota-epoch", "", "pinned 32-character coordinator boot ID")
 	if mode == "gateway" {
+		add(`mcp flight-listen flight-max-pattern-bytes flight-max-parameter-bytes
+			flight-max-parameter-sets flight-max-message-bytes flight-max-streams`)
 		fs.StringVar(&f.peerGateway, "peer-gateway", "", "static peer gateway HTTPS DNS origin for coordinated dedicated pools")
 		fs.StringVar(&f.peerListen, "peer-listen", "", "private mTLS peer gateway listen address")
 		fs.StringVar(&f.peerCert, "peer-cert", "", "peer server certificate chain signed by the cluster CA")
@@ -283,15 +287,18 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 	if f.logFormat != "text" && f.logFormat != "json" {
 		return nil, errors.New("--log-format must be text or json")
 	}
-	host, port, err := net.SplitHostPort(f.listen)
-	if err != nil {
-		return nil, errors.New("--listen must be a host:port address")
+	if err := validateClusterListener("listen", f.listen, mode == "gateway" && f.tlsCert == ""); err != nil {
+		return nil, err
 	}
-	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return nil, errors.New("--listen must use a numeric TCP port")
-	}
-	if mode == "gateway" && f.tlsCert == "" && !loopbackHost(host) {
-		return nil, errors.New("a gateway outside loopback requires --tls-cert and --tls-key")
+	if f.flightListen != "" {
+		if err := validateClusterListener("flight-listen", f.flightListen, f.tlsCert == ""); err != nil {
+			return nil, err
+		}
+		limits := f.flightLimits
+		if limits.PatternBytes <= 0 || limits.ParameterBytes <= 0 || limits.ParameterSets <= 0 ||
+			limits.MessageBytes <= 0 || limits.Streams == 0 || limits.Streams > math.MaxUint32 {
+			return nil, errors.New("Flight SQL limits must be positive and --flight-max-streams must not exceed 4294967295")
+		}
 	}
 	if mode == "worker" {
 		if !validWorkerID(f.workerID) || !clusterDNSName(f.gatewayName) || f.maxConcurrency <= 0 || f.maxConcurrency == math.MaxInt {
@@ -360,6 +367,20 @@ func parseClusterFlags(mode string, args []string) (*clusterFlags, error) {
 		return nil, errors.New("--mask-salt-sha256 must match the configured mask salt")
 	}
 	return f, nil
+}
+
+func validateClusterListener(name, address string, plaintextGateway bool) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("--%s must be a host:port address", name)
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return fmt.Errorf("--%s must use a numeric TCP port", name)
+	}
+	if plaintextGateway && !loopbackHost(host) {
+		return fmt.Errorf("--%s: a gateway outside loopback requires --tls-cert and --tls-key", name)
+	}
+	return nil
 }
 
 func loopbackHost(host string) bool {
