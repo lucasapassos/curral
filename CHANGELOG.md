@@ -5,6 +5,19 @@ notes are taken from its section here.
 
 ## [Unreleased]
 
+## [v0.13.0] - 2026-12-27
+
+- Add an opt-in [read-only Flight SQL listener](docs/sql-gateway-flight.md)
+  to the experimental gateway. HTTP and Flight share worker capacity.
+  Multi-gateway deployments require an external routing policy that keeps
+  each Flight session on one gateway.
+- Enable [MCP over HTTPS](docs/agents.md#mcp-on-a-gateway) with
+  `gateway.mcp` for capabilities, schema, dry runs and read-only queries.
+  MCP uses the existing HTTP port and requires no session affinity.
+- Configure both protocols in [curral.yaml](docs/settings.md#gateway-and-workers)
+  or the [Helm chart](charts/curral/README.md). Both are disabled by default.
+  Upgrade workers and gateways together using matching builds.
+
 ## [v0.12.0] - 2026-12-27
 
 Standalone deployments keep their existing flags and environment settings.

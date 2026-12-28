@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/lucasapassos/curral/internal/audit"
 	"github.com/lucasapassos/curral/internal/auth"
 	"github.com/lucasapassos/curral/internal/config"
@@ -34,6 +36,9 @@ func runClusterService(mode string, args []string, checkOnly bool) (err error) {
 	}
 	if err != nil {
 		return err
+	}
+	if f.flightListen != "" && !engine.ArrowAvailable {
+		return errors.New("--flight-listen requires a build with -tags duckdb_arrow")
 	}
 	log, err := newLogger(f.logLevel, f.logFormat)
 	if err != nil {
@@ -169,8 +174,9 @@ func runClusterService(mode string, args []string, checkOnly bool) (err error) {
 	srv := &server.Server{
 		Log: log, MaxRows: f.maxRows, MaxBody: f.maxBody, Version: version,
 		AuditSQL: f.auditSQL, AuthAuditInterval: f.authAuditInterval, AuthAuditBurst: f.authAuditBurst,
-		MaskSalt: f.maskSalt, ServeSkill: server.SkillOff, MultipleOIDCIssuers: len(issuers) > 1,
-		TrustedProxies: proxies, AuthMaxPending: f.authMaxPending,
+		MaskSalt: f.maskSalt, ServeSkill: server.SkillOff, MCPEnabled: f.mcpEnabled,
+		MultipleOIDCIssuers: len(issuers) > 1,
+		TrustedProxies:      proxies, AuthMaxPending: f.authMaxPending,
 		IPLimiter: limiter(f.ipMaxFail), UserLimiter: limiter(f.userMaxFail),
 		MaxConcurrencyPerUser: f.perUserConc, MaxConcurrencyPerActor: f.perActorConc,
 	}
@@ -292,9 +298,22 @@ func runClusterService(mode string, args []string, checkOnly bool) (err error) {
 		cfg.PeerGateway, cfg.PeerClientName = f.peerGateway, f.peerClientName
 		cfg.RegisterPeerServer = func(ps *http.Server) { peerSrv = ps; ps.TLSConfig = peerTLS }
 	}
-	var listener net.Listener
+	var listener, flightListener net.Listener
+	var flightSrv *grpc.Server
 	if mode == "gateway" {
-		handler, err = srv.GatewayHandler(ctx, cfg)
+		if f.flightListen != "" {
+			flightListener, err = net.Listen("tcp", f.flightListen)
+			if err != nil {
+				return fmt.Errorf("--flight-listen: %w", err)
+			}
+			defer flightListener.Close()
+			if listenerTLS == nil && !flightListener.Addr().(*net.TCPAddr).IP.IsLoopback() {
+				return errors.New("plaintext gateway Flight SQL listener must bind to loopback")
+			}
+			handler, flightSrv, err = srv.GatewayWithFlight(ctx, cfg, listenerTLS, f.flightLimits)
+		} else {
+			handler, err = srv.GatewayHandler(ctx, cfg)
+		}
 		if err != nil {
 			return err
 		}
@@ -322,7 +341,7 @@ func runClusterService(mode string, args []string, checkOnly bool) (err error) {
 	}
 	httpSrv := publicHTTPServer(f.serveFlags, handler)
 	httpSrv.TLSConfig = listenerTLS
-	serveErr := make(chan error, 3)
+	serveErr := make(chan error, 4)
 	var peerListener net.Listener
 	if peerSrv != nil {
 		peerListener, err = net.Listen("tcp", f.peerListen)
@@ -351,6 +370,10 @@ func runClusterService(mode string, args []string, checkOnly bool) (err error) {
 			serveErr <- fmt.Errorf("gateway metrics: %w", metricsSrv.Serve(metricsListener))
 		}()
 		log.Info("gateway metrics listening", "addr", metricsListener.Addr())
+	}
+	if flightSrv != nil {
+		go func() { serveErr <- fmt.Errorf("gateway Flight SQL: %w", flightSrv.Serve(flightListener)) }()
+		log.Info("gateway Flight SQL listening", "addr", flightListener.Addr(), "tls", listenerTLS != nil)
 	}
 	if peerSrv != nil {
 		go func() { serveErr <- fmt.Errorf("gateway peer: %w", peerSrv.ServeTLS(peerListener, "", "")) }()
@@ -390,6 +413,7 @@ func runClusterService(mode string, args []string, checkOnly bool) (err error) {
 	shutdown, cancelShutdown := context.WithTimeout(context.Background(), f.shutdownTimeout)
 	defer cancelShutdown()
 	drained := srv.DrainRequests()
+	flightDone := stopGRPC(shutdown, flightSrv)
 	if mode == "worker" {
 		// Keep the private cancellation route reachable while tracked
 		// execution is draining.
@@ -410,7 +434,7 @@ func runClusterService(mode string, args []string, checkOnly bool) (err error) {
 	}
 	drain, cancelDrain := context.WithTimeout(context.Background(), f.shutdownDrainTimeout)
 	defer cancelDrain()
-	resourcesIdle = waitForShutdown(drain, drained)
+	resourcesIdle = waitForShutdown(drain, drained, flightDone)
 	if !resourcesIdle {
 		return errors.Join(err, drain.Err())
 	}

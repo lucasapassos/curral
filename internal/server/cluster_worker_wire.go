@@ -76,6 +76,30 @@ func workerEnvelope(data jsontext.Value, call *clusterCall, cancel bool) bool {
 	switch call.Op {
 	case "query":
 		return workerFields(fields["args"], "sql params database format dry_run max_rows")
+	case "prepare":
+		return workerFields(fields["args"], "sql database")
+	case "flight_query":
+		if !workerFields(fields["args"], "sql database params") {
+			return false
+		}
+		params, ok := fields["args"].(map[string]any)["params"].([]any)
+		if !ok || len(params) == 0 {
+			return false
+		}
+		for _, param := range params {
+			// Handles omit empty values, including empty strings and blobs.
+			if workerFields(param, "t") {
+				switch param.(map[string]any)["t"] {
+				case "null", "string", "bytes":
+					continue
+				}
+				return false
+			}
+			if !workerFields(param, "t v") || param.(map[string]any)["t"] == "null" {
+				return false
+			}
+		}
+		return true
 	case "partition":
 		if !workerFields(fields["args"], "job_id index job timeout_ns") {
 			return false

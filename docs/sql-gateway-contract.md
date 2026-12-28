@@ -20,8 +20,14 @@ and its clients keep their current defaults.
 - Expose authenticated `POST /v1/query` (including `dry_run`), `GET /v1/schema`,
   `GET /v1/databases` and `GET /v1/capabilities`. Answer capabilities locally
   with `surfaceIntro`, docs disabled and the common build's formats. Each
-  other call goes whole to one worker. No public worker routes, docs, agent,
-  MCP, Flight, writes, session affinity or distributed SQL plans.
+  other call goes whole to one worker. No public worker routes, docs, built-in
+  chat, writes or distributed SQL plans. The separate optional
+  [Flight listener](sql-gateway-flight.md) shares gateway admission.
+  Any reverse proxy and cross-connection affinity are operator-managed.
+- With `--mcp`, serve authenticated [`POST /mcp`](agents.md#mcp-on-a-gateway)
+  on the gateway HTTP listener. The four tools use capabilities, schema
+  and query handlers in process, including the existing dry-run path.
+  No MCP session affinity or additional worker listener is required.
 - With `--partition-jobs`, add authenticated [`POST /v1/jobs`](sql-gateway.md#partition-jobs).
   Each job generates bounded independent reads of a single snapshot.
   Job definitions are local gateway configuration outside the cluster

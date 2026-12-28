@@ -45,7 +45,7 @@ epoch=$("${k[@]}" exec curral-quota-0 -c epoch -- \
 ```
 
 If the epoch file is still pending, repeat the read before installing the
-application. Verify queries and quotas through both gateways. Route clients
+application. Verify queries and quotas through both gateways. Route HTTP clients
 to HTTPS Service `curral:8443`. Headless Services publish unready addresses
 for discovery. Keep them and the internal quota endpoint private.
 
@@ -56,6 +56,30 @@ and GitOps scale overrides. Keep each gateway StatefulSet at one replica.
 `domain` and `forecastBudget` correspond to the renderer's DNS suffix and
 forecast worker-seconds per minute. Choose at most one of `hold` and
 `predictive`. See [values.yaml](values.yaml) for defaults.
+
+## Gateway MCP
+
+Set `--set gateway.mcp=true` to pass `--mcp` to gateways only. This enables
+authenticated Streamable HTTP at `POST /mcp` on `curral:8443`. It defaults
+to off and needs no extra port or session affinity. Allow the path only
+for intended clients at your HTTP ingress.
+
+## Experimental Flight SQL
+
+With Arrow-enabled gateway and worker images, set `--set gateway.flightPort=31337`
+on the application release. This adds `--flight-listen :31337` to each gateway
+and names the port `flight` on its private headless Service. Choose 1024–65535
+except 8443, 9090 and 9543. The default of zero omits both the flag and port.
+With `config.serviceFiles`, leave `gateway.flight.listen` empty in `gateway.yaml`
+and configure Flight limits there. A nonzero chart port overrides the file
+address. At zero an explicit file address can still open a Pod listener.
+
+Only HTTP, including Arrow IPC, can use the shared `curral:8443` endpoint
+without affinity. Target `curral-0-gateway:31337` and, for two gateways,
+`curral-1-gateway:31337` separately within the namespace. Follow the
+[external proxy routing guidance](../../deploy/kubernetes/README.md#experimental-flight-sql)
+to pin every channel of a session to one process. The chart installs no
+proxy or affinity mechanism.
 
 ## Sizing and configuration
 
@@ -128,18 +152,18 @@ workers:
 
 ## Released images
 
-Download `curral-0.12.0.tgz` and `SHA256SUMS` from the
-[GitHub release](https://github.com/lucasapassos/curral/releases/tag/v0.12.0)
+Download `curral-0.13.0.tgz` and `SHA256SUMS` from the
+[GitHub release](https://github.com/lucasapassos/curral/releases/tag/v0.13.0)
 and verify the chart checksum. Set these values in the deployment profile
 to use published images in place of the local lab builds.
 
 ```yaml
 image:
   repository: lucasapassos/curral
-  tag: v0.12.0-cluster
+  tag: v0.13.0-cluster
 operatorImage:
   repository: lucasapassos/curral
-  tag: v0.12.0-operator
+  tag: v0.13.0-operator
 ```
 
 Use the same release on all nodes. Supply the required Secrets, snapshot

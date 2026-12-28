@@ -35,6 +35,10 @@ class Chart(unittest.TestCase):
     def test_parity(self):
         cases = [
             ({}, []),
+            ({"gateway": {"mcp": True}}, ["--mcp"]),
+            ({"gateway": {"flightPort": 31337}}, ["--flight-port", "31337"]),
+            ({"gateway": {"replicas": 2, "flightPort": 32000, "mcp": True}, "quota": {"epoch": EPOCH}},
+             ["--gateways", "2", "--epoch", EPOCH, "--flight-port", "32000", "--mcp"]),
             ({"workers": {"interactive": {"min": 1, "max": 4, "autoscaling": {"min": 2, "max": 3}},
                           "batch": {"min": 2, "autoscaling": {"enabled": False, "max": 8}}}},
              ["--interactive-warm", "1", "--interactive-max", "3", "--batch-warm", "1", "--batch-max", "2"]),
@@ -198,7 +202,8 @@ class Chart(unittest.TestCase):
 
     def test_peer_and_store_credentials(self):
         result = render(dict(quota=dict(ETCD, etcdAuthToken=True),
-                             gateway=dict(replicas=2, peerOverflow=True), certManager=CERTS))
+                             gateway=dict(replicas=2, peerOverflow=True, flightPort=31337),
+                             config=dict(serviceFiles=True), certManager=CERTS))
         result.check_returncode()
         docs = list(yaml.safe_load_all(result.stdout))
         sets = {r["metadata"]["name"]: r["spec"]["template"]["spec"] for r in docs if r["kind"] == "StatefulSet"}
@@ -209,6 +214,11 @@ class Chart(unittest.TestCase):
             name = f"curral-{i}-gateway"
             args = sets[name]["containers"][0]["args"]
             self.assertIn(f"https://curral-{1-i}-gateway.{NS}.svc.cluster.local:9543", args)
+            self.assertEqual(args[args.index("--config") + 1], "/config/gateway.yaml")
+            self.assertEqual(args[args.index("--flight-listen") + 1], ":31337")
+            service = next(d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == name)
+            self.assertEqual({p["name"]: p["port"] for p in service["spec"]["ports"]},
+                             {"https": 8443, "peer": 9543, "flight": 31337})
             self.assertNotIn("/etcd/token", args)
             cert = next(d for d in docs if d["kind"] == "Certificate" and d["metadata"]["name"] == name + "-peer")
             self.assertEqual(cert["spec"]["dnsNames"], [f"{name}.{NS}.svc.cluster.local"])
@@ -273,6 +283,8 @@ class Chart(unittest.TestCase):
 
     def test_rejections(self):
         for value in ["gateway.replicas=2", "gateway.replicas=3", "quota.epoch=bad",
+                      "gateway.flightPort=1023", "gateway.flightPort=65536", "gateway.flightPort=8443",
+                      "gateway.flightPort=9090", "gateway.flightPort=9543", "gateway.flightPort=true", "gateway.mcp=yes",
                       "workers.batch.min=3", "workers.batch.max=33", "workers.interactive.min=0",
                       "workers.batch.autoscaling.min=3", "workers.batch.autoscaling.max=0",
                       "workers.batch.autoscaling.enabled=yes", "workers.interactive.engine.threads=0",

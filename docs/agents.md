@@ -41,7 +41,7 @@ Windsurf, or agents without shell access), curral supports MCP in two modes:
   `CURRAL_EXECUTION_CONTEXT` / `CURRAL_CALLER_CONTEXT`, accepting raw JSON or
   unpadded base64url) attach delegation or audit-only caller headers to tool
   calls without sending them to `/v1/capabilities`.
-- **Streamable HTTP (`--mcp` -> `POST /mcp`):** served directly by `curral serve`
+- **Streamable HTTP (`--mcp` -> `POST /mcp`):** served by `curral serve` or `curral gateway`
   under the same authentication, brute-force lockouts, execution delegation
   (`X-Curral-Execution-Context`), OPA policy, row filters, column masks and
   fail-closed audit log as `/v1/*`. Buffered in-process API responses are
@@ -83,9 +83,43 @@ delegating key writes only with `docs_write`. In the
 [built-in chat agent](agent.md) the same tools never write: the change is
 proposed to the person, who approves or rejects it.
 
+## MCP on a gateway
+
+Starting with v0.13.0, set `gateway.mcp: true` in the
+[gateway profile](settings.md#gateway-and-workers), pass `--mcp` or set
+`CURRAL_MCP=true` on the gateway. Restart it and point the HTTP client at
+the public HTTPS URL ending in `/mcp`. This endpoint is disabled by default
+and works without an Arrow build. The stdio bridge continues to call
+`/v1/*` directly and can use a gateway without enabling `/mcp`.
+
+Authenticate every request, including `initialize` and `tools/list`. A
+reverse proxy can balance independent requests across equivalent gateways
+without a session cookie. Preserve authorization, execution and caller
+headers. Avoid replaying a running query after a disconnect.
+
+The gateway offers exactly four tools. `curral_capabilities` runs locally.
+`curral_schema`, `curral_dry_run` and `curral_query` use the same admission,
+read-only snapshot, worker authorization and audit as their HTTP equivalents.
+Tool results are JSON text. Use `max_rows`, aggregate results or use HTTP
+Arrow IPC for large exports. Check `result.isError` and any incomplete
+result warning even if the HTTP status is 200.
+
+To check discovery with a client that already has credentials configured,
+send this JSON body to `POST /mcp` with `Content-Type: application/json`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+```
+
+Use a dedicated identity in
+[`gateway.workloads.agents`](sql-workloads.md) to reserve capacity. The
+protocol alone does not put a caller in the agent class. Delegated requests
+are charged to the authenticated key. Built-in chat and document tools
+remain standalone features.
+
 ## Zero install: the server hands out the skill
 
-Every running server serves the skill's documentation at `GET /skill/...`
+By default, a standalone server serves the skill's documentation at `GET /skill/...`
 without authentication, and `GET /` describes the server to a client that
 has only its URL: version, endpoints, authentication, and the exact command
 to install the skill. Give an agent nothing but the URL and it can bootstrap

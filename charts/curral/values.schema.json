@@ -73,6 +73,16 @@
           "minimum": 1,
           "maximum": 2
         },
+        "mcp": {
+          "type": "boolean"
+        },
+        "flightPort": {
+          "type": "integer",
+          "oneOf": [
+            {"enum": [0]},
+            {"minimum": 1024, "maximum": 65535, "not": {"enum": [8443, 9090, 9543]}}
+          ]
+        },
         "journal": {
           "type": "boolean"
         },

@@ -1,26 +1,78 @@
-# Flight SQL listener affinity
+# Arrow and Flight SQL on the gateway
 
-The [SQL gateway](sql-gateway.md) and its workers serve HTTP only. Flight
-SQL remains an optional standalone service on `curral serve --flight-listen`
-with an Arrow build. It uses that server's authentication, policy, limits,
-engine and audit configuration. Its executions do not enter the gateway
-quota ledger or worker pools. Keep Flight disabled where all SQL must
-pass through gateway admission. There is no Flight HA router or shared
-execution state.
+For v0.12.0 and earlier, Flight SQL is available only on `curral serve`.
+The experimental [gateway](sql-gateway.md) adds a separate opt-in gRPC
+listener for read-only Flight SQL. Use an Arrow build on every node.
+
+| Client | Public endpoint | Execution |
+| --- | --- | --- |
+| HTTP client requesting Arrow IPC | Gateway `POST /v1/query` with `"format":"arrow"` | One worker per statement |
+| Flight SQL driver | Gateway Flight port over gRPC | One worker per statement, sharing HTTP admission and quotas |
+| Standalone Flight SQL driver | `curral serve --flight-listen` | Local engine with its own limits and audit |
+
+HTTP Arrow clients need no extra port. For JDBC or ADBC, merge this block
+into the existing `gateway` mapping in [the gateway profile](settings.md#gateway-and-workers).
+Keep the discovery, workload, authentication and TLS settings.
+
+```yaml
+gateway:
+  flight:
+    listen: 127.0.0.1:31337
+```
+
+An empty listen address disables Flight. The equivalent flag is
+`--flight-listen`. Use the gateway's public TLS certificate for the client
+hostname. Keep the worker CA and private mTLS credentials separate.
+Check the effective [settings](settings-reference.md) with
+`curral config show --config edge/curral.yaml` before restarting.
+
+The gateway owns the login, tickets and cancellation registry. Independent
+reads in one session can run on different workers. Workers continue to
+authorize each query against the same immutable snapshot, apply row
+filters and masks, and stream results back through the gateway. Keep
+writes, temporary session objects and remote catalogs off this endpoint.
+
+## Capacity and limits
+
+- HTTP, MCP and Flight share worker admission. A prepared read uses one
+  dispatch for inspection and another for execution. The worker authorizes
+  the query again at execution. Bind one parameter set per read. Flight
+  updates and transactions are disabled.
+- Flight uses the receiving gateway's workers even when HTTP peer overflow
+  is enabled. A full pool can refuse a fetch. Keep enough local capacity
+  for sessions pinned to each gateway.
+- The gateway limits an individual Arrow IPC message to 16 MiB of metadata
+  and 256 MiB of body data. Buffered worker metadata and error responses
+  are capped at 64 MiB. These internal bounds are separate from the public
+  gRPC receive limit and the SQL request body limit.
+- Consume the stream to completion and check the final gRPC status. A
+  row limit can return a successful partial result with the
+  `x-curral-error: row limit reached` trailer. Discard results on transport
+  or worker errors, even when some record batches have already arrived.
 
 ## Pin the endpoint
 
-Use a direct address or an external TCP proxy with TLS passthrough and a
-fixed backend per advertised address. For example, map port 31337 to A
-and 31338 to B. Use a server certificate valid for the client-facing
-hostname. Choose the address before login and use it for every connection
-in the session, including separate channels for fetching and cancelling.
-Preserve gRPC over HTTP/2, authentication, delegation metadata and cookies.
-Keep the listener private and configure audit on each standalone server.
+An external reverse proxy is optional and supplied by the operator. It
+can balance independent HTTP requests, including Arrow IPC responses,
+across healthy gateways without session affinity. For Flight SQL, configure
+**session stickiness** at the proxy. Route every RPC of a session to the
+same gateway process, including new connections opened to fetch results
+or cancel work. Worker selection remains independent for each query.
 
-Disable retries, hedging and automatic failover. Round robin per RPC or
-per TCP connection can split a session. If A becomes unavailable, fail
-its route closed. A proxy cannot move active work to B.
+- **TCP with TLS passthrough.** A simple configuration maps port 31337
+  to A and 31338 to B. Choose a healthy address before login and keep
+  using it for the session. A connection alone only pins that connection.
+- **HTTP/2 with TLS termination.** Use a gRPC-aware proxy with HTTP/2 to
+  the upstream, verified upstream TLS and a stable backend selection across
+  channels. Preserve authorization, delegation metadata, cookies, trailers
+  and cancellation. Disable response buffering and check stream timeouts.
+  Verify that the particular driver carries any affinity marker on every
+  RPC. A catalog cookie alone cannot identify a session.
+
+Do not replay, hedge or transparently reroute Flight calls. If A fails,
+send **new sessions** to B. A fresh login on B cannot retrieve an old
+stream or cancel a query on A. A shared quota coordinator accounts for
+capacity across gateways but stores no Flight sessions.
 
 ## What happens on a routing error
 
@@ -62,5 +114,5 @@ For validation, run the listener and identity tests together with the
 single-listener regression suite from the repository root.
 
 ```sh
-go test -tags duckdb_arrow -count=1 -run 'Flight' ./internal/server
+go test -tags duckdb_arrow -count=1 -run 'Flight|TestClusterMCP' ./internal/server ./cmd/curral
 ```

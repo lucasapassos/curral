@@ -311,9 +311,36 @@ class Reconcile(unittest.TestCase):
 class Manifest(unittest.TestCase):
     def test_reject_unsafe_options(self):
         for flags in (["--gateways", "2"], ["--batch-max", "33"], ["--interactive-warm", "2"],
+                      ["--flight-port", "1023"], ["--flight-port", "65536"], ["--flight-port", "8443"],
+                      ["--flight-port", "9090"], ["--flight-port", "9543"],
                       ["--domain", "bad/name"], ["--hold", "--predictive"]):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 parse(BASE + flags)
+
+    def test_optional_gateway_endpoints(self):
+        base = BASE + ["--gateways", "2", "--epoch", "a" * 32]
+        for options in ([], ["--mcp"], ["--flight-port", "31337"], ["--mcp", "--flight-port", "31337"]):
+            objects = list(render(parse(base + options)))
+            services = {o["metadata"]["name"]: o["spec"] for o in objects if o["kind"] == "Service"}
+            self.assertEqual(services["curral"]["ports"], [{"port": 8443, "targetPort": 8443}])
+            for obj in objects:
+                if obj["kind"] != "StatefulSet":
+                    continue
+                name = obj["metadata"]["name"]
+                args = obj["spec"]["template"]["spec"]["containers"][0]["args"]
+                service = services[name]
+                gateway = name.endswith("-gateway")
+                self.assertEqual("--mcp" in args, gateway and "--mcp" in options)
+                if gateway and "--flight-port" in options:
+                    self.assertEqual(args[args.index("--flight-listen") + 1], ":31337")
+                    self.assertEqual(service["selector"], {"app": name})
+                    self.assertEqual(service["clusterIP"], "None")
+                    self.assertEqual(service["ports"], [
+                        dict(name="https", port=8443, targetPort=8443),
+                        dict(name="flight", port=31337, targetPort=31337)])
+                else:
+                    self.assertNotIn("--flight-listen", args)
+                    self.assertEqual(len(service["ports"]), 1)
 
     def test_shared_revision_disjoint_inventory_and_scoped_credentials(self):
         args = parse(BASE + ["--gateways", "2", "--epoch", "a" * 32])

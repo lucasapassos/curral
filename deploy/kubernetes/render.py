@@ -135,8 +135,11 @@ def shard(args, index, common):
                         {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}},
                         {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}
                     ]}}])
+    endpoints = ["--mcp"] if args.mcp else []
+    if args.flight_port:
+        endpoints.extend(["--flight-listen", f":{args.flight_port}"])
     gateway = container("gateway", args.image, [
-        "gateway", *common, "--listen", ":8443", "--metrics-listen", "127.0.0.1:9090",
+        "gateway", *common, "--listen", ":8443", *endpoints, "--metrics-listen", "127.0.0.1:9090",
         "--tls-cert", "/tls/public.pem", "--tls-key", "/tls/public.key",
         "--cluster-cert", "/tls/gateway.pem", "--cluster-key", "/tls/gateway.key",
         "--worker-file", "/inventory/workers.json", "--queue-per-class", "16",
@@ -156,7 +159,12 @@ def shard(args, index, common):
                                   "periodSeconds": 5, "failureThreshold": 1, "timeoutSeconds": 4}
     affinity = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
         {"topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": {"curral-role": "gateway"}}}]}}
-    yield service(name, ns, 8443, headless=True)
+    endpoint = service(name, ns, 8443, headless=True)
+    if args.flight_port:
+        ports = endpoint["spec"]["ports"]
+        ports[0]["name"] = "https"
+        ports.append(dict(name="flight", port=args.flight_port, targetPort=args.flight_port))
+    yield endpoint
     yield stateful(name, ns, [gateway, operator], volumes, gateway=True, serviceAccountName=name,
                    initContainers=[init], audit=not args.fixture, affinity=affinity)
 
@@ -192,6 +200,9 @@ def parse(argv=None):
     parser.add_argument("--operator-image", required=True)
     parser.add_argument("--domain", default="cluster.local")
     parser.add_argument("--gateways", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--mcp", action="store_true", help="enable POST /mcp on gateway HTTPS")
+    parser.add_argument("--flight-port", type=int, default=0,
+                        help="experimental Flight SQL port on each private gateway Service (0 disables)")
     parser.add_argument("--quota-only", action="store_true")
     parser.add_argument("--epoch")
     parser.add_argument("--fixture", action="store_true", help="test only: ConfigMap snapshot and ephemeral audit")
@@ -208,6 +219,8 @@ def parse(argv=None):
         parser.error("invalid namespace or cluster domain")
     if args.epoch is not None and not re.fullmatch("[0-9a-f]{32}", args.epoch):
         parser.error("invalid coordinator epoch")
+    if args.flight_port and (not 1024 <= args.flight_port <= 65535 or args.flight_port in (8443, 9090, 9543)):
+        parser.error("expected --flight-port 0 or 1024..65535 excluding HTTPS, metrics and peer ports")
     if args.gateways > 1 and not (args.epoch or args.quota_only):
         parser.error("multiple gateways require --epoch")
     if not 1 <= args.user_limit <= 128 or (args.hold and args.predictive):

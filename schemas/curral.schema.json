@@ -814,6 +814,36 @@
               },
               "type": "object"
             },
+            "flight": {
+              "additionalProperties": false,
+              "properties": {
+                "listen": {
+                  "description": "experimental public read-only Flight SQL address (empty disables). Uses the gateway public TLS certificate, required outside loopback",
+                  "type": "string"
+                },
+                "maxMessageBytes": {
+                  "description": "maximum bytes in an incoming Flight SQL message",
+                  "type": "integer"
+                },
+                "maxParameterBytes": {
+                  "description": "maximum bytes per Flight SQL parameter stream, also applied separately to decoded parameters",
+                  "type": "integer"
+                },
+                "maxParameterSets": {
+                  "description": "maximum Flight SQL parameter sets (gateway prepared queries accept one set and updates are disabled)",
+                  "type": "integer"
+                },
+                "maxPatternBytes": {
+                  "description": "maximum bytes in a Flight SQL metadata filter pattern",
+                  "type": "integer"
+                },
+                "maxStreams": {
+                  "description": "maximum concurrent streams per Flight SQL connection",
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
             "journal": {
               "description": "private persistent Linux directory for recovering coordinated quota leases. Relative paths resolve beside this YAML file.",
               "minLength": 1,
@@ -827,6 +857,10 @@
             "maxActivePerIdentity": {
               "description": "maximum active requests per authenticated identity (0 disables the cap)",
               "type": "integer"
+            },
+            "mcp": {
+              "description": "enable the Streamable HTTP MCP endpoint at POST /mcp",
+              "type": "boolean"
             },
             "partitionJobs": {
               "description": "local JSON file defining experimental batch jobs (requires dedicated pools). Relative paths resolve beside this YAML file.",

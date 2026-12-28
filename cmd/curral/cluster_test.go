@@ -29,7 +29,7 @@ func TestClusterModeFlags(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if f.auditSQL != "hash" || f.queueTimeout != 0 || f.queryTimeout <= 0 {
+			if f.flightListen != "" || f.mcpEnabled || f.auditSQL != "hash" || f.queueTimeout != 0 || f.queryTimeout <= 0 {
 				t.Fatalf("invalid cluster defaults")
 			}
 			if mode == "gateway" && f.workerOrigins["one"] != "https://localhost:9000" {
@@ -48,6 +48,12 @@ func TestClusterModeFlags(t *testing.T) {
 		{"allowed path", "worker", []string{"--allowed-path=/tmp"}},
 		{"extension dir", "worker", []string{"--extension-dir=/tmp"}},
 		{"queue", "worker", []string{"--queue-timeout=5s"}},
+		{"Flight on worker", "worker", []string{"--flight-listen=127.0.0.1:31337"}},
+		{"Flight limits on worker", "worker", []string{"--flight-max-streams=3"}},
+		{"MCP on worker", "worker", []string{"--mcp"}},
+		{"nonlocal plaintext Flight", "gateway", []string{"--flight-listen=:31337"}},
+		{"bad Flight port", "gateway", []string{"--flight-listen=localhost:grpc"}},
+		{"invalid Flight limits", "gateway", []string{"--flight-listen=[::1]:31337", "--flight-max-message-bytes=0"}},
 		{"public TLS on worker", "worker", []string{"--tls-cert=cert.pem"}},
 		{"bad worker name", "worker", []string{"--gateway-name=*.example.com"}},
 		{"invalid capacity", "worker", []string{"--max-concurrency=0"}},
@@ -153,7 +159,8 @@ func TestClusterSnapshotManifest(t *testing.T) {
 }
 
 func TestClusterRevisionInputs(t *testing.T) {
-	gateway, err := parseClusterFlags("gateway", clusterTestArgs(t, "gateway"))
+	gateway, err := parseClusterFlags("gateway", append(clusterTestArgs(t, "gateway"),
+		"--flight-listen=127.0.0.1:31337", "--flight-max-streams=3", "--mcp"))
 	if err != nil {
 		t.Fatal(err)
 	}

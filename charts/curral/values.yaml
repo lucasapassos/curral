@@ -16,6 +16,10 @@ audit:
   size: 1Gi
 queryTimeout: 60s
 gateway:
+  # Experimental Flight SQL on each private gateway Service only. Zero omits the listener flag and port.
+  flightPort: 0
+  # Streamable HTTP on POST /mcp over the existing HTTPS listener.
+  mcp: false
   resources:
     requests: {cpu: "500m", memory: 512Mi, ephemeral-storage: 1536Mi}
     limits: {cpu: "500m", memory: 512Mi, ephemeral-storage: 1536Mi}

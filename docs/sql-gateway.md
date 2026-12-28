@@ -1,13 +1,15 @@
 # Experimental SQL gateway
 
 Start with one `curral gateway` and multiple `curral worker` processes to run
-independent HTTP reads concurrently. Each SQL statement runs on one worker.
+independent HTTP, [Flight SQL](sql-gateway-flight.md) and
+[MCP](agents.md#mcp-on-a-gateway) reads concurrently.
+Each SQL statement runs on one worker.
 The optional [partition pilot](#partition-jobs) combines multiple statements
 for a named batch aggregate.
 The gateway authenticates callers and reserves capacity. The worker
 inspects and authorizes SQL, applies filters and masks, and streams the
 response back through the gateway. Keep using `curral serve` for the
-standalone API, writes, remote catalogs or Flight SQL.
+standalone API, writes or remote catalogs.
 
 For a file-based deployment, [generate gateway and worker profiles](settings.md#gateway-and-workers).
 Choose [shared workload reservations](sql-workloads.md) for dashboards,
@@ -556,8 +558,9 @@ process configuration staging directory under `TMPDIR`.
 - Keep the existing [HTTP request format](api.md) for `POST /v1/query`,
   including `dry_run`, and `GET /v1/schema`, `/v1/databases` and
   `/v1/capabilities`. Public probes are `/healthz` and `/readyz`. All
-  worker routes, including probes, require mutual TLS. Docs, agent,
-  MCP and Flight SQL are unavailable on these listeners.
+  worker routes, including probes, require mutual TLS. Enable `POST /mcp`
+  on the existing gateway HTTP listener with `--mcp`. Flight SQL uses its
+  own optional gateway port. Documents and built-in chat require standalone.
 - The initial pool accepts local read-only DuckDB files. Omit catalog
   initialization SQL, secrets, catalog extensions, settings and remote storage.
   Workers require a native SELECT and open a read-only transaction.

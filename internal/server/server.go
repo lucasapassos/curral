@@ -847,6 +847,10 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request, p *auth.Principal
 		return
 	}
 	params, err := convertParams(req.Params)
+	if e := workerOf(r.Context()); e != nil && e.flightParams != nil {
+		params = e.flightParams
+		ev.ParamsCount = len(params)
+	}
 	if err != nil {
 		reject(http.StatusBadRequest, err.Error())
 		return
