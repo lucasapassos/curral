@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -22,6 +24,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	duckdb "github.com/duckdb/duckdb-go/v2"
 
+	"github.com/lucasapassos/curral/internal/audit"
 	"github.com/lucasapassos/curral/internal/catalogcache"
 	"github.com/lucasapassos/curral/internal/config"
 )
@@ -42,6 +45,10 @@ type Options struct {
 	// SchemaCacheTTL is how long a schema listing (Schema) is reused before
 	// it is reloaded in the background; 0 loads it on every call.
 	SchemaCacheTTL time.Duration
+	// AuditHistory enables the query_history view over a Parquet audit sink.
+	AuditHistory *audit.SinkConfig
+	// Running supplies the request snapshot for the running_queries view.
+	Running func() []audit.Event
 	// TableHistory is the file that remembers dropped and replaced table
 	// names across restarts; empty keeps them in memory.
 	TableHistory string
@@ -96,6 +103,8 @@ type Engine struct {
 	stored         storedDynamicSQL
 	readEffects    storedDynamicSQL // worker-only exclusions from immutable catalog definitions
 	log            *slog.Logger
+	auditDB        *sql.DB
+	auditScopes    sync.Map // request nonce -> *auditExecution, only during authorized execution
 }
 
 // Open creates the DuckDB instance, mounts the catalog and locks it down.
@@ -129,6 +138,10 @@ func Open(ctx context.Context, cat *config.Catalog, opts Options, log *slog.Logg
 		log:            log,
 	}
 	for _, d := range cat.Databases {
+		if e.auditTablesEnabled() && strings.EqualFold(d.Name, auditCatalog) {
+			e.Close()
+			return nil, fmt.Errorf("catalog %q is reserved for the audit tables", d.Name)
+		}
 		e.databases = append(e.databases, DatabaseInfo{Name: d.Name, Type: d.Type(), Schema: d.DefaultSchema(), ReadOnly: d.ReadOnly()})
 		e.known[strings.ToLower(d.Name)] = d.Name
 		e.schemas[d.Name] = d.DefaultSchema()
@@ -136,6 +149,11 @@ func Open(ctx context.Context, cat *config.Catalog, opts Options, log *slog.Logg
 			// e.g. ICEBERG_SCAN: these plan nodes carry no table name.
 			e.scanFuncs[d.Type()+"_scan"] = true
 		}
+	}
+	if e.auditTablesEnabled() {
+		e.databases = append(e.databases, DatabaseInfo{Name: auditCatalog, Type: "duckdb", Schema: auditSchema, ReadOnly: true})
+		e.known[auditCatalog] = auditCatalog
+		e.schemas[auditCatalog] = auditSchema
 	}
 	cat, err = e.startCaches(cat)
 	if err != nil {
@@ -311,12 +329,17 @@ func (e *Engine) boot(ctx context.Context, cat *config.Catalog) error {
 		}
 	}
 	stmts = append(stmts, catStmts...)
+	beforeHardening := len(stmts)
 	stmts = append(stmts, e.hardening(cat)...)
-
 	for i, s := range stmts {
 		if i == checkAt {
 			if err := e.findStoredDynamicSQL(ctx, conn); err != nil {
 				return fmt.Errorf("boot: checking views and macros for dynamic SQL: %w", err)
+			}
+		}
+		if i == beforeHardening {
+			if err := e.bootAuditTables(ctx, conn); err != nil {
+				return err
 			}
 		}
 		if n := i - firstInit; n >= 0 && n < len(cat.InitSQL) {
@@ -373,6 +396,9 @@ func toAny(ss []string) []any {
 
 func (e *Engine) Close() error {
 	err := e.db.Close()
+	if e.auditDB != nil {
+		err = errors.Join(err, e.auditDB.Close())
+	}
 	for _, p := range e.caches {
 		p.Close()
 	}
@@ -400,6 +426,10 @@ type Request struct {
 	// per-role limit from the policy). The engine's QueryTimeout still caps
 	// the whole request.
 	ExecTimeout *time.Duration
+	// OnQueued runs before waiting for an engine slot. OnExecute runs
+	// immediately before executing the authorized, prepared statement.
+	OnQueued  func()
+	OnExecute func()
 	// EmitArrow, when set, replaces emit: the result is handed over as Arrow
 	// record batches, converted by DuckDB a whole vector at a time.
 	EmitArrow func(array.RecordReader) error
@@ -574,6 +604,12 @@ func (e *Engine) Query(ctx context.Context, req Request,
 		// after which its own metadata functions fail for everyone.
 		return &QueryError{errors.New("sql is not valid UTF-8")}
 	}
+	if e.auditTablesEnabled() {
+		lower := strings.ToLower(req.SQL)
+		if strings.Contains(lower, historyScan) || strings.Contains(lower, runningScan) {
+			return fmt.Errorf("%w: use the audit views in curral.system", ErrForbidden)
+		}
+	}
 	if strings.ContainsRune(req.SQL, 0) {
 		return &QueryError{errors.New("sql contains a NUL byte")}
 	}
@@ -593,7 +629,7 @@ func (e *Engine) Query(ctx context.Context, req Request,
 		*d += now.Sub(mark)
 		mark = now
 	}
-	err := e.acquire(ctx)
+	err := e.acquireWithWait(ctx, req.OnQueued)
 	lap(&tm.Queue)
 	if err != nil {
 		return err
@@ -667,7 +703,11 @@ func (e *Engine) Query(ctx context.Context, req Request,
 				}
 			}()
 		}
-		if err := setSessionVariables(ctx, c, req.User, req.Issuer, req.Roles, req.IdentityJSON); err != nil {
+		var auditID string
+		if e.auditTablesEnabled() {
+			auditID = rand.Text()
+		}
+		if err := setSessionVariables(ctx, c, req.User, req.Issuer, req.Roles, req.IdentityJSON, auditID); err != nil {
 			return err
 		}
 		// Prepare (not PrepareContext): it refuses multi-statement input
@@ -736,6 +776,9 @@ func (e *Engine) Query(ctx context.Context, req Request,
 		if ddl {
 			change = tableChangeOf(req.SQL, insp.Targets)
 		}
+		if e.auditTablesEnabled() && auditCatalogWrite(req.SQL, database, insp) {
+			return fmt.Errorf("%w: the curral catalog is read-only", ErrForbidden)
+		}
 		err = authorize(ctx, insp)
 		lap(&tm.Authorize)
 		if err != nil {
@@ -789,6 +832,19 @@ func (e *Engine) Query(ctx context.Context, req Request,
 
 		if !staged {
 			startExecution()
+		}
+		// Publish the scope only for execution. The statement bound during
+		// inspection carries the request nonce but cannot read audit data yet.
+		if scope := newAuditExecution(execCtx, insp); scope != nil && auditID != "" {
+			defer scope.close()
+			e.auditScopes.Store(auditID, scope)
+			defer e.auditScopes.Delete(auditID)
+		}
+		if req.OnExecute != nil {
+			if err := execCtx.Err(); err != nil {
+				return err
+			}
+			req.OnExecute()
 		}
 		if req.EmitArrow != nil {
 			rr, err := queryArrow(execCtx, c, execSQL, args)
@@ -994,7 +1050,7 @@ func (e *Engine) expandRef(ctx context.Context, c *duckdb.Conn, name, database s
 
 // setSessionVariables initializes the caller's session before any user SQL
 // is prepared. The connection is new for each request.
-func setSessionVariables(ctx context.Context, c *duckdb.Conn, user, issuer string, roles []string, identity string) error {
+func setSessionVariables(ctx context.Context, c *duckdb.Conn, user, issuer string, roles []string, identity, auditID string) error {
 	if strings.ContainsRune(user, 0) || strings.ContainsRune(issuer, 0) || strings.ContainsRune(identity, 0) {
 		return &QueryError{errors.New("caller metadata contains a NUL byte")}
 	}
@@ -1013,14 +1069,22 @@ func setSessionVariables(ctx context.Context, c *duckdb.Conn, user, issuer strin
 		list = "[]::VARCHAR[]"
 	}
 	// One round trip; the statements are built here, not from user input.
+	var auditVar string
+	if auditID != "" {
+		auditVar = "; SET VARIABLE curral_audit_id = " + quoteString(auditID)
+	}
 	_, err = c.ExecContext(ctx, "SET VARIABLE curral_user = "+quoteString(user)+
 		"; SET VARIABLE curral_issuer = "+quoteString(issuer)+
 		"; SET VARIABLE curral_roles = "+list+
-		"; SET VARIABLE curral_identity = "+quoteString(identity), nil)
+		"; SET VARIABLE curral_identity = "+quoteString(identity)+auditVar, nil)
 	return err
 }
 
 func (e *Engine) acquire(ctx context.Context) error {
+	return e.acquireWithWait(ctx, nil)
+}
+
+func (e *Engine) acquireWithWait(ctx context.Context, onWait func()) error {
 	select {
 	case e.sem <- struct{}{}:
 		return nil
@@ -1031,6 +1095,9 @@ func (e *Engine) acquire(ctx context.Context) error {
 	}
 	e.waiting.Add(1)
 	defer e.waiting.Add(-1)
+	if onWait != nil {
+		onWait()
+	}
 	t := time.NewTimer(e.opts.QueueTimeout)
 	defer t.Stop()
 	select {

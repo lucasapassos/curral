@@ -48,10 +48,12 @@ const (
 const DefaultAuthMaxPending = 1024
 
 type Server struct {
-	Engine  *engine.Engine
-	Log     *slog.Logger
-	MaxRows int64
-	MaxBody int64
+	auditMode atomic.Pointer[string]
+	Engine    *engine.Engine
+	Log       *slog.Logger
+	Events    *Events // nil disables query lifecycle tracking
+	MaxRows   int64
+	MaxBody   int64
 
 	Metrics *metrics.Metrics        // nil disables metrics
 	OIDC    auth.TokenAuthenticator // nil disables bearer JWTs
@@ -343,6 +345,9 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) apiRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/capabilities", s.authedOn(surfaceIntro, s.capabilities))
 	mux.HandleFunc("POST /v1/query", s.authed(s.query))
+	if s.Events.streaming() {
+		mux.HandleFunc("GET /v1/events", s.eventsHandler())
+	}
 	mux.HandleFunc("GET /v1/databases", s.authed(s.databases))
 	mux.HandleFunc("GET /v1/schema", s.authed(s.schema))
 	mux.HandleFunc("GET /healthz", s.health)
@@ -724,12 +729,22 @@ func (s *Server) event(c caller, kind string, p *auth.Principal) *audit.Event {
 	return ev
 }
 
+// AuditSQLMode returns the active SQL privacy mode across logging reloads.
+func (s *Server) AuditSQLMode() string {
+	if mode := s.auditMode.Load(); mode != nil {
+		return *mode
+	}
+	return s.AuditSQL
+}
+
+func (s *Server) SetAuditSQLMode(mode string) { s.auditMode.Store(&mode) }
+
 // setSQL records the statement according to the audit SQL mode. The hash is
 // always kept so a known statement can be matched later.
 func (s *Server) setSQL(ev *audit.Event, sql string) {
 	sum := sha256.Sum256([]byte(sql))
 	ev.SQLSHA256 = hex.EncodeToString(sum[:])
-	switch s.AuditSQL {
+	switch s.AuditSQLMode() {
 	case AuditSQLFull:
 		ev.SQL = sql
 	case AuditSQLHash:
@@ -1051,7 +1066,26 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		heldLimit        int64
 		execTimeout      time.Duration
 		timing           engine.Timing
+		decision         string
+		decidedBy        string
+		lifecycle        *queryLifecycle
+		onQueued         func()
+		onExecute        func()
 	)
+	finishLifecycle := func() {
+		if lifecycle != nil {
+			lifecycle.finish(ctx, run, rows, bytes, timing, time.Since(start), decision, decidedBy)
+			lifecycle = nil
+		}
+	}
+	if s.Events != nil && !q.dryRun && q.describe == nil {
+		lifecycle = s.queryLifecycle(ev, q.sql, p.Caller == nil)
+		if lifecycle.stream {
+			onQueued = func() { lifecycle.phase("queued") }
+		}
+		onExecute = func() { lifecycle.start(run.insp) }
+		defer finishLifecycle()
+	}
 	defer func() {
 		if heldGroup != "" {
 			s.groups.release(heldGroup)
@@ -1065,6 +1099,8 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 		err := fmt.Errorf("%w (limit %d for %s)", errConcurrency, limit, group)
 		run.err = err
 		run.status = http.StatusTooManyRequests
+		decision, decidedBy = "error", "concurrency"
+		finishLifecycle()
 		total := time.Since(start)
 		logAttrs := []any{
 			"request_id", ev.RequestID, "user", p.Name, "issuer", p.Issuer, "status", run.status,
@@ -1290,8 +1326,8 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 			}
 		}
 		return s.Engine.Query(ctx, engine.Request{
-			ReadOnly:  workerOf(ctx) != nil,
-			EmitArrow: emitArrow, Describe: q.describe,
+			ReadOnly: workerOf(ctx) != nil,
+			OnQueued: onQueued, OnExecute: onExecute, EmitArrow: emitArrow, Describe: q.describe,
 			SQL: q.sql, Params: q.params, Database: q.database, Timing: &timing, ExecTimeout: &execTimeout,
 			Protect: &enforcement, User: p.Name, Issuer: p.Issuer, Roles: sqlRoles, Identity: userGroup(p), IdentityJSON: identityJSON(p.Identity),
 			MaskSalt: s.MaskSalt, DryRunNames: dryRunNames,
@@ -1312,6 +1348,17 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 	if err != nil && !q.sink.started() {
 		run.status = statusOf(err, run.policyE)
 	}
+	decision, decidedBy = decisionOf(err, run.allowed, run.policyCalled, run.policyE, auditE)
+	if throttled || errors.Is(err, errQuotaUnavailable) {
+		decision, decidedBy = "error", "concurrency"
+	}
+	if throttled {
+		s.Metrics.Throttled()
+	}
+	if protectionDenied {
+		decision, decidedBy = "deny", "protection"
+	}
+	finishLifecycle()
 
 	attrs := []any{
 		"request_id", ev.RequestID, "user", p.Name, "issuer", p.Issuer, "status", run.status, "type", run.insp.StatementType,
@@ -1335,16 +1382,6 @@ func (s *Server) runQuery(ctx context.Context, p *auth.Principal, ev *audit.Even
 	}
 	s.Log.Info(ev.Event, attrs...)
 
-	decision, decidedBy := decisionOf(err, run.allowed, run.policyCalled, run.policyE, auditE)
-	if throttled || errors.Is(err, errQuotaUnavailable) {
-		decision, decidedBy = "error", "concurrency"
-	}
-	if throttled {
-		s.Metrics.Throttled()
-	}
-	if protectionDenied {
-		decision, decidedBy = "deny", "protection"
-	}
 	policyResult := ""
 	switch {
 	case run.allowed:

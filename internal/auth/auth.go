@@ -28,6 +28,8 @@ type Principal struct {
 	Name   string
 	Roles  []string
 	Method string // basic, api_key, jwt
+	// ExpiresAt bounds long-lived requests for credentials with an expiry.
+	ExpiresAt time.Time
 	// Issuer is the verified OIDC issuer for JWT principals.
 	Issuer string
 	// requireIdentityIssuer is set when JWTs from several issuers are accepted.
@@ -114,7 +116,7 @@ func New(users *config.Users, ttl time.Duration) *Authenticator {
 		if k.Delegation {
 			allowedRoles = slices.Clone(k.AllowedRoles)
 		}
-		a.keys[h] = apiKey{p: &Principal{Name: k.Name, Roles: k.Roles, Method: MethodAPIKey,
+		a.keys[h] = apiKey{p: &Principal{Name: k.Name, Roles: k.Roles, Method: MethodAPIKey, ExpiresAt: exp,
 			Delegation: k.Delegation, Attributes: k.Attributes, DocsWrite: k.Delegation && k.DocsWrite,
 			AllowedRoles: allowedRoles, ActorMaxConcurrency: k.MaxConcurrency}, expires: exp}
 	}

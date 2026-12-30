@@ -91,6 +91,7 @@ container so the host's port publishing and container networking work.
 | `--oidc-skew` | 30s | clock tolerance for `exp`/`nbf` |
 | `--oidc-require-email-verified` | true | with `--oidc-user-claim email`, requires `email_verified=true` |
 | `--oidc-hosted-domain` | (any) | accept only tokens with this `hd` claim (Google Workspace domain), repeatable, for `--oidc-issuer`; with `--oidc-providers` set `hosted_domains` in the file |
+| `--logging` | (off) | [Logging YAML](logging.md) for audit destinations, SSE and SQL history |
 | `--audit-log` | (off) | JSONL audit file; `-` = stdout; `SIGHUP` reopens it |
 | `--audit-sql` | `redacted` | SQL text in the audit log: `redacted`, `full` or `hash` |
 | `--audit-queue` | 4096 | in-memory events waiting to be written |

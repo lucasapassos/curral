@@ -174,7 +174,8 @@ func (o *OIDC) Authenticate(token string) (*Principal, error) {
 	if name == "" {
 		return nil, fmt.Errorf("token has no %q claim", o.cfg.UserClaim)
 	}
-	p := &Principal{Name: name, Method: MethodJWT, Issuer: o.cfg.Issuer, Roles: []string{},
+	expires, _ := tok.Expiration()
+	p := &Principal{Name: name, ExpiresAt: expires, Method: MethodJWT, Issuer: o.cfg.Issuer, Roles: []string{},
 		verifiedEmail: o.cfg.UserClaim == "email" && verified}
 	if o.cfg.RolesClaim != "" {
 		switch v := lookup(claims, o.cfg.RolesClaim).(type) {

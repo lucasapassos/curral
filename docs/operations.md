@@ -18,6 +18,7 @@ internal network.
 | `curral_auth_failures_total` | counter | |
 | `curral_audit_events_written_total` / `curral_audit_events_dropped_total` | counter | |
 | `curral_audit_healthy` | gauge | 0 = queries are being refused |
+| `curral_audit_export_written_total` / `curral_audit_export_dropped_total` / `curral_audit_export_errors_total` | counter | [export deliveries, losses and failed attempts](logging.md) |
 | `curral_catalog_cache_requests_total` | counter | `database`, `result` (`hit`, `miss`, `passthrough`) |
 | `curral_schema_requests_total` / `curral_schema_duration_seconds` | counter / histogram | `status` |
 | `curral_docs_search_requests_total` / `curral_docs_search_duration_seconds` | counter / histogram | `ranker`, `status` |

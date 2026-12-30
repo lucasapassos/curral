@@ -205,6 +205,12 @@ func (e *Engine) buildRewrite(ctx context.Context, c *duckdb.Conn, query, databa
 				}
 				key := relation.name
 				p, protected := byKey[key]
+				// The reserved audit views are terminal scan sources owned by
+				// the engine. Apply protections to their exposed columns.
+				if e.auditTablesEnabled() && key[0] == auditCatalog && key[1] == auditSchema &&
+					((key[2] == "running_queries" && e.opts.Running != nil) || (key[2] == "query_history" && e.opts.AuditHistory != nil)) {
+					relation.viewSQL = ""
+				}
 				if protected && relation.viewSQL != "" {
 					return nil, true, errProtected("view cannot be named in a row filter or mask")
 				}

@@ -12,7 +12,7 @@ Every service file takes `version: 1` and a `mode` matching the command. Set `--
 | `addons.agent.enabled` | boolean | `false` | — | — | Load this add-on at startup. When false, its configuration file is ignored. |
 | `addons.documents.config` | string | — | — | — | Path to documents.yaml for the semantic document store and search. |
 | `addons.documents.enabled` | boolean | `false` | — | — | Load this add-on at startup. When false, its configuration file is ignored. |
-| `audit.destination` | string | — | `--audit-log` | `CURRAL_AUDIT_LOG` | audit log file (JSON lines), '-' for stdout. empty disables auditing. Queries are refused while it cannot be written. SIGHUP reopens it. Relative paths resolve beside this YAML file. |
+| `audit.destination` | string | — | `--audit-log` | `CURRAL_AUDIT_LOG` | audit log file (JSON lines), '-' for stdout. empty disables local auditing. Queries are refused while it cannot be written. SIGHUP reopens it. Relative paths resolve beside this YAML file. |
 | `audit.queue` | integer | `4096` | `--audit-queue` | `CURRAL_AUDIT_QUEUE` | audit events buffered in memory |
 | `audit.sql` | string | `redacted` | `--audit-sql` | `CURRAL_AUDIT_SQL` | SQL text in audit events: redacted (literals become ?), full or hash |
 | `auth.auditBurst` | integer | `32` | `--auth-audit-burst` | `CURRAL_AUTH_AUDIT_BURST` | maximum burst of rejected authentication audit events |
@@ -64,6 +64,7 @@ Every service file takes `version: 1` and a `mode` matching the command. Set `--
 | `limits.maxRows` | integer | `0` | `--max-rows` | `CURRAL_MAX_ROWS` | maximum rows returned per query (0 = unlimited) |
 | `limits.queryTimeout` | duration | `1m0s` | `--query-timeout` | `CURRAL_QUERY_TIMEOUT` | maximum query duration (0 = none) |
 | `limits.queueTimeout` | duration | `5s` | `--queue-timeout` | `CURRAL_QUEUE_TIMEOUT` | how long a query waits for a free slot before 503 |
+| `logging.file` | string | — | `--logging` | `CURRAL_LOGGING` | optional logging YAML file (audit, exports, live events and query history). Relative paths resolve beside this YAML file. |
 | `logging.format` | string | `text` | `--log-format` | `CURRAL_LOG_FORMAT` | text or json |
 | `logging.level` | string | `info` | `--log-level` | `CURRAL_LOG_LEVEL` | debug, info, warn or error |
 | `server.httpIdleTimeout` | duration | `2m0s` | `--http-idle-timeout` | `CURRAL_HTTP_IDLE_TIMEOUT` | public HTTP keep-alive idle timeout |

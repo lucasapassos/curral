@@ -14,6 +14,7 @@ import (
 // Sources are read at scrape time, so values already counted elsewhere (the
 // engine's slots, the audit writer, catalog caches) are not duplicated.
 type Sources struct {
+	ExportStats func() (written, dropped, errors int64)
 	Load        func() (running, waiting, limit int)
 	CacheStats  func(database string) (hits, misses, passthrough int64, ok bool)
 	CachedDBs   []string
@@ -143,6 +144,13 @@ func New(src Sources) *Metrics {
 			gauge("curral_queries_running", "Queries holding a concurrency slot.", func(r, _, _ int) int { return r }),
 			gauge("curral_queries_waiting", "Queries waiting for a concurrency slot.", func(_, w, _ int) int { return w }),
 			gauge("curral_query_slots", "Configured concurrency limit (--max-concurrency).", func(_, _, l int) int { return l }),
+		)
+	}
+	if src.ExportStats != nil {
+		reg.MustRegister(
+			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "curral_audit_export_written_total", Help: "Events delivered, counted once per destination."}, func() float64 { v, _, _ := src.ExportStats(); return float64(v) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "curral_audit_export_dropped_total", Help: "Events lost to full export queues or failed delivery."}, func() float64 { _, v, _ := src.ExportStats(); return float64(v) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "curral_audit_export_errors_total", Help: "Failed batch delivery attempts, including retries."}, func() float64 { _, _, v := src.ExportStats(); return float64(v) }),
 		)
 	}
 	if src.AuditStats != nil {

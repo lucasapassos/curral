@@ -212,3 +212,15 @@ func TestIsolationFollowsAllProtectionSources(t *testing.T) {
 		})
 	}
 }
+
+func TestAuditReloadRedactsQueryErrors(t *testing.T) {
+	s := Server{AuditSQL: AuditSQLFull}
+	err := fmt.Errorf("query failed with %s", diagnosticMarker)
+	if !strings.Contains(s.queryLogError(err), diagnosticMarker) {
+		t.Fatal("full mode omitted diagnostic")
+	}
+	s.SetAuditSQLMode(AuditSQLHash)
+	if strings.Contains(s.queryLogError(err), diagnosticMarker) {
+		t.Fatal("hash mode retained diagnostic after reload")
+	}
+}

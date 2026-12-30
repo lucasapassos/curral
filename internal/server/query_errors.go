@@ -21,7 +21,7 @@ func (s *Server) queryLogError(err error) string {
 	if errors.As(err, &protected) {
 		return protected.SafeClass()
 	}
-	if s.AuditSQL != AuditSQLFull {
+	if s.AuditSQLMode() != AuditSQLFull {
 		var driverErr *duckdb.Error
 		if errors.As(err, &driverErr) {
 			switch driverErr.Type {

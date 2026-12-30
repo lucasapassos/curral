@@ -51,6 +51,7 @@ func (s *Server) editConfig(edit func(*accessConfig)) {
 		}
 		edit(next)
 		if s.config.CompareAndSwap(old, next) {
+			s.Events.invalidate()
 			return
 		}
 	}
@@ -103,6 +104,7 @@ func (s *Server) ReloadConfig(a *auth.Authenticator, p *policy.Policy, rules *rl
 		s.Metrics.Reload("error")
 	} else {
 		old := s.config.Swap(&accessConfig{auth: a, policy: p, rules: rules})
+		s.Events.invalidate()
 		ev.Decision, ev.PolicySHA256 = "allow", p.SHA256
 		s.Log.Info("users, policy and row filters reloaded", "policy_sha256", p.SHA256, "policy_changed", old == nil || old.policy == nil || old.policy.SHA256 != p.SHA256)
 		s.Metrics.Reload("ok")

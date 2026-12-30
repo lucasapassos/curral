@@ -74,7 +74,7 @@
           "additionalProperties": false,
           "properties": {
             "destination": {
-              "description": "audit log file (JSON lines), '-' for stdout; empty disables auditing. Queries are refused while it cannot be written; SIGHUP reopens it. Relative paths resolve beside this YAML file.",
+              "description": "audit log file (JSON lines), '-' for stdout; empty disables local auditing. Queries are refused while it cannot be written; SIGHUP reopens it. Relative paths resolve beside this YAML file.",
               "minLength": 1,
               "type": "string"
             },
@@ -392,6 +392,11 @@
         "logging": {
           "additionalProperties": false,
           "properties": {
+            "file": {
+              "description": "optional logging YAML file (audit, exports, live events and query history). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
             "format": {
               "description": "text or json",
               "enum": [

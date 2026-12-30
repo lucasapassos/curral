@@ -266,6 +266,8 @@ What it does not protect:
 
 ## Audit log
 
+See [query logging](logging.md) for optional export destinations, the SQL history views and live events.
+
 With `--audit-log`, audited requests produce JSON lines in a dedicated file,
 separate from the operational log.
 

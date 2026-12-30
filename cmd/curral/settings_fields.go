@@ -28,7 +28,7 @@ var settingGroups = map[string]string{
 	"auth.oidc":                    "issuer=oidc-issuer providers=oidc-providers audience=oidc-audience userClaim=oidc-user-claim rolesClaim=oidc-roles-claim maxTokenBytes=oidc-max-token-bytes skew=oidc-skew requireEmailVerified=oidc-require-email-verified hostedDomains=oidc-hosted-domain",
 	"authorization":                "policies=policy query=policy-query limitsQuery=policy-limits-query masksQuery=policy-masks-query rowFiltersQuery=policy-row-filters-query tests=policy-tests row-filters row-filters-missing mask-salt-file mask-salt-sha256",
 	"audit":                        "destination=audit-log sql=audit-sql queue=audit-queue",
-	"logging":                      "level=log-level format=log-format",
+	"logging":                      "level=log-level format=log-format file=logging",
 	"flight":                       "listen=flight-listen maxPatternBytes=flight-max-pattern-bytes maxParameterBytes=flight-max-parameter-bytes maxParameterSets=flight-max-parameter-sets maxMessageBytes=flight-max-message-bytes maxStreams=flight-max-streams",
 	"docs":                         "writeQuery=policy-docs-query dir=docs-dir scope=docs-scope validateNames=docs-validate-names validateSQL=docs-validate-sql maxCount=docs-max-count maxBytes=docs-max-bytes maxSQLs=docs-max-sqls sqlValidationTimeout=docs-sql-validation-timeout searchMaxQuestionBytes=docs-search-max-question-bytes search-shortlist",
 	"docs.jev":                     "threshold=jev-threshold floor=jev-floor timeout=jev-timeout maxDocumentBytes=jev-max-document-bytes",
@@ -60,7 +60,7 @@ func excludedSetting(name string) bool {
 
 func fileSetting(name string) bool {
 	switch name {
-	case "catalog", "users", "policy", "policy-tests", "row-filters", "mask-salt-file", "agent", "docs-dir", "temp-dir", "extension-dir", "audit-log", "tls-cert", "tls-key", "oidc-providers",
+	case "catalog", "users", "policy", "policy-tests", "row-filters", "mask-salt-file", "agent", "docs-dir", "temp-dir", "extension-dir", "logging", "audit-log", "tls-cert", "tls-key", "oidc-providers",
 		"cluster-ca", "cluster-cert", "cluster-key", "peer-cert", "peer-key", "snapshot-manifest", "snapshot-public-key", "worker-file", "worker-fence-file", "gateway-journal", "partition-jobs", "spill-httpfs", "epoch-file", "etcd-ca", "etcd-cert", "etcd-key-file", "etcd-token-file":
 		return true
 	}

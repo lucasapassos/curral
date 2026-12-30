@@ -8,6 +8,7 @@ The endpoints curral exposes, their request and response formats, and the bundle
 |---|---|---|
 | `GET /v1/capabilities` | yes | the credential and its [delegation](delegation.md) contract |
 | `POST /v1/query` | yes | run a statement (or a dry run) |
+| `GET /v1/events` | yes | [live query events over SSE](logging.md#live-events) when enabled |
 | `POST /v1/jobs` | yes | run a [named partition job](sql-gateway.md#partition-jobs) on a gateway with `--partition-jobs` |
 | `GET /v1/schema` | yes | tables, views and columns the caller may query |
 | `GET /v1/databases` | yes | attached databases |

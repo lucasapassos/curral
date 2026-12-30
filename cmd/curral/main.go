@@ -180,6 +180,9 @@ type serveFlags struct {
 	allowedPaths      listFlag
 	schemaTTL         time.Duration
 	authCacheTTL      time.Duration
+	logging           string
+	outputs           loggingConfig
+	overrides         loggingOverrides
 	authMaxPending    int
 	auditLog          string
 	auditSQL          string
@@ -280,9 +283,10 @@ func registerServeFlags(fs *flag.FlagSet, f *serveFlags) {
 	fs.DurationVar(&f.schemaTTL, "schema-cache-ttl", 10*time.Minute, "reuse the /v1/schema listing for this long, then reload it in the background; DDL through curral reloads it at once (0 = load on every request)")
 	fs.IntVar(&f.authMaxPending, "auth-max-pending", server.DefaultAuthMaxPending, "maximum concurrent credential checks including queued logins")
 	fs.DurationVar(&f.authCacheTTL, "auth-cache-ttl", 5*time.Minute, "cache successful password checks for this long (0 = off)")
+	fs.StringVar(&f.logging, "logging", "", "optional logging YAML file (audit, exports, live events and query history)")
+	fs.StringVar(&f.auditLog, "audit-log", "", "audit log file (JSON lines), '-' for stdout; empty disables local auditing. Queries are refused while it cannot be written; SIGHUP reopens it")
 	fs.DurationVar(&f.authAuditInterval, "auth-audit-interval", server.DefaultAuthAuditInterval, "time between new anonymous authentication audit samples after the burst")
 	fs.IntVar(&f.authAuditBurst, "auth-audit-burst", server.DefaultAuthAuditBurst, "maximum burst of rejected authentication audit events")
-	fs.StringVar(&f.auditLog, "audit-log", "", "audit log file (JSON lines), '-' for stdout; empty disables auditing. Queries are refused while it cannot be written; SIGHUP reopens it")
 	fs.StringVar(&f.auditSQL, "audit-sql", server.AuditSQLRedacted, "SQL text in audit events: redacted (literals become ?), full or hash")
 	fs.IntVar(&f.auditQueue, "audit-queue", 4096, "audit events buffered in memory")
 	fs.StringVar(&f.metricsListen, "metrics-listen", "", "serve Prometheus /metrics on this separate address (e.g. 127.0.0.1:9090); empty disables")
@@ -426,6 +430,9 @@ func validateServeFlags(fs *flag.FlagSet, f *serveFlags) (*serveFlags, error) {
 	default:
 		return nil, fmt.Errorf("--serve-skill must be docs, all or off")
 	}
+	if err := f.configureLogging(fs); err != nil {
+		return nil, err
+	}
 	switch f.auditSQL {
 	case server.AuditSQLRedacted, server.AuditSQLFull, server.AuditSQLHash:
 	default:
@@ -468,14 +475,14 @@ func applyEnv(fs *flag.FlagSet) error {
 		if _, isList := fl.Value.(*listFlag); isList {
 			for item := range strings.SplitSeq(v, ",") {
 				if item = strings.TrimSpace(item); item != "" {
-					if err = fl.Value.Set(item); err != nil {
+					if err = fs.Set(fl.Name, item); err != nil {
 						return
 					}
 				}
 			}
 			return
 		}
-		if e := fl.Value.Set(v); e != nil {
+		if e := fs.Set(fl.Name, v); e != nil {
 			err = fmt.Errorf("%s: %w", env, e)
 		}
 	})
@@ -613,7 +620,21 @@ func runServe(args []string, checkOnly bool) error {
 	if f.docsDir != "" {
 		tableHistory = filepath.Join(f.docsDir, ".table-history") // not *.json: the store ignores it
 	}
+	var events *server.Events
+	var running func() []audit.Event
+	if f.outputs.Events.Enabled || f.outputs.History.Enabled {
+		buffer := 0
+		if f.outputs.Events.Enabled {
+			buffer = f.outputs.Events.BufferSize
+		}
+		events = server.NewEvents(buffer, f.outputs.Events.Heartbeat)
+		if f.outputs.History.Enabled {
+			running = events.Running
+		}
+	}
 	eng, err := engine.Open(ctx, cat, engine.Options{
+		AuditHistory:   f.outputs.source,
+		Running:        running,
 		TableHistory:   tableHistory,
 		MaxConcurrency: f.maxConcurrency,
 		QueueTimeout:   f.queueTimeout,
@@ -766,11 +787,11 @@ func runServe(args []string, checkOnly bool) error {
 	eng.WarmSchema()
 
 	var aw *audit.Writer
-	if f.auditLog != "" {
-		if aw, err = audit.Open(f.auditLog, f.auditQueue, log); err != nil {
+	if f.auditLog != "" || len(f.outputs.Sinks) > 0 {
+		if aw, err = audit.OpenWithSinks(f.auditLog, f.auditQueue, log, f.outputs.Sinks); err != nil {
 			return fmt.Errorf("audit log: %w", err)
 		}
-		log.Info("audit log enabled", "path", f.auditLog, "sql", f.auditSQL)
+		log.Info("audit logging enabled", "path", f.auditLog, "sql", f.auditSQL, "exports", len(f.outputs.Sinks))
 	} else {
 		log.Warn("audit log disabled (--audit-log not set)")
 	}
@@ -787,6 +808,9 @@ func runServe(args []string, checkOnly bool) error {
 			},
 		}
 		if aw != nil {
+			src.ExportStats = func() (int64, int64, int64) {
+				return aw.ExportWritten.Load(), aw.ExportDropped.Load(), aw.ExportErrors.Load()
+			}
 			src.AuditStats = func() (int64, int64, bool) {
 				return aw.Written.Load(), aw.Dropped.Load(), aw.Healthy() == nil
 			}
@@ -860,6 +884,7 @@ func runServe(args []string, checkOnly bool) error {
 		ServeSkill:          f.serveSkill,
 		MaskSalt:            f.maskSalt,
 		MCPEnabled:          f.mcpEnabled,
+		Events:              events,
 	}
 	if f.docsDir != "" {
 		if srv.Docs, err = docs.OpenWithLimits(f.docsDir, f.docsLimits, log); err != nil {
@@ -926,6 +951,13 @@ func runServe(args []string, checkOnly bool) error {
 			}
 			if f.oidcProviders != "" {
 				warnOIDCProviderChanges(f.oidcProviders, oidcProviders, log)
+			}
+			if f.logging != "" {
+				if err := f.reloadLogging(aw, srv); err != nil {
+					log.Error("logging reload failed; keeping current configuration", "err", err)
+				} else {
+					log.Info("logging configuration reloaded")
+				}
 			}
 			if aw != nil {
 				if err := aw.Reopen(); err != nil {
@@ -1035,7 +1067,9 @@ func runServe(args []string, checkOnly bool) error {
 
 	select {
 	case err = <-errc:
+		events.Close()
 	case <-ctx.Done():
+		events.Close()
 		log.Info("shutting down")
 	}
 	stopReload()
