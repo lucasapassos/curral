@@ -5,6 +5,51 @@ How to let people ask questions about the data in Slack or Telegram, with
 people are mapped to identities, how to set up each chat service, and how to
 run it.
 
+## Enable with curral.yaml
+
+Generate the [standalone profile](settings.md#first-local-query) and edit
+the existing `addons` block. Enable documents if the agent should search
+your semantic layer. Each file is relative to `curral.yaml`.
+
+```yaml
+addons:
+  documents:
+    enabled: true
+    config: addons/documents.yaml
+  agent:
+    enabled: true
+    config: addons/agent.yaml
+```
+
+Use the [agent template](../examples/init/standalone/addons/agent.yaml)
+and [agent schema](../schemas/agent.schema.json). Keep model, channel and
+session settings in `addons/agent.yaml`. The agent file retains its existing
+snake_case field names and resolves its own relative paths. It has no
+service version or mode header. The [documents file](documents.md) controls
+the semantic store, scope and validation.
+
+1. Use the agent image or a binary built with `-tags agent`. Install Pi
+   and provide its model credentials as described under [requirements](#requirements).
+2. Replace the example channel IDs, supply channel tokens through the
+   environment and map each person to a subject. Grant the subject a role
+   under `identities` in `users.yaml`. An existing Basic login with the
+   same display name does not grant a role to a chat subject.
+3. Keep `docs_write: false` until you have tested author permissions,
+   human approval and the document write policy. Put `session_dir` on
+   private durable storage and set a retention period.
+4. Run `curral doctor --config curral.yaml` as the service identity. Look
+   for missing roles, unavailable chart files and provider warnings.
+   This cannot verify external credentials or deliver a chat message.
+5. Start `curral serve --config curral.yaml`. Send a harmless question
+   from a mapped test account and confirm the identity in the audit log.
+
+A disabled agent reference leaves the file unread. Remove any legacy
+`--agent` or `CURRAL_AGENT` override when turning it off. Restart to change
+the reference or switch. See [reload behavior](#reload-and-restart) for
+changes inside the agent file. The [gateway agent workload](sql-workloads.md)
+is a reservation for SQL clients authenticated at the gateway. Enabling
+it does not launch this built-in chat service.
+
 ## What it is
 
 The built-in agent is a data analyst that answers in a chat. A person writes
@@ -151,6 +196,7 @@ contains a slash) are resolved against the file's directory.
 | `idle_timeout` | duration | `30m` | a conversation's process stops after this long without a message (at least `10s`); the conversation resumes from disk on the next one |
 | `turn_timeout` | duration | `10m` | longest time to answer one message before the run is aborted (at least `5s`) |
 | `max_sessions` | integer | `8` | conversations with a live Pi process at once (1 to 1000) |
+| `max_sessions_per_user` | integer | `3` | live conversations per mapped subject across Slack and Telegram (0 disables the per-user limit) |
 | `session_retention` | duration | `0` | deletes a conversation's stored history once nothing in it has changed for this long, and older set-aside histories under `discarded/`; never a conversation in use. `0` keeps everything forever; otherwise at least `1h` (e.g. `720h` for 30 days) |
 | `docs_write` | bool | `false` | lets the agent propose semantic document changes for a person to [approve](#semantic-documents); off, proposals are refused |
 | `prompt_file` | path | (none) | text appended to the built-in system prompt under "About this server": what the operator knows about the data and its people |
@@ -174,12 +220,12 @@ and `TMPDIR`, `PI_OFFLINE=1`, `PI_SKIP_VERSION_CHECK=1`, and
 `no_proxy` to the hosts passed in either plus `127.0.0.1,localhost,::1`, so
 the conversation token and query results never go through the proxy.
 
-The chat tokens never reach a Pi process. Once the agent has started,
-curral removes the variables the tokens reference from its own environment,
-as it does the catalog's, so neither Pi nor anything it runs can read them;
-a passed variable whose value contains a token is left out as well. A
-`SIGHUP` reload keeps the tokens already held for those variables; changing
-a token still needs a restart (see [Reload and restart](#reload-and-restart)).
+Curral filters chat tokens out of the environment it passes to Pi and
+unsets their variables after startup. On Linux, the values passed at
+process startup may still appear in `/proc/<pid>/environ`. Use a protected
+agent YAML with literal tokens to keep them out of the initial environment.
+A `SIGHUP` reload keeps the tokens already held for those variables.
+Changing a token still needs a restart. See [Reload and restart](#reload-and-restart).
 
 A complete example (a commented version, set up for the example databases,
 is in [`examples/agent.yaml`](../examples/agent.yaml)):
@@ -190,6 +236,7 @@ session_dir: /var/lib/curral/agent
 idle_timeout: 30m
 turn_timeout: 10m
 max_sessions: 8
+max_sessions_per_user: 3
 session_retention: 720h                 # delete conversations idle for 30 days
 docs_write: true
 prompt_file: agent-prompt.md
@@ -364,8 +411,9 @@ process may poll a bot: a second curral with the same token is logged as an
 error on every attempt. A token Telegram refuses (401 or 404) stops the
 Telegram channel until a restart.
 
-In a private chat, `/start` gets a short greeting and a non-text message
-gets "Sorry, I only understand text messages."
+In a private chat, mapped users with a role can get a short greeting for
+`/start` and "Sorry, I only understand text messages" for non-text messages.
+The bot skips these notices if their send queue is full.
 
 ## Conversations
 
@@ -403,14 +451,27 @@ gets "Sorry, I only understand text messages."
   show.)".
 - **Idle conversations** stop their process after `idle_timeout`; the next
   message starts a new process that resumes the conversation from
-  `session_dir`, also after a restart. A conversation started again while
+  `session_dir`, also after a restart, when the subject, effective roles,
+  policy and applicable row filters match. After upgrading to this history
+  format, the first message starts a fresh history. Previous histories stay
+  on disk under the usual retention rules. If permissions change while a
+  conversation is live, curral sets that transcript aside when Pi exits.
+  A conversation started again while
   its previous process is still exiting (stopped for being idle, evicted, or
   its person remapped) waits for that process to exit first, so two
   processes never write one history.
 - **Limits.** When `max_sessions` processes are live, a new conversation
   stops the one idle the longest; if every one is busy, the person is asked
-  to try again in a minute. A run longer than `turn_timeout` is aborted and
-  the person is told to narrow the question. A line of Pi output longer
+  to try again in a minute. At `max_sessions_per_user`, a new conversation
+  instead replaces the longest-idle conversation belonging to the same
+  mapped subject. If all of that subject's conversations are busy, they can
+  continue any of them and must wait before opening another. Values above
+  `max_sessions` have no extra effect. Each conversation can hold up to 20
+  waiting messages, including follow-ups queued in Pi. Capacity notices of
+  each kind are limited to one per mapped subject per minute.
+  A run longer than `turn_timeout` is aborted and
+  the person is told to narrow the question. Answer delivery uses the same
+  deadline, and rendered answers are limited to 64 KiB. A line of Pi output longer
   than 8 MiB stops the process: the person is told the agent produced more
   output than curral can handle, and the history is set aside as for a
   crash.
@@ -436,11 +497,14 @@ a metric the person confirmed, a join path, a caveat, a sample query that
 worked. **It never writes them itself.**
 
 1. The agent calls `curral_save_doc` or `curral_delete_doc`. On the loopback
-   listener the request goes through every check that changes nothing (id,
-   body, `--docs-scope`, `If-Match`, `--docs-validate-names`,
-   `--docs-validate-sql`; a `PATCH` is merged) and is then held as a
-   proposal, answered `202` with `"status": "pending_approval"` and audited
+   listener checks the ID, body, `--docs-scope`, `If-Match` and
+   `--docs-validate-names`, and merges a `PATCH` with the stored document.
+   It then holds the proposal, responds `202` with `"status": "pending_approval"`
+   and audits it
    as `doc_propose_create`, `doc_propose_update` or `doc_propose_delete`.
+   In strict SQL validation mode, the proposal reports binding errors only
+   for examples the proposer's query policy permits. Approval validates
+   all the examples before saving.
    The docs policy is not asked at this point.
 2. The proposal appears in the conversation with **Approve** / **Reject**
    buttons and the change in full, never cut:
@@ -454,6 +518,9 @@ worked. **It never writes them itself.**
      falls inside a multi-line value or a list);
    - a **delete** shows what identifies the document: title, description
      (cut short), tables, schemas, author and last update.
+
+   Long review lines wrap with a `| (continued)` marker. Titles containing
+   formatting characters are displayed as preformatted text.
 
    Characters that would not show, or would show as something else
    (control characters, bidirectional overrides, zero-width and other
@@ -494,7 +561,8 @@ worked. **It never writes them itself.**
    document changed or was deleted meanwhile, the write is invalid,
    `docs_write` was turned off, the proposal expired) closes the proposal:
    the outcome replaces the buttons, and the agent is told with the next
-   message. A press that decides nothing keeps the buttons and is answered
+   message. Telegram checks that the button belongs to the proposal on the
+   pressed message. A press that decides nothing keeps the buttons and is answered
    to the presser alone (a Slack ephemeral message, a Telegram alert). That
    is the case for someone who may not decide, for an approver the docs
    decision refuses, and for a rejection by someone who neither asked for
@@ -539,7 +607,7 @@ a closed schema; functions and expressions are refused.
 
 The extension runs the query on the loopback listener with the
 conversation's token (same policy, row filters, masks, limits and audit as
-`curral_query`, at most 5000 rows), renders a 1920x1200 PNG with bundled
+`curral_query`, at most 5000 rows and 32 MiB of response data), renders a 1920x1200 PNG with bundled
 fonts, and sends it to `POST /agent/chart`; curral posts it in the
 conversation (`sendPhoto` on Telegram, a file upload on Slack) and audits an
 `agent_chart` event. The rows go to the renderer and not to the model, which
@@ -653,8 +721,9 @@ records a `config_reload` audit event with `decision: error`.
 | Setting | Takes effect |
 |---|---|
 | `slack.users`, `telegram.users` | at once; conversations of people whose subject changed are stopped (their next message starts a fresh history), and refused people may write again |
-| roles (`identities:` in the users file) | at once, also for live conversations |
+| roles (`identities:` in the users file), policy (including masks), row filters | conversations whose authorization fingerprint changed are stopped and use a history for the new permissions |
 | `max_sessions`, `idle_timeout`, `turn_timeout`, `session_retention` | at once |
+| `max_sessions_per_user` | at once. Excess idle conversations stop, and excess running conversations finish their work before being stopped |
 | `docs_write` | at once: turned off, new proposals are refused and pending ones can no longer be approved |
 | `model`, `provider`, `prompt_file`, `chart_extension`, `env` | for conversations whose process starts after the reload |
 | Slack or Telegram tokens, adding or removing a channel, `pi_bin`, `session_dir` | after a restart (the reload logs a warning naming them) |

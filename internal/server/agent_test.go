@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"github.com/lucasapassos/curral/internal/config"
 	"github.com/lucasapassos/curral/internal/docs"
 	"github.com/lucasapassos/curral/internal/policy"
+	"github.com/lucasapassos/curral/internal/rls"
 )
 
 // fakeHooks records what the server hands the agent's session manager.
@@ -281,6 +284,67 @@ func TestAgentRolesFollowReload(t *testing.T) {
 	}
 	if r := bearerReq(t, e.internal, tok, "POST", "/v1/query", "", `{"sql":"SELECT * FROM orders"}`); r.status != 403 {
 		t.Fatalf("no roles after reload: %d %s", r.status, r.body)
+	}
+}
+
+func TestAgentAuthorizationFingerprint(t *testing.T) {
+	e := newAgentEnv(t)
+	s := e.s
+	first := s.AuthorizationFingerprint(agentAnalyst)
+	if first == "" || s.AuthorizationFingerprint("nobody@example.com") != "" {
+		t.Fatal("fingerprints must distinguish subjects without roles")
+	}
+	file := filepath.Join(t.TempDir(), "filters.yaml")
+	if err := os.WriteFile(file, []byte("tables:\n  sales.main.orders:\n    rules:\n      - roles: [analyst]\n        where: id = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := rls.Load(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetRowFilters(rules)
+	filtered := s.AuthorizationFingerprint(agentAnalyst)
+	if filtered == first {
+		t.Fatal("effective row filter did not change the fingerprint")
+	}
+	s.SetPolicy(&policy.Policy{SHA256: "changed"})
+	updated := s.AuthorizationFingerprint(agentAnalyst)
+	if updated == filtered || updated != s.AuthorizationFingerprint(agentAnalyst) {
+		t.Fatal("policy fingerprints must change with the policy and be stable otherwise")
+	}
+	s.SetAuth(auth.New(&config.Users{Identities: []config.Identity{
+		{Match: agentAnalyst, Roles: []string{"analyst", "reviewer"}},
+	}}, 0))
+	if got := s.AuthorizationFingerprint(agentAnalyst); got == "" || got == updated {
+		t.Fatal("the fingerprint ignored a role change for an otherwise authorized subject")
+	}
+	s.SetAuth(auth.New(&config.Users{}, 0))
+	if s.AuthorizationFingerprint(agentAnalyst) != "" {
+		t.Fatal("revoked subject still has an authorization fingerprint")
+	}
+}
+
+func TestAgentProposalBinderErrorsFollowReadPolicy(t *testing.T) {
+	e := newAgentEnv(t, func(s *Server) { s.DocsValidateSQL = DocsSQLStrict })
+	tok := e.token(agentAnalyst)
+	submit := func(sql string) result {
+		t.Helper()
+		body := fmt.Sprintf(`{"header":{"title":"Example"},"context":{"body":"A query example.","sqls":[{"sql":%q}]}}`, sql)
+		return bearerReq(t, e.internal, tok, "POST", "/v1/docs", "application/json", body)
+	}
+	for _, sql := range []string{"SELECT name FROM salaries", "SELECT missing FROM salaries"} {
+		if got := submit(sql); got.status != 202 || strings.Contains(got.body, "Binder Error") {
+			t.Fatalf("restricted example returned %d %s", got.status, got.body)
+		}
+	}
+	got := submit("SELECT missing FROM orders")
+	if got.status != 400 || !strings.Contains(got.body, "context.sqls[0].sql") || e.hooks.count() != 2 {
+		t.Fatalf("readable example returned %d %s, %d proposals", got.status, got.body, e.hooks.count())
+	}
+	approver := agentapi.Session{ID: "approval", Subject: agentAdmin, Channel: agentapi.ChannelTelegram}
+	if _, err := e.s.ApplyDoc(context.Background(), approver, e.hooks.last()); err == nil ||
+		!strings.Contains(err.Error(), "context.sqls[0].sql") {
+		t.Fatalf("approval did not reject the invalid example at validation: %v", err)
 	}
 }
 
@@ -762,7 +826,7 @@ func TestAgentAuditLinkage(t *testing.T) {
 	}
 
 	// Not shown to the policy, and not part of the identity.
-	p := e.s.authn.Load().AgentPrincipal(proposer, true)
+	p := e.s.currentConfig().auth.AgentPrincipal(proposer, true)
 	input := map[string]any{}
 	policyIdentity(input, p)
 	if _, ok := input["caller"]; ok {
@@ -948,5 +1012,78 @@ func TestCanApplyDocScope(t *testing.T) {
 	}
 	if e.s.Docs.Len() != 1 {
 		t.Fatal("a check deleted the document")
+	}
+}
+
+func TestAgentProposalIgnoresSubmittedAuthorNamespace(t *testing.T) {
+	e := newAgentEnv(t)
+	namespace := docs.AuthorNamespace{Method: "jwt", Issuer: "https://owner.example"}
+	d, _, err := e.s.Docs.CreateAs(docs.Doc{
+		Header: docs.Header{Title: "Stored"}, Context: docs.Context{Body: "Original"},
+	}, "poet", namespace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := e.token(agentAnalyst)
+	spoof := `"author_namespace":{"auth_method":"jwt","issuer":"https://untrusted.example"}`
+	body := strings.Replace(sampleDoc, `"header": {`, `"header": {`+spoof+",", 1)
+	for _, req := range []struct{ method, path, body string }{
+		{"POST", "/v1/docs", body},
+		{"PUT", "/v1/docs/" + d.ID, body},
+		{"PATCH", "/v1/docs/" + d.ID, `{"header":{"title":"Revised",` + spoof + `}}`},
+	} {
+		r := bearerReq(t, e.internal, token, req.method, req.path, "application/json", req.body)
+		if r.status != http.StatusAccepted {
+			t.Fatalf("%s: %d %s", req.method, r.status, r.body)
+		}
+		prop := e.hooks.last()
+		if strings.Contains(string(prop.Body), "author_namespace") || strings.Contains(string(prop.Current), "https://untrusted.example") {
+			t.Fatalf("%s proposal carries client authorship: %+v", req.method, prop)
+		}
+	}
+	stored, _, err := e.s.Docs.Get(d.ID)
+	if err != nil || stored.Header.AuthorNamespace != namespace {
+		t.Fatalf("stored namespace: %+v, %v", stored.Header.AuthorNamespace, err)
+	}
+}
+
+func TestAgentProtectedProposalDiagnostic(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "server.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	e := newAgentEnv(t, func(s *Server) {
+		s.DocsValidateSQL = DocsSQLStrict
+		s.Log = slog.New(slog.NewJSONHandler(logFile, nil))
+		installIsolatedOrders(t, s)
+	})
+	path := filepath.Join(t.TempDir(), "policy.rego")
+	rule := "package curral\nallow := true\ndocs_allow := true\nrow_filters := {\"sales.main.orders\": \"id = fixture_parameter_marker()\"}"
+	if err := os.WriteFile(path, []byte(rule), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.LoadQueries(t.Context(), []string{path}, policy.Queries{
+		Allow: "data.curral.allow", Docs: "data.curral.docs_allow", Filters: "data.curral.row_filters",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.SetPolicy(pol)
+	body := `{"header":{"title":"Example"},"context":{"body":"An example.","sqls":[{"sql":"SELECT id FROM orders"}]}}`
+	got := bearerReq(t, e.internal, e.token(agentAnalyst), "POST", "/v1/docs", "application/json", body)
+	if got.status != 400 || got.header.Get("X-Request-Id") == "" || !strings.Contains(got.body, "protected query failed") ||
+		strings.Contains(fmt.Sprint(got.body, got.header, got.trailer), diagnosticMarker) || e.hooks.count() != 0 {
+		t.Fatalf("proposal: %+v, count %d", got, e.hooks.count())
+	}
+	for _, ev := range e.events(t) {
+		if strings.Contains(ev.Error, diagnosticMarker) || ev.Status == 400 && ev.Error != "stage" {
+			t.Fatalf("agent audit: %+v", ev)
+		}
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil || strings.Contains(string(data), diagnosticMarker) {
+		t.Fatal("agent operational diagnostic leaked", err)
 	}
 }

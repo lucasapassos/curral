@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { clampCaption } from "../src/curral.ts";
+import { clampCaption, query } from "../src/curral.ts";
 import { workerAvailable } from "../src/isolate.ts";
 import { MAX_ROWS, runChart } from "../src/tool.ts";
 import { type Captured, decodePng, fakeCurral, json, sales } from "./helpers.ts";
@@ -103,6 +103,21 @@ test("row limit: asks for at most 5000 rows and reports the truncation", async (
   assert.match(r.content[0].text, /Rows used: 5000\./);
   assert.match(r.content[0].text, /Truncated: the result stopped at the row limit of 5000.*Aggregate in SQL/);
   assert.equal(r.details.truncated, true);
+});
+
+test("query stops an oversized chunked response before waiting for its end", async () => {
+  let disconnected!: () => void;
+  const closed = new Promise<void>((resolve) => { disconnected = resolve; });
+  const s = await server((_req, res) => {
+    res.once("close", disconnected);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    const chunk = Buffer.alloc(1024 * 1024, " ");
+    for (let i = 0; i < 33; i++) res.write(chunk);
+    // Leave the stream open. The receiver should cancel as soon as it exceeds the limit.
+  });
+  await assert.rejects(query({ url: s.url, token: TOKEN }, { sql: "SELECT 1", maxRows: 1 }, AbortSignal.timeout(5000)),
+    /query result exceeded 32 MiB/);
+  await closed;
 });
 
 test("server errors are relayed without the token", async () => {

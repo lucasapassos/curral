@@ -43,14 +43,15 @@ type entity struct {
 }
 
 type message struct {
-	MessageID       int64    `json:"message_id"`
-	MessageThreadID int64    `json:"message_thread_id"`
-	IsTopicMessage  bool     `json:"is_topic_message"`
-	From            *user    `json:"from"`
-	Chat            chat     `json:"chat"`
-	Text            string   `json:"text"`
-	Entities        []entity `json:"entities"`
-	ReplyToMessage  *message `json:"reply_to_message"`
+	MessageID       int64           `json:"message_id"`
+	MessageThreadID int64           `json:"message_thread_id"`
+	IsTopicMessage  bool            `json:"is_topic_message"`
+	From            *user           `json:"from"`
+	Chat            chat            `json:"chat"`
+	Text            string          `json:"text"`
+	Entities        []entity        `json:"entities"`
+	ReplyToMessage  *message        `json:"reply_to_message"`
+	ReplyMarkup     *inlineKeyboard `json:"reply_markup"`
 }
 
 type callbackQuery struct {
@@ -108,6 +109,19 @@ func (c *Channel) Run(ctx context.Context, h agentapi.Handler) error {
 	sem := make(chan struct{}, maxHandlers)
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	noteCtx, cancelNotes := context.WithCancel(ctx)
+	defer cancelNotes()
+	notes := make(chan privateNote, maxHandlers)
+	wg.Go(func() {
+		for noteCtx.Err() == nil {
+			select {
+			case <-noteCtx.Done():
+				return
+			case note := <-notes:
+				c.note(noteCtx, note)
+			}
+		}
+	})
 
 	var (
 		offset         int64
@@ -186,7 +200,7 @@ func (c *Channel) Run(ctx context.Context, h agentapi.Handler) error {
 			wg.Add(1)
 			go func(u update) {
 				defer func() { <-sem; wg.Done() }()
-				c.handle(ctx, h, u)
+				c.handle(ctx, h, u, notes)
 			}(u)
 		}
 	}
@@ -223,17 +237,17 @@ func (c *Channel) getMe(ctx context.Context) (user, error) {
 	}
 }
 
-func (c *Channel) handle(ctx context.Context, h agentapi.Handler, u update) {
+func (c *Channel) handle(ctx context.Context, h agentapi.Handler, u update, notes chan<- privateNote) {
 	switch {
 	case u.Message != nil:
-		c.onMessage(ctx, h, u.Message)
+		c.onMessage(ctx, h, u.Message, notes)
 	case u.CallbackQuery != nil:
 		c.onCallback(ctx, h, u.CallbackQuery)
 	}
 }
 
 // onMessage applies the addressing rules and hands the message on.
-func (c *Channel) onMessage(ctx context.Context, h agentapi.Handler, m *message) {
+func (c *Channel) onMessage(ctx context.Context, h agentapi.Handler, m *message, notes chan<- privateNote) {
 	// Other bots (and anonymous admins or channels posting as the group,
 	// which have no from) never start a conversation.
 	if m.From == nil || m.From.IsBot {
@@ -251,12 +265,23 @@ func (c *Channel) onMessage(ctx context.Context, h agentapi.Handler, m *message)
 	switch m.Chat.Type {
 	case "private":
 		reply := agentapi.Target{Chat: chatID, Thread: formatThread(topic, 0)}
+		var note string
 		switch {
 		case m.Text == "":
-			c.note(ctx, reply, textOnlyMsg)
-			return
+			note = textOnlyMsg
 		case c.isStart(m.Text):
-			c.note(ctx, reply, greeting)
+			note = greeting
+		}
+		if note != "" {
+			if gate, ok := h.(interface {
+				AllowNotice(channel, userID string) bool
+			}); ok &&
+				gate.AllowNotice(in.Channel, in.UserID) {
+				select {
+				case notes <- privateNote{chatID, topic, note}:
+				default: // A busy notice sender never holds up question or approval handlers.
+				}
+			}
 			return
 		}
 		in.Direct, in.Text, in.Reply = true, m.Text, reply
@@ -283,8 +308,18 @@ func (c *Channel) onMessage(ctx context.Context, h agentapi.Handler, m *message)
 	h.OnMessage(ctx, c, in)
 }
 
-func (c *Channel) note(ctx context.Context, t agentapi.Target, text string) {
-	if _, err := c.sendText(ctx, t, escape(text), nil); err != nil {
+type privateNote struct {
+	chat  string
+	topic int64
+	text  string
+}
+
+func (c *Channel) note(ctx context.Context, note privateNote) {
+	p := textParams{
+		ChatID: note.chat, MessageThreadID: note.topic, Text: note.text,
+		LinkPreview: &linkPreview{IsDisabled: true},
+	}
+	if err := c.request(ctx, "sendMessage", jsonBody(p), 3*time.Second, nil); err != nil && ctx.Err() == nil {
 		c.log.Warn("telegram: sending a note failed", "err", err)
 	}
 }
@@ -396,6 +431,18 @@ func (c *Channel) onCallback(ctx context.Context, h agentapi.Handler, q *callbac
 		c.answerCallback(ctx, q.ID, "") // not one of ours: just stop the spinner
 		return
 	}
+	m := q.Message
+	if m == nil || m.Chat.ID == 0 || m.MessageID == 0 {
+		c.answerCallback(ctx, q.ID, "")
+		return
+	}
+	chatID := strconv.FormatInt(m.Chat.ID, 10)
+	key := msgKey(chatID, m.MessageID)
+	sent, cached := c.proposals.get(key)
+	if (cached && sent.id != id) || (!cached && !hasCallback(m.ReplyMarkup, q.Data)) {
+		c.answerCallback(ctx, q.ID, "")
+		return
+	}
 
 	type outcome struct {
 		text    string
@@ -422,25 +469,18 @@ func (c *Channel) onCallback(ctx context.Context, h agentapi.Handler, q *callbac
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), decisionShowTimeout)
 	defer cancel()
 
-	m := q.Message
-	var t agentapi.Target
-	var key string
-	if m != nil && m.MessageID != 0 {
-		chatID := strconv.FormatInt(m.Chat.ID, 10)
-		key = msgKey(chatID, m.MessageID)
-		t = agentapi.Target{Chat: chatID}
-		if th, ok := c.threads.get(key); ok {
-			t.Thread = th
-		} else if m.IsTopicMessage {
-			t.Thread = formatThread(m.MessageThreadID, 0)
-		}
+	t := agentapi.Target{Chat: chatID}
+	if th, ok := c.threads.get(key); ok {
+		t.Thread = th
+	} else if m.IsTopicMessage {
+		t.Thread = formatThread(m.MessageThreadID, 0)
 	}
 
 	if !r.settled {
 		switch {
 		case !answered:
 			c.answerAlert(ctx, q.ID, r.text)
-		case t.Chat != "" && strings.TrimSpace(r.text) != "":
+		case strings.TrimSpace(r.text) != "":
 			text := mentionHTML(q.From) + ": " + r.text
 			if _, err := c.sendText(ctx, t, text, nil); err != nil {
 				c.log.Warn("telegram: telling the presser failed", "err", err)
@@ -451,12 +491,8 @@ func (c *Channel) onCallback(ctx context.Context, h agentapi.Handler, q *callbac
 	if !answered {
 		c.answerCallback(ctx, q.ID, "")
 	}
-	if t.Chat == "" {
-		c.log.Warn("telegram: the proposal message is no longer reachable; decision not shown")
-		return
-	}
-	text, ok := c.proposals.get(key)
-	if !ok {
+	text := sent.text
+	if !cached {
 		// After a restart only the plain text is left (the callback
 		// carries the message without its markup).
 		text = escape(m.Text)
@@ -467,6 +503,19 @@ func (c *Channel) onCallback(ctx context.Context, h agentapi.Handler, q *callbac
 	if err := c.edit(ctx, t, strconv.FormatInt(m.MessageID, 10), text, &inlineKeyboard{InlineKeyboard: [][]button{}}); err != nil {
 		c.log.Warn("telegram: showing the decision failed", "err", err)
 	}
+}
+
+func hasCallback(kb *inlineKeyboard, data string) bool {
+	if kb != nil {
+		for _, row := range kb.InlineKeyboard {
+			for _, b := range row {
+				if b.CallbackData == data {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // answerCallback answers a button press, stopping its spinner, with an

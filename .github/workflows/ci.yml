@@ -40,10 +40,34 @@ jobs:
       # The R2 integration tests skip themselves without R2_* variables.
       # Release builds use -tags duckdb_arrow (Arrow IPC output).
       - name: test
+        env:
+          CURRAL_CLUSTER_MIXED_LOAD: "1"
+          CURRAL_CLUSTER_PYTHON: "1"
         run: go test -race -count=1 -tags duckdb_arrow ./...
 
       - name: test without arrow
-        run: go test -count=1 ./internal/server ./internal/engine
+        run: go test -count=1 ./internal/server ./internal/engine ./internal/gateway ./internal/partition ./cmd/curral ./tools/scale ./tools/transport
+
+      - name: test gateway, manual membership and Kubernetes operator
+        env:
+          PYTHONPATH: deploy/scale
+        run: |
+          python3 -B -m unittest discover -s deploy/scale -p 'test_*.py'
+          python3 -B -m unittest discover -s deploy/cluster -p 'test_*.py'
+          python3 -B -m unittest discover -s deploy/kubernetes -p 'test_*.py'
+          python3 -B -m unittest discover -s deploy/lab -p 'test_*.py'
+          python3 -B -m unittest discover -s deploy/lab/coordination -p 'test_*.py'
+          python3 -B -m unittest discover -s deploy/lab/load -p 'test_*.py'
+
+      - name: verify gateway chart against the reference renderer
+        run: |
+          python3 -m venv "$RUNNER_TEMP/chart"
+          "$RUNNER_TEMP/chart/bin/python" -m pip install PyYAML==6.0.3
+          PYTHONPATH=deploy/lab "$RUNNER_TEMP/chart/bin/python" -B -c '
+          import os, runtime, sys
+          runtime.configure()
+          os.environ["HELM"] = str(runtime.install_helm())
+          os.execv(sys.executable, [sys.executable, "-B", "charts/curral/verify.py"])'
 
       - name: build
         run: |
@@ -53,6 +77,23 @@ jobs:
           # --agent is refused with a message saying how to get the agent.
           if ./bin/curral serve --agent agent.yaml 2> refusal.txt; then exit 1; fi
           grep -F "does not include the built-in chat agent" refusal.txt
+
+      - name: exercise generated configurations on loopback
+        run: |
+          "$RUNNER_TEMP/chart/bin/python" -m pip install duckdb==2.0.1 jsonschema==4.26.0
+          "$RUNNER_TEMP/chart/bin/python" -B tools/config_smoke.py ./bin/curral
+
+      - name: partition jobs and worker loss
+        run: |
+          python3 -B deploy/scale/partition_compare.py --curral-bin ./bin/curral --smoke
+          python3 -B deploy/scale/partition_fault.py --curral-bin ./bin/curral
+      - name: verify single-worker SQL reference results
+        run: python3 -B deploy/scale/m8_local.py --curral-bin ./bin/curral --phase smoke
+
+      - name: check heterogeneous worker routing and audit
+        run: |
+          python3 -B deploy/scale/capacity.py --curral-bin ./bin/curral --rows 4096 > "$RUNNER_TEMP/capacity.jsonl"
+          python3 -B deploy/scale/test_capacity.py < "$RUNNER_TEMP/capacity.jsonl"
 
   # The same code built with the agent (-tags agent, as in the -agent image).
   # Only the packages the tag changes are tested again: those with files of
@@ -103,11 +144,16 @@ jobs:
 
       - uses: astral-sh/setup-uv@v7
 
+      - name: install Python CI dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install --require-hashes --only-binary :all: -r .github/workflows/requirements-ci.txt
+
       # Match the embedded DuckDB so generated databases use a readable format.
       - name: seed example databases
         run: |
           mkdir -p data
-          uv run --no-project --with duckdb==2.0.0 python - <<'PY'
+          .venv/bin/python - <<'PY'
           import duckdb
           c = duckdb.connect("data/sales.duckdb")
           c.execute("CREATE TABLE orders AS SELECT range AS id, (random()*1000)::DECIMAL(10,2) AS amount FROM range(1000000)")
@@ -129,7 +175,7 @@ jobs:
           cat curral.log; exit 1
 
       - name: test python client
-        run: uv run --no-project --with pyarrow --with pytest pytest -q clients/python
+        run: .venv/bin/python -m pytest -q clients/python
 
   chart-extension:
     runs-on: ubuntu-latest

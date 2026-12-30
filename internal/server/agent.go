@@ -5,6 +5,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/lucasapassos/curral/internal/audit"
 	"github.com/lucasapassos/curral/internal/auth"
 	"github.com/lucasapassos/curral/internal/docs"
+	"github.com/lucasapassos/curral/internal/rls"
 )
 
 // The built-in agent (--agent) runs one process per conversation, each
@@ -94,9 +96,9 @@ func (s *Server) AgentHandler() http.Handler {
 	s.mcpRoute(mux)
 	mux.HandleFunc("POST /agent/chart", s.authed(s.agentChart))
 	h := withRequestID(withCompression(mux))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.trackHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), agentListenerKey{}, true)))
-	})
+	}))
 }
 
 // agentLogin authenticates a request on the internal listener (ok true,
@@ -115,20 +117,13 @@ func (s *Server) agentLogin(c caller, header string) (_ *auth.Principal, ok bool
 	if strings.EqualFold(scheme, "Bearer") && strings.HasPrefix(strings.TrimSpace(cred), auth.AgentTokenPrefix) {
 		reason = "unknown or revoked agent token"
 		if sess, ok := s.agentTokens.Session(strings.TrimSpace(cred)); ok {
-			if p = s.authn.Load().AgentPrincipal(sess, s.AgentDocsWrite.Load()); p == nil {
+			if p = s.configFor(c.ctx).auth.AgentPrincipal(sess, s.AgentDocsWrite.Load()); p == nil {
 				reason = "invalid agent session subject"
 			}
 		}
 	}
 	if p == nil {
-		s.Log.Info("auth failed", "method", auth.MethodAgent, "reason", reason, "client", c.addr, "request_id", c.requestID)
-		s.Metrics.AuthFailure(auth.MethodAgent)
-		if s.Audit != nil {
-			ev := s.event(c, "auth_failure", nil)
-			ev.AuthMethod, ev.Error = auth.MethodAgent, reason
-			ev.Decision, ev.DecidedBy, ev.Status = "deny", "auth", http.StatusUnauthorized
-			s.Audit.Record(ev)
-		}
+		s.loginFailure(c, auth.MethodAgent, "", reason)
 	}
 	return p, true
 }
@@ -203,6 +198,9 @@ func (a *docAgent) refused() (int, string) {
 	if a == nil || !a.propose {
 		return 0, ""
 	}
+	if len(a.p.Roles) == 0 {
+		return http.StatusForbidden, docReadRoleRequired // the answer can quote the document
+	}
 	// p.DocsWrite is the server's setting when the request came in; it is
 	// checked again by the session manager, should a reload turn it off
 	// meanwhile.
@@ -220,7 +218,7 @@ func (a *docAgent) beforePolicy(ctx context.Context, ev *audit.Event, old, next 
 		return nil
 	}
 	if next != nil {
-		if err := a.s.validateDocSQLs(ctx, a.s.DocsValidateSQL, ev, next); err != nil {
+		if err := a.s.validateDocSQLs(ctx, a.s.DocsValidateSQL, ev, next, a.p, true); err != nil {
 			return err
 		}
 	}
@@ -333,11 +331,37 @@ func (s *Server) IssueToken(sess agentapi.Session) string { return s.agentTokens
 func (s *Server) RevokeToken(token string) { s.agentTokens.Revoke(token) }
 
 // Known reports whether the users file's identities give subject any role.
-func (s *Server) Known(subject string) bool { return s.authn.Load().HasIdentityRoles(subject) }
+func (s *Server) Known(subject string) bool { return s.currentConfig().auth.HasIdentityRoles(subject) }
+
+// AuthorizationFingerprint describes the permissions under which an agent
+// may fill a conversation history. An empty fingerprint means no roles.
+func (s *Server) AuthorizationFingerprint(subject string) string {
+	cfg := s.currentConfig()
+	roles := cfg.auth.MapIdentity(&auth.Principal{Name: subject}).Roles
+	if len(roles) == 0 {
+		return ""
+	}
+	scope := struct {
+		Roles   []string
+		Policy  string
+		Filters map[string]string
+	}{Roles: roles, Filters: map[string]string{}}
+	if p := cfg.policy; p != nil {
+		scope.Policy = p.SHA256
+	}
+	rules := cfg.rules
+	identity := rls.Subject{Name: subject, Roles: roles}
+	for _, table := range rules.TablesFor(identity) {
+		where, _ := rules.Filter(table, identity)
+		scope.Filters[strings.ToLower(table)] = where
+	}
+	b, _ := json.Marshal(scope)
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
 
 // AgentBackend is s as the agent's session manager sees it, with the base
 // URL its internal listener ended up on.
-func (s *Server) AgentBackend(internalURL string) agentapi.Backend {
+func (s *Server) AgentBackend(internalURL string) agentBackend {
 	return agentBackend{s, strings.TrimRight(internalURL, "/")}
 }
 
@@ -434,7 +458,8 @@ func (s *Server) CanApplyDoc(ctx context.Context, approver agentapi.Session, pro
 // (the audit log cannot record it now, an invalid identity) means the
 // rejection must not take effect.
 func (s *Server) RejectDoc(ctx context.Context, rejecter agentapi.Session, prop agentapi.DocProposal) error {
-	p := s.authn.Load().AgentPrincipal(rejecter, true)
+	ctx = s.pinConfig(ctx)
+	p := s.configFor(ctx).auth.AgentPrincipal(rejecter, true)
 	if p == nil {
 		return errors.New("the person has no valid identity")
 	}
@@ -491,9 +516,15 @@ func (s *Server) agentDocWrite(ctx context.Context, approver agentapi.Session, p
 	if !s.AgentDocsWrite.Load() {
 		return nil, agentapi.Final(errAgentDocsApply.Error())
 	}
-	p := s.authn.Load().AgentPrincipal(approver, true)
+	ctx = s.pinConfig(ctx)
+	p := s.configFor(ctx).auth.AgentPrincipal(approver, true)
 	if p == nil {
 		return nil, errors.New("the approver has no valid identity")
+	}
+	if len(p.Roles) == 0 {
+		// Before the stored document is compared: the answer tells whether
+		// it changed.
+		return nil, errors.New("the approver no longer has a role")
 	}
 	// Written as the approver, not proposed again.
 	p.AgentSession = ""
@@ -550,7 +581,7 @@ func (s *Server) agentDocWrite(ctx context.Context, approver agentapi.Session, p
 		r.SetPathValue("id", prop.ID)
 	}
 	rec := &bufferResponseWriter{header: http.Header{}, code: http.StatusOK}
-	s.docWriter(prop.Action)(rec, r, p)
+	s.docWriter(prop.Action, false)(rec, r, p)
 	return rec, nil
 }
 
@@ -644,6 +675,11 @@ func (s *Server) agentChart(w http.ResponseWriter, r *http.Request, p *auth.Prin
 		finish(http.StatusBadRequest, "error", "the body is not a PNG image")
 		return
 	}
+	r, p = s.refreshHTTPPrincipal(w, r, p, surfaceRead)
+	if p == nil {
+		return
+	}
+	ev = s.newEvent(r, "agent_chart", p)
 	ev.Bytes = int64(len(png))
 	if err := s.AgentHooks.SendChart(r.Context(), p.AgentSession, png, caption); err != nil {
 		s.Log.Error("chart post failed", "request_id", ev.RequestID, "err", err)

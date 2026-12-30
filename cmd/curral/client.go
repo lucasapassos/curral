@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +27,8 @@ import (
 
 	"github.com/lucasapassos/curral/internal/mcp"
 )
+
+const defaultClientURL = "http://127.0.0.1:8080"
 
 type paramFlag []any
 
@@ -68,7 +71,7 @@ func runQuery(args []string) error {
 	fs := flag.NewFlagSet("curral query", flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprint(fs.Output(), queryUsage); fs.PrintDefaults() }
 	cfg := loadCredentialsFile()
-	srvURL := fs.String("url", envOr("CURRAL_URL", orDefault(cfg["CURRAL_URL"], "http://127.0.0.1:8080")), "server URL (env CURRAL_URL)")
+	srvURL := fs.String("url", envOr("CURRAL_URL", orDefault(cfg["CURRAL_URL"], defaultClientURL)), "server URL (env CURRAL_URL)")
 	user := fs.String("user", envOr("CURRAL_USER", cfg["CURRAL_USER"]), "user for Basic auth (env CURRAL_USER)")
 	format := fs.String("f", "csv", "output format: csv, json, ndjson or arrow")
 	database := fs.String("d", "", "database for unqualified names")
@@ -211,6 +214,11 @@ func applyAuth(req *http.Request, user string, cfg map[string]string) error {
 	token := strings.TrimSpace(os.Getenv("CURRAL_TOKEN"))
 	if token == "" && user == "" {
 		token = strings.TrimSpace(cfg["CURRAL_TOKEN"])
+		if token != "" {
+			if err := checkSavedCredentialOrigin(req.URL.String(), cfg); err != nil {
+				return err
+			}
+		}
 	}
 	switch {
 	case token != "":
@@ -219,6 +227,9 @@ func applyAuth(req *http.Request, user string, cfg map[string]string) error {
 		pass, ok := os.LookupEnv("CURRAL_PASSWORD")
 		if !ok {
 			if p, has := cfg["CURRAL_PASSWORD"]; has && user == cfg["CURRAL_USER"] {
+				if err := checkSavedCredentialOrigin(req.URL.String(), cfg); err != nil {
+					return err
+				}
 				pass = p
 			} else {
 				var err error
@@ -230,6 +241,37 @@ func applyAuth(req *http.Request, user string, cfg map[string]string) error {
 		req.SetBasicAuth(user, pass)
 	default:
 		return errors.New("no credentials: set CURRAL_TOKEN, or CURRAL_USER/--user")
+	}
+	return nil
+}
+
+func clientOrigin(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	port := u.Port()
+	switch u.Scheme {
+	case "http":
+		port = orDefault(port, "80")
+	case "https":
+		port = orDefault(port, "443")
+	default:
+		return ""
+	}
+	host := u.Hostname()
+	if address, zone, hasZone := strings.Cut(host, "%"); hasZone {
+		host = strings.ToLower(address) + "%" + zone
+	} else {
+		host = strings.ToLower(host)
+	}
+	return u.Scheme + "://" + net.JoinHostPort(host, port)
+}
+
+func checkSavedCredentialOrigin(target string, cfg map[string]string) error {
+	origin := clientOrigin(target)
+	if origin == "" || origin != clientOrigin(orDefault(cfg["CURRAL_URL"], defaultClientURL)) {
+		return errors.New("saved credentials are for a different server origin: set CURRAL_TOKEN or CURRAL_USER and CURRAL_PASSWORD explicitly, or select another credentials file")
 	}
 	return nil
 }
@@ -248,27 +290,36 @@ func newHTTPClient(caFile string, insecure bool, timeout time.Duration) (*http.C
 		}
 		tr.TLSClientConfig.RootCAs = pool
 	}
-	return &http.Client{Transport: tr, Timeout: timeout}, nil
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
 }
 
 func runSimpleGET(name, endpoint string, args []string, allowedFilters []string) error {
 	cfg := loadCredentialsFile()
 	fs := flag.NewFlagSet("curral "+name, flag.ContinueOnError)
-	srvURL := fs.String("url", envOr("CURRAL_URL", orDefault(cfg["CURRAL_URL"], "http://127.0.0.1:8080")), "server URL (env CURRAL_URL)")
+	srvURL := fs.String("url", envOr("CURRAL_URL", orDefault(cfg["CURRAL_URL"], defaultClientURL)), "server URL (env CURRAL_URL)")
 	user := fs.String("user", envOr("CURRAL_USER", cfg["CURRAL_USER"]), "user for Basic auth (env CURRAL_USER)")
 	caFile := fs.String("ca", envOr("CURRAL_CA", cfg["CURRAL_CA"]), "PEM file with the CA that signed the server certificate")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate verification (testing only)")
 	timeout := fs.Duration("timeout", 0, "client-side timeout (0 = none)")
-	execCtx := fs.String("execution-context", os.Getenv("CURRAL_EXECUTION_CONTEXT"), "delegated execution context as raw JSON or unpadded base64url (env CURRAL_EXECUTION_CONTEXT)")
-	callerCtx := fs.String("caller-context", os.Getenv("CURRAL_CALLER_CONTEXT"), "audit-only caller context as raw JSON or unpadded base64url (env CURRAL_CALLER_CONTEXT)")
+	var execCtx, callerCtx string
+	if endpoint == "/v1/schema" {
+		fs.StringVar(&execCtx, "execution-context", os.Getenv("CURRAL_EXECUTION_CONTEXT"), "delegated execution context as raw JSON or unpadded base64url (env CURRAL_EXECUTION_CONTEXT)")
+		fs.StringVar(&callerCtx, "caller-context", os.Getenv("CURRAL_CALLER_CONTEXT"), "audit-only caller context as raw JSON or unpadded base64url (env CURRAL_CALLER_CONTEXT)")
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	encodedExec := encodeContextFlag(*execCtx)
-	encodedCaller := encodeContextFlag(*callerCtx)
+	encodedExec := encodeContextFlag(execCtx)
+	encodedCaller := encodeContextFlag(callerCtx)
 	if encodedExec != "" && encodedCaller != "" {
 		return errors.New("--execution-context and --caller-context are mutually exclusive")
 	}
@@ -287,6 +338,12 @@ func runSimpleGET(name, endpoint string, args []string, allowedFilters []string)
 	req, err := http.NewRequest(http.MethodGet, target, nil)
 	if err != nil {
 		return err
+	}
+	if encodedExec != "" {
+		req.Header.Set("X-Curral-Execution-Context", encodedExec)
+	}
+	if encodedCaller != "" {
+		req.Header.Set("X-Curral-Caller-Context", encodedCaller)
 	}
 	if err := applyAuth(req, *user, cfg); err != nil {
 		return err
@@ -335,7 +392,7 @@ func runCapabilities(args []string) error {
 func runMCP(args []string) error {
 	cfg := loadCredentialsFile()
 	fs := flag.NewFlagSet("curral mcp", flag.ContinueOnError)
-	srvURL := fs.String("url", envOr("CURRAL_URL", orDefault(cfg["CURRAL_URL"], "http://127.0.0.1:8080")), "server URL (env CURRAL_URL)")
+	srvURL := fs.String("url", envOr("CURRAL_URL", orDefault(cfg["CURRAL_URL"], defaultClientURL)), "server URL (env CURRAL_URL)")
 	user := fs.String("user", envOr("CURRAL_USER", cfg["CURRAL_USER"]), "user for Basic auth (env CURRAL_USER)")
 	caFile := fs.String("ca", envOr("CURRAL_CA", cfg["CURRAL_CA"]), "PEM file with the CA that signed the server certificate")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate verification (testing only)")
@@ -356,10 +413,20 @@ func runMCP(args []string) error {
 	token := strings.TrimSpace(os.Getenv("CURRAL_TOKEN"))
 	if token == "" && *user == "" {
 		token = strings.TrimSpace(cfg["CURRAL_TOKEN"])
+		if token != "" {
+			if err := checkSavedCredentialOrigin(*srvURL, cfg); err != nil {
+				return err
+			}
+		}
 	}
 	pass := os.Getenv("CURRAL_PASSWORD")
 	if token == "" && *user != "" && pass == "" && *user == cfg["CURRAL_USER"] {
-		pass = cfg["CURRAL_PASSWORD"]
+		if saved, ok := cfg["CURRAL_PASSWORD"]; ok {
+			if err := checkSavedCredentialOrigin(*srvURL, cfg); err != nil {
+				return err
+			}
+			pass = saved
+		}
 	}
 	if token == "" && *user == "" {
 		return errors.New("no credentials: set CURRAL_TOKEN, CURRAL_USER, or configure ~/.config/curral/credentials")

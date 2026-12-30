@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 
@@ -42,7 +43,7 @@ func identityJSON(c *auth.ExecutionContext) string {
 // name an effective identity on every read and gets nothing of its own; a
 // refused or missing identity never falls back to the key. Other API keys
 // may attach an audit-only caller context to reads.
-func (s *Server) executionPrincipal(p *auth.Principal, effective, caller []string, on surface) (*auth.Principal, error) {
+func (s *Server) executionPrincipal(ctx context.Context, p *auth.Principal, effective, caller []string, on surface) (*auth.Principal, error) {
 	if len(effective) > 1 || len(caller) > 1 || (len(effective) > 0 && len(caller) > 0) {
 		return nil, auth.ErrExecutionIdentity
 	}
@@ -55,7 +56,7 @@ func (s *Server) executionPrincipal(p *auth.Principal, effective, caller []strin
 		if err != nil {
 			return nil, err
 		}
-		return s.authn.Load().Delegate(p, c)
+		return s.configFor(ctx).auth.Delegate(p, c)
 	case p.Delegation:
 		if on == surfaceIntro && len(caller) == 0 {
 			return p, nil
@@ -74,6 +75,13 @@ func (s *Server) executionPrincipal(p *auth.Principal, effective, caller []strin
 		return &out, nil
 	}
 	return p, nil
+}
+
+// queryPolicyIdentity adds authenticated identity fields to query and
+// metadata policy inputs, including the inputs for limits and protections.
+func queryPolicyIdentity(input map[string]any, p *auth.Principal) {
+	input["auth_method"], input["issuer"] = p.Method, p.Issuer
+	policyIdentity(input, p)
 }
 
 // policyIdentity adds the delegation attributes to a policy input.

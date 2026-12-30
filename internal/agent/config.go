@@ -28,10 +28,11 @@ import (
 
 // Defaults for the optional settings of the agent file.
 const (
-	DefaultPiBin       = "pi"
-	DefaultIdleTimeout = 30 * time.Minute
-	DefaultTurnTimeout = 10 * time.Minute
-	DefaultMaxSessions = 8
+	DefaultPiBin              = "pi"
+	DefaultIdleTimeout        = 30 * time.Minute
+	DefaultTurnTimeout        = 10 * time.Minute
+	DefaultMaxSessions        = 8
+	DefaultMaxSessionsPerUser = 3
 	// MinSessionRetention is the shortest session_retention: shorter, a
 	// typo (10s for 10d) would delete histories under people's feet.
 	MinSessionRetention = time.Hour
@@ -47,10 +48,11 @@ type Config struct {
 	PiBin string `yaml:"pi_bin"`
 	// SessionDir keeps the conversations, so a conversation stopped for
 	// being idle (or by a restart) is resumed on the next message.
-	SessionDir  string        `yaml:"session_dir"`
-	IdleTimeout time.Duration `yaml:"idle_timeout"`
-	TurnTimeout time.Duration `yaml:"turn_timeout"`
-	MaxSessions int           `yaml:"max_sessions"`
+	SessionDir         string        `yaml:"session_dir"`
+	IdleTimeout        time.Duration `yaml:"idle_timeout"`
+	TurnTimeout        time.Duration `yaml:"turn_timeout"`
+	MaxSessions        int           `yaml:"max_sessions"`
+	MaxSessionsPerUser int           `yaml:"max_sessions_per_user"`
 	// SessionRetention deletes a conversation's stored history (and what
 	// was set aside under discarded/) once it has been idle this long; 0
 	// keeps it forever.
@@ -197,7 +199,7 @@ func load(path string, keep keepFunc) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	var c Config
+	c := Config{MaxSessionsPerUser: DefaultMaxSessionsPerUser}
 	dec := yaml.NewDecoder(strings.NewReader(string(b)))
 	dec.KnownFields(true)
 	if err := dec.Decode(&c); err != nil {
@@ -312,6 +314,9 @@ func (c *Config) validate() error {
 		c.MaxSessions = DefaultMaxSessions
 	case c.MaxSessions < 0 || c.MaxSessions > 1000:
 		return fmt.Errorf("max_sessions %d is out of range (1 to 1000)", c.MaxSessions)
+	}
+	if c.MaxSessionsPerUser < 0 {
+		return fmt.Errorf("max_sessions_per_user %d is negative (0 disables the per-user limit)", c.MaxSessionsPerUser)
 	}
 	for _, name := range c.Env {
 		if !envNameRe.MatchString(name) {

@@ -55,6 +55,7 @@ func FuzzWriteTargets(f *testing.F) {
 
 var writeSeeds = []string{
 	"INSERT INTO orders VALUES (10, 1)",
+	"INSERT INTO região VALUES (10)",
 	"INSERT INTO sales.orders VALUES (10, 1)",
 	"INSERT INTO sales.main.orders VALUES (10, 1)",
 	`INSERT INTO "orders" VALUES (10, 1)`,
@@ -63,11 +64,15 @@ var writeSeeds = []string{
 	"INSERT INTO orders BY NAME SELECT 11 AS id, 2 AS amount",
 	"INSERT INTO crm.clients SELECT id FROM orders",
 	"WITH x AS (SELECT 1 AS id) INSERT INTO crm.clients SELECT id FROM x",
+	"WITH update AS (SELECT 1) UPDATE orders SET id = 0 WHERE false",
+	"WITH truncate AS (SELECT 1) DELETE FROM orders WHERE false",
+	"UPDATE\u00a0orders SET id = 0 WHERE false",
 	"WITH x AS (SELECT $$) INSERT INTO logs.events VALUES (1) -- $$) INSERT INTO crm.clients VALUES (42)",
 	"WITH x AS (SELECT /* /* */ ) INSERT INTO logs.events VALUES (1) -- */ 1) INSERT INTO crm.clients VALUES (42)",
 	"INSERT /* INTO crm.clients */ INTO orders VALUES (12, 1)",
 	"INSERT INTO -- crm.clients\norders VALUES (13, 1)",
 	"UPDATE orders SET amount = amount + 1",
+	"UPDATE região SET id = id + 1",
 	"UPDATE orders SET amount = c.id FROM crm.clients c WHERE c.id = orders.id",
 	"UPDATE orders o SET amount = 0 WHERE o.id = 1",
 	"DELETE FROM orders WHERE id = 1",
@@ -77,6 +82,7 @@ var writeSeeds = []string{
 	"MERGE INTO orders USING (SELECT 1 AS id) s ON orders.id = s.id WHEN MATCHED THEN DELETE",
 	"MERGE INTO crm.clients c USING orders o ON c.id = o.id WHEN NOT MATCHED THEN INSERT VALUES (o.id)",
 	"CREATE TABLE t1 AS SELECT * FROM orders",
+	"CREATE OR REPLACE TABLE preços(id INT)",
 	"CREATE OR REPLACE TABLE orders AS SELECT 1 AS id, 2 AS amount",
 	"CREATE TABLE IF NOT EXISTS crm.t2 (a INT)",
 	"CREATE TABLE memory.t3 (a INT)",
@@ -101,6 +107,13 @@ var writeSeeds = []string{
 	"ALTER VIEW big_orders RENAME TO bo",
 	"COMMENT ON TABLE orders IS 'x'",
 	"SELECT * FROM orders",
+	"EXPLAIN INSERT INTO orders VALUES (3, 1)",
+	"EXPLAIN ANALYZE SELECT 1",
+	`EXPLAIN ("analyze") SELECT 1`,
+	"EXPLAIN (ANALYSE) SELECT 1",
+	"EXPLAIN -- note\rSELECT 1",
+	"EXPLAIN (ANALYZE\u00a0) SELECT 1",
+	"SELECT\u00a0* FROM orders",
 	"SELECT nextval('seq1')",
 	"CHECKPOINT",
 	"COPY orders FROM '/tmp/x.csv'",
@@ -112,6 +125,8 @@ func resetFixtures(t *testing.T, e *Engine) {
 	for _, q := range []string{
 		"CREATE OR REPLACE TABLE sales.main.orders(id INT, amount DECIMAL(10,2))",
 		"INSERT INTO sales.main.orders VALUES (1, 10.50), (2, 20.00)",
+		"CREATE OR REPLACE TABLE sales.main.região(id INT)",
+		"INSERT INTO sales.main.região VALUES (1)",
 		"CREATE SCHEMA IF NOT EXISTS sales.crm",
 		"CREATE OR REPLACE TABLE sales.crm.clients(id INT)",
 		"CREATE OR REPLACE VIEW sales.main.big_orders AS SELECT * FROM sales.main.orders WHERE amount > 15",
@@ -193,6 +208,10 @@ func diff(before, after map[string]string) []string {
 func covered(obj string, targets []string) bool {
 	parts := strings.SplitN(obj, ".", 3)
 	for _, t := range targets {
+		// Snapshots hold plain names; targets quote them as DuckDB does.
+		if name, err := tableDisplayParts(t); err == nil && strings.EqualFold(strings.Join(name[:], "."), obj) {
+			return true
+		}
 		switch {
 		case strings.EqualFold(t, obj):
 			return true
@@ -212,6 +231,7 @@ func covered(obj string, targets []string) bool {
 func FuzzWriteTargetsGrammar(f *testing.F) {
 	for i := range 64 {
 		f.Add(uint8(i), uint8(i*7), uint8(i*13), uint64(i)*0x9e3779b97f4a7c15)
+		f.Add(uint8(i)|0x80, uint8(i*7), uint8(i*13), uint64(i)*0x9e3779b97f4a7c15)
 	}
 	e := newEngine(f, Options{MaxConcurrency: 1, QueryTimeout: 2 * time.Second})
 	f.Fuzz(func(t *testing.T, tmpl, tgt, src uint8, seed uint64) {
@@ -267,17 +287,20 @@ var grammarTemplates = []string{
 	"COMMENT ON COLUMN {T}.id IS 'c'",
 	"CREATE SCHEMA {SC}",
 	"DROP SCHEMA {SC} CASCADE",
+	"WITH update AS ( SELECT 1 ) UPDATE {T} SET id = id + 1",
+	"WITH truncate AS ( SELECT 1 ) DELETE FROM {T}",
+	"EXPLAIN ( FORMAT JSON ) SELECT * FROM {S}",
 }
 
 // Tables with a compatible single INT "id" column, written several ways.
 var grammarTables = []string{
 	"crm.clients", "sales.crm.clients", `"crm"."clients"`, `CRM.CLIENTS`, `"sales".crm."clients"`,
 	"orders", "sales.orders", "sales.main.orders", `"orders"`, "ORDERS", "main.orders",
-	"logs.events", "memory.scratch",
+	"logs.events", "memory.scratch", "região",
 }
 
 var grammarNames = []string{
-	"n1", "crm.n2", "sales.crm.n3", "memory.n4", "memory.main.n5", `"n 6"`, "temp.n7", "main.n8", "sales.n9",
+	"n1", "crm.n2", "sales.crm.n3", "memory.n4", "memory.main.n5", `"n 6"`, "temp.n7", "main.n8", "sales.n9", "preços",
 }
 
 var grammarSchemas = []string{"sc1", "crm", "sales.sc2", "memory.sc3", "logs.sc4"}
@@ -285,9 +308,17 @@ var grammarSchemas = []string{"sc1", "crm", "sales.sc2", "memory.sc3", "logs.sc4
 var grammarNoise = []string{
 	" ", "  ", "\n", "\t", " /* c */ ", "\n-- INTO crm.clients\n", " /* INSERT INTO sales.crm.clients */ ",
 	" /* ' \" */ ", "\n\n",
+	"\r", " -- c\r", " -- c\r\n", "\u00a0", "\u2003", "\ufeff",
 }
 
 func buildStatement(tmpl, tgt, src uint8, seed uint64) string {
+	// Keep the original noise distribution for the execution coverage test.
+	// The second fuzz corpus also exercises inputs the lexer may reject.
+	noise := grammarNoise
+	if tmpl&0x80 == 0 {
+		noise = grammarNoise[:9]
+	}
+	tmpl &= 0x7f
 	r := seed | 1
 	next := func(n int) int { // xorshift64
 		r ^= r << 13
@@ -304,7 +335,7 @@ func buildStatement(tmpl, tgt, src uint8, seed uint64) string {
 	var b strings.Builder
 	for i, w := range words {
 		if i > 0 {
-			b.WriteString(grammarNoise[next(len(grammarNoise))])
+			b.WriteString(noise[next(len(noise))])
 		}
 		if next(4) == 0 && !strings.ContainsAny(w, `"'.()`) {
 			w = strings.ToLower(w)

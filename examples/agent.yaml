@@ -27,6 +27,7 @@ session_dir: ../data/agent
 # idle_timeout: 30m     # stop a conversation's process after this long without a message
 # turn_timeout: 10m     # abort an answer that takes longer
 # max_sessions: 8       # conversations with a live process at once
+# max_sessions_per_user: 3  # live conversations per mapped subject across channels (0 disables)
 
 # Delete a conversation's stored history (and older set-aside histories under
 # discarded/) once it has been idle this long; 0, the default, keeps them

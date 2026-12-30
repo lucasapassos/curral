@@ -190,7 +190,7 @@ func TestR2HiddenScans(t *testing.T) {
 	for sql, hidden := range map[string]int{
 		"SELECT count(*) FROM memory.main.v":                                 1,
 		"SELECT count(*) FROM lake." + table:                                 0,
-		"SELECT count(*) FROM lake." + table + " a, memory.main.v b LIMIT 1": 1,
+		"SELECT count(*) FROM lake." + table + " a, memory.main.v b LIMIT 1": 2,
 	} {
 		var insp Inspection
 		run(e, Request{SQL: sql}, func(_ context.Context, i Inspection) error { insp = i; return ErrForbidden })
@@ -221,6 +221,14 @@ func TestR2Protection(t *testing.T) {
 	if err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("protected %v, expected %v (err %v)", got, want, err)
 	}
+	if _, err := e.db.Exec("CREATE TABLE memory.main.r2_local AS SELECT 1 AS id UNION ALL SELECT 2; CREATE VIEW memory.main.r2_local_view AS SELECT * FROM memory.main.r2_local"); err != nil {
+		t.Fatal(err)
+	}
+	local := map[string]Protection{"memory.main.r2_local": {Filter: "id = 1"}}
+	if rows, err := runProtected(e, "SELECT * FROM memory.main.r2_local_view", local); err != nil || fmt.Sprint(rows) != "[[1]]" {
+		t.Fatalf("local view with Iceberg attached: %v %v", rows, err)
+	}
+
 	// A join with another lake table goes through the rewrite as well.
 	if _, err := runProtected(e, "SELECT count(*) FROM "+q+" a JOIN "+q+" b USING ("+col+")", prot); err != nil {
 		t.Fatalf("self-join: %v", err)

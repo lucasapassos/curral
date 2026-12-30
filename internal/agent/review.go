@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/lucasapassos/curral/internal/agentapi"
 	"github.com/lucasapassos/curral/internal/docs"
@@ -39,6 +40,40 @@ const proposalParts = 3
 // this Markup is handed.
 func proposalBudget(mk agentapi.Markup) int { return proposalParts * mk.MaxLen }
 
+// reviewBlock wraps before channel splitting, so every continuation carries
+// its own prefix and cannot look like a separate field or diff line.
+func reviewBlock(mk agentapi.Markup, text string) string {
+	const maxLine = 2800 // leaves room for a Slack section's fences
+	const continuation = "  | (continued) "
+	var out strings.Builder
+	for i, line := range strings.Split(text, "\n") {
+		if i > 0 {
+			out.WriteByte('\n')
+		}
+		for len(mk.Pre(line)) > maxLine {
+			// The channel encoders expand a character to at most five bytes
+			// per source byte for this preformatted text.
+			cut := (maxLine - 32) / 5
+			for !utf8.RuneStart(line[cut]) {
+				cut--
+			}
+			out.WriteString(line[:cut])
+			out.WriteByte('\n')
+			line = continuation + line[cut:]
+		}
+		out.WriteString(line)
+	}
+	return mk.Pre(out.String())
+}
+
+func reviewTitle(mk agentapi.Markup, label, title string) string {
+	title = reveal(title, true)
+	if strings.ContainsAny(title, "`*_~") || len(mk.Escape(title)) > 1000 {
+		return mk.Escape(label) + "\n" + reviewBlock(mk, title)
+	}
+	return mk.Escape(label+" ") + mk.Bold(mk.Escape(title))
+}
+
 // diffContext is how many unchanged lines are shown around each change.
 const diffContext = 2
 
@@ -48,15 +83,18 @@ const diffContext = 2
 const maxDiffCells = 4_000_000
 
 // serverFields are the document fields the server sets on every write
-// (docs.Doc: author, timestamps, updated_by) and the id, which a proposal
+// (docs.Doc: author, author namespace, timestamps, updated_by) and the id, which a proposal
 // shows on a line of its own. Nothing a proposal carries can set them, so
 // they are not part of what is reviewed.
 var serverFields = map[string]bool{
-	"id":                true,
-	"header.author":     true,
-	"header.created_at": true,
-	"header.updated_at": true,
-	"header.updated_by": true,
+	"id":                                  true,
+	"header.author":                       true,
+	"header.author_namespace.auth_method": true,
+	"header.author_namespace.issuer":      true,
+	"header.author_namespace.actor":       true,
+	"header.created_at":                   true,
+	"header.updated_at":                   true,
+	"header.updated_by":                   true,
 }
 
 // canonicalLines renders the writer's fields of d, one per line, in the

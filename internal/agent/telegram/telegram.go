@@ -92,10 +92,14 @@ type Channel struct {
 
 	// threads remembers the Target.Thread each bot message in a group was
 	// sent with, so a person replying to the bot continues that conversation
-	// (see thread.go); proposals remembers the text of each proposal message,
-	// to keep its formatting when a decision replaces the buttons.
-	threads   *boundedMap
-	proposals *boundedMap
+	// (see thread.go); proposals remembers the id and text of each proposal
+	// message, to verify the callback and keep the proposal's formatting.
+	threads   *boundedMap[string]
+	proposals *boundedMap[proposalMessage]
+}
+
+type proposalMessage struct {
+	id, text string
 }
 
 var _ agentapi.Channel = (*Channel)(nil)
@@ -136,8 +140,8 @@ func New(cfg Config) (*Channel, error) {
 		pollTimeout: pollTimeout,
 		sleep:       sleepCtx,
 		ackAfter:    ackAfter,
-		threads:     newBoundedMap(10000),
-		proposals:   newBoundedMap(1000),
+		threads:     newBoundedMap[string](10000),
+		proposals:   newBoundedMap[proposalMessage](1000),
 	}, nil
 }
 

@@ -9,7 +9,7 @@
 package audit
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,6 +25,14 @@ type Event struct {
 	TS                time.Time           `json:"ts"`
 	Event             string              `json:"event"` // query, schema, auth_failure, doc_create, doc_update, doc_delete, ...
 	RequestID         string              `json:"request_id"`
+	WorkerID          string              `json:"worker_id,omitempty"`
+	WorkerInstance    string              `json:"worker_instance,omitempty"`
+	WorkloadClass     string              `json:"workload_class,omitempty"`
+	ClusterRevision   string              `json:"cluster_revision,omitempty"`
+	JobID             string              `json:"job_id,omitempty"`
+	JobName           string              `json:"job_name,omitempty"`
+	Partition         int                 `json:"partition,omitempty"`
+	Partitions        int                 `json:"partitions,omitempty"`
 	Actor             string              `json:"actor,omitempty"`
 	Identity          any                 `json:"identity,omitempty"`
 	Caller            any                 `json:"caller,omitempty"`
@@ -33,6 +41,7 @@ type Event struct {
 	ParentRunID       string              `json:"parent_run_id,omitempty"`
 	User              string              `json:"user"`
 	AuthMethod        string              `json:"auth_method,omitempty"` // basic, api_key, jwt
+	Issuer            string              `json:"issuer,omitempty"`      // verified OIDC issuer
 	Roles             []string            `json:"roles,omitempty"`
 	RemoteAddr        string              `json:"remote_addr"`
 	ForwardedFor      string              `json:"forwarded_for,omitempty"`
@@ -59,6 +68,8 @@ type Event struct {
 	TimingMS          map[string]float64  `json:"timing_ms,omitempty"`
 	Error             string              `json:"error,omitempty"`
 	Version           string              `json:"curral_version"`
+	Suppressed        int64               `json:"suppressed,omitempty"`
+	Truncated         bool                `json:"truncated,omitempty"`
 }
 
 var (
@@ -68,30 +79,44 @@ var (
 
 // Writer serializes events to the sink in the background.
 type Writer struct {
-	path    string // "-" for stdout; read under mu
-	name    string // path at Open, for logs
-	log     *slog.Logger
-	ch      chan []byte
-	slots   chan struct{} // one per event queued or reserved
-	done    chan struct{}
-	closing sync.Once
-	inputMu sync.RWMutex // guards closing the queue against writers
-	closed  atomic.Bool
-	local   atomic.Bool
+	path     string // "-" for stdout; read under mu
+	name     string // path at Open, for logs
+	log      *slog.Logger
+	ch       chan queuedEvent
+	slots    chan struct{} // one per reserved, queued or unflushed event
+	wake     chan struct{}
+	stop     chan struct{}
+	done     chan struct{}
+	closing  sync.Once
+	stopping atomic.Bool
+	local    bool
 
 	configMu  sync.Mutex // serializes output replacement and shutdown
 	exportsMu sync.RWMutex
 	exports   []*exportWorker
 	retired   sync.WaitGroup
 
-	mu   sync.Mutex // guards f and bw
-	f    *os.File
-	bw   *bufio.Writer
-	fail atomic.Pointer[error]
+	enqueueMu sync.Mutex // serializes enqueue with the recovery health transition
+	mu        sync.Mutex // guards the sink and pending batch
+	f         *os.File
+	out       io.Writer
+	regular   bool
+	closed    bool
+	pending   batch
+
+	fail            atomic.Pointer[error]
+	bestEffortBytes atomic.Int64
 
 	Written, Dropped atomic.Int64
 	// Export totals are per destination. ExportErrors counts failed attempts.
 	ExportWritten, ExportDropped, ExportErrors atomic.Int64
+}
+
+type batch struct {
+	data       []byte
+	offset     int // bytes accepted by out if the last attempt failed
+	count      int
+	bestEffort int64
 }
 
 // Open starts a writer for path ("-" = stdout) with room for queue events.
@@ -111,14 +136,19 @@ func OpenWithSinks(path string, queue int, log *slog.Logger, sinks []SinkConfig)
 	}
 	w := &Writer{
 		path:  path,
+		local: path != "",
 		name:  path,
 		log:   log,
-		ch:    make(chan []byte, queue),
+		ch:    make(chan queuedEvent, queue),
 		slots: make(chan struct{}, queue),
+		wake:  make(chan struct{}, 1),
+		stop:  make(chan struct{}),
 		done:  make(chan struct{}),
 	}
-	if err := w.open(); err != nil {
-		return nil, err
+	if w.local {
+		if err := w.openLocked(); err != nil {
+			return nil, err
+		}
 	}
 	w.exports = workers
 	w.startWorkers(workers, sinks)
@@ -127,56 +157,12 @@ func OpenWithSinks(path string, queue int, log *slog.Logger, sinks []SinkConfig)
 	return w, nil
 }
 
-func (w *Writer) open() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.openPath(w.path)
-}
-
-// openPath replaces the current local output after the new one is opened.
-func (w *Writer) openPath(path string) error {
-	var file *os.File
-	var out io.Writer
-	switch path {
-	case "-":
-		out = os.Stdout
-	case "":
-	default:
-		var err error
-		file, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-		if err != nil {
-			return err
-		}
-		out = file
-	}
-	if w.bw != nil {
-		if err := w.bw.Flush(); err != nil && w.Healthy() == nil {
-			if file != nil {
-				file.Close()
-			}
-			w.setFail(err)
-			return err
-		}
-	}
-	if w.f != nil {
-		w.f.Close()
-	}
-	w.path = path
-	w.f = file
-	w.bw = nil
-	if out != nil {
-		w.bw = bufio.NewWriterSize(out, 64<<10)
-	}
-	w.local.Store(w.bw != nil)
-	return nil
-}
-
 // ReplaceOutputs updates the destinations. Retired workers drain in the
 // background while new events flow to the replacement sinks.
 func (w *Writer) ReplaceOutputs(path string, sinks []SinkConfig) error {
 	w.configMu.Lock()
 	defer w.configMu.Unlock()
-	if w.closed.Load() {
+	if w.stopping.Load() {
 		return ErrUnavailable
 	}
 	workers, err := prepareWorkers(cap(w.ch), sinks)
@@ -184,10 +170,14 @@ func (w *Writer) ReplaceOutputs(path string, sinks []SinkConfig) error {
 		return err
 	}
 	w.mu.Lock()
-	if path != w.path {
-		err = w.openPath(path)
-		if err == nil {
-			w.fail.Store(nil)
+	if (path == "") != (w.path == "") {
+		err = errors.New("changing local audit availability requires restart")
+	} else if path != w.path {
+		old := w.path
+		w.path = path
+		if err = w.reopenLocked("audit_reopened"); err != nil {
+			w.path = old
+			w.setFail(err)
 		}
 	}
 	w.mu.Unlock()
@@ -205,9 +195,36 @@ func (w *Writer) ReplaceOutputs(path string, sinks []SinkConfig) error {
 	return nil
 }
 
-// Reopen reopens the sink (e.g. after logrotate moved the file) and proves
-// it writable by recording an audit_reopened event; only then is a previous
-// failure cleared.
+func (w *Writer) openLocked() error {
+	var f *os.File
+	var regular bool
+	if w.path != "-" {
+		var err error
+		f, err = os.OpenFile(w.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return err
+		}
+		regular = info.Mode().IsRegular()
+	}
+	if w.f != nil {
+		w.f.Close()
+	}
+	w.f, w.regular = f, regular
+	w.out = os.Stdout
+	if f != nil {
+		w.out = f
+	}
+	return nil
+}
+
+// Reopen reopens the sink (e.g. after logrotate moved the file). A failing
+// writer becomes healthy once the reopened sink accepts its pending events
+// and the reopen marker.
 func (w *Writer) Reopen() error { return w.reopenAndProbe("audit_reopened") }
 
 func (w *Writer) setPath(p string) {
@@ -217,34 +234,83 @@ func (w *Writer) setPath(p string) {
 }
 
 func (w *Writer) reopenAndProbe(event string) error {
-	w.configMu.Lock()
-	defer w.configMu.Unlock()
-	if w.closed.Load() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
 		return ErrUnavailable
 	}
-	if err := w.open(); err != nil {
+	if !w.local {
+		return nil
+	}
+	err := w.reopenLocked(event)
+	if err != nil {
 		w.setFail(err)
+	}
+	return err
+}
+
+func (w *Writer) reopenLocked(event string) error {
+	if err := w.repairLocked(); err != nil {
+		return err
+	}
+	if err := w.openLocked(); err != nil {
+		return err
+	}
+	if err := w.flushLocked(); err != nil {
 		return err
 	}
 	line, _ := json.Marshal(&Event{TS: time.Now().UTC(), Event: event})
-	w.mu.Lock()
-	line = append(line, '\n')
-	var err error
-	if w.bw != nil {
-		_, err = w.bw.Write(line)
-		if err == nil {
-			err = w.bw.Flush()
-		}
-	}
-	w.mu.Unlock()
-	if err != nil {
-		w.setFail(err)
+	w.pending.data = append(line, '\n')
+	if err := w.flushLocked(); err != nil {
 		return err
 	}
-	w.fanOut(line)
-	if w.fail.Swap(nil) != nil {
-		w.log.Info("audit log recovered", "path", w.name)
+	if w.Healthy() == nil {
+		return nil
 	}
+	for {
+		w.enqueueMu.Lock()
+		if len(w.ch) == 0 {
+			w.fail.Store(nil)
+			w.enqueueMu.Unlock()
+			w.log.Info("audit log recovered", "path", w.name)
+			return nil
+		}
+		w.enqueueMu.Unlock()
+		w.takeBatchLocked()
+		if err := w.flushLocked(); err != nil {
+			return err
+		}
+	}
+}
+
+// Remove a partial line from the failed file before switching destinations.
+// Complete lines can remain in the old file. Retrying the batch may duplicate
+// those records. Streams cannot be truncated, so finish the write in place.
+func (w *Writer) repairLocked() error {
+	if w.pending.offset == 0 {
+		return nil
+	}
+	if !w.regular {
+		return w.flushLocked()
+	}
+	written := w.pending.data[:w.pending.offset]
+	if tail := len(written) - bytes.LastIndexByte(written, '\n') - 1; tail > 0 {
+		end, err := w.f.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return err
+		}
+		info, err := w.f.Stat()
+		if err != nil {
+			return err
+		}
+		if end != info.Size() || end < int64(tail) {
+			return errors.New("audit file changed during a partial write")
+		}
+		if err := w.f.Truncate(end - int64(tail)); err != nil {
+			return err
+		}
+	}
+	w.pending.offset = 0
 	return nil
 }
 
@@ -272,77 +338,113 @@ type Reservation struct {
 // Reserve claims room for one event, waiting up to wait for a free slot.
 // It fails while the sink is unhealthy.
 func (w *Writer) Reserve(wait time.Duration) (*Reservation, error) {
-	if w.closed.Load() {
-		return nil, ErrUnavailable
-	}
-	if !w.local.Load() {
-		return &Reservation{w: w}, nil
-	}
-	if err := w.Healthy(); err != nil {
+	if w.Healthy() != nil {
 		return nil, ErrUnavailable
 	}
 	select {
+	case <-w.stop:
+		return nil, ErrUnavailable
+	default:
+	}
+	if !w.local {
+		return &Reservation{w: w}, nil
+	}
+	select {
 	case w.slots <- struct{}{}:
-		return &Reservation{w: w, queued: true}, nil
+		return w.newReservation()
 	default:
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case w.slots <- struct{}{}:
-		return &Reservation{w: w, queued: true}, nil
+		return w.newReservation()
+	case <-w.stop:
+		return nil, ErrUnavailable
 	case <-t.C:
 		return nil, ErrQueueFull
 	}
 }
 
+func (w *Writer) newReservation() (*Reservation, error) {
+	if w.Healthy() != nil {
+		<-w.slots
+		return nil, ErrUnavailable
+	}
+	return &Reservation{w: w, queued: true}, nil
+}
+
 // Write queues ev using the reservation. It never blocks.
 func (r *Reservation) Write(ev *Event) {
+	r.write(ev, false)
+}
+
+type queuedEvent struct {
+	line       []byte
+	bestEffort bool
+}
+
+const maxBestEffortBytes = 64 << 20
+
+func (r *Reservation) write(ev *Event, bestEffort bool) {
 	if !r.used.CompareAndSwap(false, true) {
 		return
 	}
-
-	w := r.w
-	if !r.queued && ev.Error != "" {
-		safe := *ev
+	var b bytes.Buffer
+	encoder := json.NewEncoder(&b)
+	encoder.SetEscapeHTML(false)
+	event := boundedEvent(*ev)
+	if r.w.hasExports() {
+		safe := event
 		safe.Error = ""
-		ev = &safe
+		if err := encoder.Encode(safe); err == nil {
+			r.w.fanOut(bytes.Clone(b.Bytes()))
+		}
+		b.Reset()
 	}
-	b, err := json.Marshal(ev)
+	if !r.queued {
+		return
+	}
+	err := encoder.Encode(event)
 	if err != nil {
-		if r.queued {
-			<-w.slots
-		}
-		w.log.Error("audit event marshal failed")
+		<-r.w.slots
+		r.w.log.Error("audit event marshal failed", "err", err)
 		return
 	}
-	line := append(b, '\n')
-	exportLine := line
-	if ev.Error != "" {
-		exportLine = nil
-		if w.hasExports() {
-			safe := *ev
-			safe.Error = ""
-			if data, err := json.Marshal(&safe); err == nil {
-				exportLine = append(data, '\n')
-			}
-		}
-	}
-	w.inputMu.RLock()
-	defer w.inputMu.RUnlock()
-	if w.closed.Load() {
-		if r.queued {
-			<-w.slots
-		}
+	line := bytes.Clone(b.Bytes())
+	if bestEffort && r.w.bestEffortBytes.Add(int64(len(line))) > maxBestEffortBytes {
+		r.w.bestEffortBytes.Add(-int64(len(line)))
+		<-r.w.slots
+		r.w.Dropped.Add(1)
 		return
 	}
-	if exportLine != nil {
-		w.fanOut(exportLine)
+	w := r.w
+	w.enqueueMu.Lock()
+	select {
+	case <-w.stop:
+		w.enqueueMu.Unlock()
+		if bestEffort {
+			w.bestEffortBytes.Add(-int64(len(line)))
+		}
+		<-w.slots
+		w.Dropped.Add(1)
+		return
+	default:
 	}
-	if r.queued {
-		w.ch <- line // a slot is held, so ch has room
+	w.ch <- queuedEvent{line: line, bestEffort: bestEffort} // a slot is held, so ch has room
+	w.enqueueMu.Unlock()
+	w.signal()
+}
+
+func (w *Writer) signal() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
 	}
 }
+
+// Pending reports whether the reservation still holds its slot.
+func (r *Reservation) Pending() bool { return r != nil && !r.used.Load() }
 
 // Release frees an unused reservation.
 func (r *Reservation) Release() {
@@ -357,42 +459,94 @@ func (w *Writer) Record(ev *Event) {
 	r, err := w.Reserve(0)
 	if err != nil {
 		w.Dropped.Add(1)
-		w.log.Warn("audit event dropped", "event", ev.Event, "request_id", ev.RequestID, "err", err)
+		w.log.Warn("audit event dropped", "event", cut(ev.Event, maxFieldBytes), "request_id", cut(ev.RequestID, maxFieldBytes), "err", err)
 		return
 	}
-	r.Write(ev)
+	r.write(ev, true)
+}
+
+func (w *Writer) takeBatchLocked() {
+	for len(w.pending.data) < 64<<10 {
+		select {
+		case e := <-w.ch:
+			if w.pending.count == 0 {
+				w.pending.data = e.line
+			} else {
+				w.pending.data = append(w.pending.data, e.line...)
+			}
+			w.pending.count++
+			if e.bestEffort {
+				w.pending.bestEffort += int64(len(e.line))
+			}
+		default:
+			return
+		}
+	}
+}
+
+// flushLocked retains the whole batch and all its reservations until the
+// sink accepts it. If an error follows a partial write, offset records where
+// repair must resume.
+func (w *Writer) flushLocked() error {
+	b := &w.pending
+	if len(b.data) == 0 {
+		return nil
+	}
+	n, err := w.out.Write(b.data[b.offset:])
+	b.offset += n
+	if err != nil {
+		return err
+	}
+	if b.offset != len(b.data) {
+		return io.ErrShortWrite
+	}
+	w.Written.Add(int64(b.count))
+	w.bestEffortBytes.Add(-b.bestEffort)
+	for range b.count {
+		<-w.slots
+	}
+	*b = batch{}
+	return nil
+}
+
+func (w *Writer) flushNextLocked() {
+	w.takeBatchLocked()
+	if err := w.flushLocked(); err != nil {
+		w.setFail(err)
+	}
 }
 
 func (w *Writer) loop() {
 	defer close(w.done)
-	for b := range w.ch {
-		w.mu.Lock()
-		var err error
-		if w.bw != nil {
-			_, err = w.bw.Write(b)
-			if err == nil && len(w.ch) == 0 {
-				err = w.bw.Flush() // batch: flush once the queue drains
+	for {
+		select {
+		case <-w.wake:
+			w.mu.Lock()
+			if w.Healthy() == nil {
+				w.flushNextLocked()
+				if len(w.ch) > 0 {
+					w.signal()
+				}
 			}
+			w.mu.Unlock()
+		case <-w.stop:
+			w.mu.Lock()
+			for w.Healthy() == nil && len(w.ch) > 0 {
+				w.flushNextLocked()
+			}
+			if w.regular && w.Healthy() != nil {
+				if err := w.repairLocked(); err != nil {
+					w.setFail(err)
+				}
+			}
+			w.closed = true
+			if w.f != nil {
+				w.f.Close()
+			}
+			w.mu.Unlock()
+			return
 		}
-		w.mu.Unlock()
-		<-w.slots
-		if err != nil {
-			w.Dropped.Add(1)
-			w.setFail(err)
-			continue
-		}
-		w.Written.Add(1)
 	}
-	w.mu.Lock()
-	if w.bw != nil {
-		if err := w.bw.Flush(); err != nil {
-			w.setFail(err)
-		}
-	}
-	if w.f != nil {
-		w.f.Close()
-	}
-	w.mu.Unlock()
 }
 
 // recover periodically retries a failing sink.
@@ -415,10 +569,10 @@ func (w *Writer) recover() {
 func (w *Writer) Close() error {
 	w.closing.Do(func() {
 		w.configMu.Lock()
-		w.inputMu.Lock()
-		w.closed.Store(true)
-		close(w.ch)
-		w.inputMu.Unlock()
+		w.stopping.Store(true)
+		w.enqueueMu.Lock()
+		close(w.stop)
+		w.enqueueMu.Unlock()
 		w.exportsMu.Lock()
 		workers := w.exports
 		w.exports = nil

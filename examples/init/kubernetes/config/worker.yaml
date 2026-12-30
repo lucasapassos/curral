@@ -1,0 +1,6 @@
+# Helm supplies the topology, paths, limits and identity through flags.
+version: 1
+mode: worker
+logging:
+  format: json
+  level: info

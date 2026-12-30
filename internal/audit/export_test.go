@@ -125,7 +125,7 @@ func TestLocalParquetExport(t *testing.T) {
 	}
 	w.Record(&Event{
 		TS: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Event: "query", RequestID: "req-1",
-		Roles: []string{"admin"}, Identity: map[string]string{"kind": "agent"},
+		Roles: []string{"admin"}, Identity: map[string]any{"kind": "agent"},
 	})
 	if err := w.Close(); err != nil {
 		t.Fatal(err)

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lucasapassos/curral/internal/auth"
 	"github.com/lucasapassos/curral/internal/docs"
 	"github.com/lucasapassos/curral/internal/rerank"
 )
@@ -96,6 +97,54 @@ func ranker(t *testing.T, ts *httptest.Server) string {
 	}
 	s, _ := capa.Docs["ranker"].(string)
 	return s
+}
+
+func TestDocsSearchUsesCallerConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	ts, aw := newDocsServer(t, filepath.Join(dir, "docs"), filepath.Join(dir, "audit.jsonl"), func(s *Server) {
+		s.MaxConcurrencyPerUser = 1
+		group := userGroup(&auth.Principal{Name: "analyst", Method: auth.MethodBasic})
+		if !s.groups.tryAcquire(group, 1) {
+			t.Fatal("could not occupy the user slot")
+		}
+		t.Cleanup(func() { s.groups.release(group) })
+	})
+	defer aw.Close()
+	if r := docReq(t, ts, "POST", "analyst", "/v1/docs/search", `{"q":"orders"}`); r.status != 429 {
+		t.Fatalf("search with caller's slot occupied: %d %s", r.status, r.body)
+	}
+}
+
+func TestDocsSearchQuestionByteLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+		want  int
+	}{{"limited", 4, 400}, {"disabled", 0, 200}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := docs.OpenWithLimits(t.TempDir(), docs.Limits{MaxQuestionBytes: tc.limit}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ts, aw := newDocsServer(t, t.TempDir(), filepath.Join(t.TempDir(), "audit.log"), func(s *Server) {
+				s.Docs, s.MCPEnabled = store, true
+			})
+			defer aw.Close()
+			if r := docReq(t, ts, "POST", "analyst", "/v1/docs/search", `{"q":"ação"}`); r.status != tc.want ||
+				tc.limit > 0 && !strings.Contains(r.body, "q exceeds the limit of 4 bytes") {
+				t.Errorf("six UTF-8 bytes: %d %s, want %d", r.status, r.body, tc.want)
+			}
+			if r := docReq(t, ts, "POST", "analyst", "/v1/docs/search", `{"q":"açb"}`); r.status != 200 {
+				t.Errorf("exactly four UTF-8 bytes: %d %s", r.status, r.body)
+			}
+			r := docReq(t, ts, "POST", "analyst", "/mcp",
+				`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"curral_search_docs","arguments":{"q":"ação"}}}`,
+				"Content-Type", "application/json")
+			if r.status != 200 || strings.Contains(r.body, "HTTP 400") != (tc.limit > 0) {
+				t.Errorf("MCP question: %d %s", r.status, r.body)
+			}
+		})
+	}
 }
 
 func TestDocsSearchBM25(t *testing.T) {

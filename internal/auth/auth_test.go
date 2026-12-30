@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -33,13 +34,31 @@ func TestAuthenticateCacheSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := New(&config.Users{Users: []config.User{{Name: "u", PasswordHash: h, Roles: []string{"r"}}}}, 20*time.Millisecond)
-	if a.Authenticate("u", "pw") == nil || a.cacheCount.Load() != 1 {
-		t.Fatalf("cache count = %d", a.cacheCount.Load())
+	if a.Authenticate("u", "pw") == nil || len(a.cache) != 1 {
+		t.Fatalf("cache count = %d", len(a.cache))
 	}
 	time.Sleep(40 * time.Millisecond)
 	a.Sweep()
-	if a.cacheCount.Load() != 0 {
-		t.Fatalf("expired entry not swept: count = %d", a.cacheCount.Load())
+	if len(a.cache) != 0 {
+		t.Fatalf("expired entry not swept: count = %d", len(a.cache))
+	}
+}
+
+func TestAuthenticateCachesOneVerificationPerUser(t *testing.T) {
+	password := strings.Repeat("p", 72)
+	h, err := Hash(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(&config.Users{Users: []config.User{{Name: "u", PasswordHash: h}}}, time.Minute)
+	if a.Authenticate("u", password) == nil || a.Authenticate("u", password+"suffix") == nil {
+		t.Fatal("bcrypt-compatible credentials were rejected")
+	}
+	if len(a.cache) != 1 {
+		t.Fatalf("cache count = %d, want one entry for the user", len(a.cache))
+	}
+	if a.Authenticate("u", "wrong") != nil {
+		t.Fatal("cached verification accepted an incorrect password")
 	}
 }
 
@@ -80,5 +99,25 @@ func TestMapIdentity(t *testing.T) {
 	}
 	if got := a.MapIdentity(&Principal{Name: "eve@gmail.com"}).Roles; len(got) != 0 {
 		t.Fatalf("unmapped user got roles %v", got)
+	}
+}
+
+func TestPasswordCheckUsesContextAndRechecksAdmission(t *testing.T) {
+	a := New(&config.Users{}, 0)
+	a.bcryptSlots = make(chan struct{}, 1)
+	a.bcryptSlots <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if p, checked := a.AuthenticateContext(ctx, "u", "guess", nil); p != nil || checked {
+		t.Fatal("canceled request verified a password")
+	}
+	<-a.bcryptSlots
+	if p, checked := a.AuthenticateContext(context.Background(), "u", "guess", func() bool {
+		if len(a.bcryptSlots) != 1 {
+			t.Error("recheck ran without a bcrypt slot")
+		}
+		return false
+	}); p != nil || checked {
+		t.Fatal("authentication proceeded after admission was revoked")
 	}
 }

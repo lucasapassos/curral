@@ -134,6 +134,8 @@ func TestEventFiltersReplayAndSlowSubscriber(t *testing.T) {
 	}
 	_, sub := hub.subscribe(owner, filter, "", hub.currentGeneration())
 	defer hub.unsubscribe(owner, sub)
+	otherIssuer := ev
+	otherIssuer.Issuer = "another-issuer"
 	otherActor := ev
 	otherActor.Actor = "other"
 	otherAgent := ev
@@ -142,7 +144,7 @@ func TestEventFiltersReplayAndSlowSubscriber(t *testing.T) {
 	otherRun.RunID = "other"
 	otherPhase := ev
 	otherPhase.Event = "query.started"
-	for _, different := range []audit.Event{otherActor, otherAgent, otherRun, otherPhase} {
+	for _, different := range []audit.Event{otherIssuer, otherActor, otherAgent, otherRun, otherPhase} {
 		publish(different)
 	}
 	publish(ev)

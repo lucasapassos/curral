@@ -100,11 +100,21 @@ func RunStdio(ctx context.Context, r io.Reader, w io.Writer, cfg ClientConfig) e
 					return werr
 				}
 			} else if !isNotification(req) {
+				var probeErr error
 				resp := dispatchRPC(req, cfg.Version, func() bool {
-					return b.docsEnabled(ctx)
+					var enabled bool
+					enabled, probeErr = b.docsEnabled(ctx)
+					return enabled
 				}, func(spec *toolHTTPRequest) toolResult {
+					if probeErr != nil {
+						return errorToolResult(probeErr.Error())
+					}
 					return b.callRemote(ctx, spec)
 				})
+				if probeErr != nil {
+					resp.Result = nil
+					resp.Error = &rpcError{Code: errCodeInternal, Message: probeErr.Error()}
+				}
 				if werr := writeStdioRPC(bw, resp); werr != nil {
 					return werr
 				}
@@ -162,23 +172,26 @@ type stdioBridge struct {
 	docsOn      bool
 }
 
-func (b *stdioBridge) docsEnabled(ctx context.Context) bool {
+func (b *stdioBridge) docsEnabled(ctx context.Context) (bool, error) {
 	if b.docsChecked {
-		return b.docsOn
+		return b.docsOn, nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.baseURL+"/v1/capabilities", nil)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	b.applyAuth(req)
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	defer resp.Body.Close()
+	if err := redirectError(resp.StatusCode); err != nil {
+		return false, err
+	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return false
+		return false, nil
 	}
 	var capa struct {
 		Docs struct {
@@ -186,11 +199,11 @@ func (b *stdioBridge) docsEnabled(ctx context.Context) bool {
 		} `json:"docs"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&capa); err != nil {
-		return false
+		return false, nil
 	}
 	b.docsChecked = true
 	b.docsOn = capa.Docs.Enabled
-	return b.docsOn
+	return b.docsOn, nil
 }
 
 func (b *stdioBridge) callRemote(ctx context.Context, spec *toolHTTPRequest) toolResult {
@@ -223,6 +236,9 @@ func (b *stdioBridge) callRemote(ctx context.Context, spec *toolHTTPRequest) too
 		return errorToolResult("request failed: " + err.Error())
 	}
 	defer resp.Body.Close()
+	if err := redirectError(resp.StatusCode); err != nil {
+		return errorToolResult(err.Error())
+	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxStdioRespBytes+1))
 	if int64(len(body)) > maxStdioRespBytes {
 		return errorToolResult("response exceeds 32 MiB MCP bridge limit; add LIMIT or aggregate in SQL")
@@ -231,6 +247,13 @@ func (b *stdioBridge) callRemote(ctx context.Context, spec *toolHTTPRequest) too
 		return formatToolResponse(resp.StatusCode, resp.Header, resp.Trailer, nil, body, true)
 	}
 	return formatToolResponse(resp.StatusCode, resp.Header, resp.Trailer, nil, body, false)
+}
+
+func redirectError(status int) error {
+	if status >= 300 && status < 400 {
+		return fmt.Errorf("HTTP %d: server URL redirects. Configure the final server URL.", status)
+	}
+	return nil
 }
 
 func (b *stdioBridge) applyAuth(req *http.Request) {
@@ -257,5 +280,11 @@ func newHTTPClient(caFile string, insecure bool, timeout time.Duration) (*http.C
 		}
 		tr.TLSClientConfig.RootCAs = pool
 	}
-	return &http.Client{Transport: tr, Timeout: timeout}, nil
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
 }

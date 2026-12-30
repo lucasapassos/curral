@@ -1,0 +1,354 @@
+{
+  "date": "2026-12-27",
+  "base": "c035bdb",
+  "environment": "single host, synthetic, rootless kind, Kubernetes 1.37.0",
+  "scale": [
+    {"event":"grew","seconds":8.691,"cross_gateway_status":429,"generation":2},
+    {"event":"withdrawn","generation":3}
+  ],
+  "prometheus": {
+    "version": "3.5.0",
+    "targets": {"curral-1-gateway-0":"up","curral-0-gateway-0":"up"},
+    "samples": {
+      "curral_gateway_capacity": {"curral-0-gateway-0":3,"curral-1-gateway-0":2},
+      "curral_gateway_ready_workers": {"curral-0-gateway-0":3,"curral-1-gateway-0":2}
+    },
+    "alerts": {
+      "CurralGatewayScrapeDown": "inactive",
+      "CurralGatewayDegraded": "inactive",
+      "CurralGatewayQueueBacklog": "inactive"
+    }
+  },
+  "grafana": {
+    "version": "12.3.1",
+    "dashboard": {"uid":"curral-lab-gateways","panels":8,"provisioned":true},
+    "datasource_uid": "curral-lab-prometheus",
+    "proxied_samples": {"curral-0-gateway-0":3,"curral-1-gateway-0":2}
+  },
+  "operations": [
+    {
+      "access": {
+        "rbac_checks": 6,
+        "incorrect_san_status": 503,
+        "network_policy_isolation_observed": true,
+        "network_policy_endpoint_withdrawn": false,
+        "ready_endpoints": ["curral-0-gateway-0","curral-1-gateway-0"],
+        "verified_queries": 4
+      },
+      "manual": {"anonymous_status":401,"queries":2,"drains":2},
+      "data": {
+        "rows": 244141,
+        "verified_sales_queries": 4,
+        "bytes": 1017131008,
+        "upgrade_s": 32.442,
+        "rollback_s": 31.233,
+        "audit_prefix_preserved": true
+      },
+      "smoke": {
+        "events": [
+          {"event":"grew","seconds":4.187,"cross_gateway_status":429,"generation":2},
+          {"event":"withdrawn","generation":3}
+        ],
+        "replicas": 1
+      }
+    },
+    {
+      "certificates": {
+        "new_key": true,
+        "gateways_serving_new_leaf": 2,
+        "service_queries": 6,
+        "ready_endpoints": ["curral-0-gateway-0","curral-1-gateway-0"],
+        "verified_queries": 4
+      },
+      "upgrade": {
+        "before": "1",
+        "after": "3",
+        "predictive": [true,false,true],
+        "audit_prefix_preserved": true,
+        "ready_endpoints": ["curral-0-gateway-0","curral-1-gateway-0"],
+        "verified_queries": 4
+      },
+      "chaos": {
+        "retained_claims": 11,
+        "ready_endpoints": ["curral-0-gateway-0","curral-1-gateway-0"],
+        "verified_queries": 4,
+        "audit_prefix_preserved": true,
+        "interrupted": true,
+        "partial_lines": 4581105,
+        "concurrent_quota": 429,
+        "reservation_after_loss": true,
+        "old_container_stopped": true,
+        "peer_status": 200,
+        "lost_epoch_status": 503,
+        "coordinated_recovery_s": 34.04
+      },
+      "data": {
+        "rows": 2441407,
+        "verified_sales_queries": 4,
+        "bytes": 11127500800,
+        "upgrade_s": 32.817,
+        "rollback_s": 19.46,
+        "audit_prefix_preserved": true
+      },
+      "reinstall": {
+        "retained_claims": 11,
+        "ready_endpoints": ["curral-0-gateway-0","curral-1-gateway-0"],
+        "verified_queries": 4,
+        "audit_prefix_preserved": true
+      }
+    }
+  ],
+  "storage": [
+    {
+      "profile_gb": 1,
+      "parquet_files": 30,
+      "local_read_during_outage": true,
+      "restored": true,
+      "snapshots": [{"rows":122070,"amount_cents":73148415},{"rows":244141,"amount_cents":146301970}]
+    },
+    {
+      "profile_gb": 10,
+      "parquet_files": 300,
+      "local_read_during_outage": true,
+      "restored": true,
+      "snapshots": [{"rows":1220703,"amount_cents":731707053},{"rows":2441407,"amount_cents":1463502821}]
+    }
+  ],
+  "comparison": {
+    "standalone": {
+      "seconds": 20,
+      "clients": {"interactive":1,"heavy":1,"export":1},
+      "identities": 3,
+      "failures": 0,
+      "validated_qps": 49.48,
+      "by_class": {
+        "interactive": {"attempts":400,"validated":400,"http_status":{"200":400},"success_ms":{"p50":5,"p95":12,"p99":14}},
+        "heavy": {
+          "attempts": 198,
+          "validated": 198,
+          "http_status": {"200":198},
+          "success_ms": {"p50":96,"p95":130,"p99":185}
+        },
+        "export": {
+          "attempts": 399,
+          "validated": 399,
+          "http_status": {"200":399},
+          "success_ms": {"p50":14,"p95":20,"p99":25}
+        }
+      }
+    },
+    "shared": {
+      "seconds": 20,
+      "clients": {"interactive":1,"heavy":1,"export":1},
+      "identities": 3,
+      "failures": 0,
+      "validated_qps": 46.69,
+      "by_class": {
+        "interactive": {
+          "attempts": 399,
+          "validated": 399,
+          "http_status": {"200":399},
+          "success_ms": {"p50":10,"p95":24,"p99":41}
+        },
+        "heavy": {
+          "attempts": 140,
+          "validated": 140,
+          "http_status": {"200":140},
+          "success_ms": {"p50":127,"p95":279,"p99":296}
+        },
+        "export": {
+          "attempts": 398,
+          "validated": 398,
+          "http_status": {"200":398},
+          "success_ms": {"p50":18,"p95":39,"p99":62}
+        }
+      }
+    },
+    "dedicated": {
+      "seconds": 20,
+      "clients": {"interactive":1,"heavy":1,"export":1},
+      "identities": 3,
+      "failures": 0,
+      "validated_qps": 32.6,
+      "by_class": {
+        "interactive": {"attempts":399,"validated":399,"http_status":{"200":399},"success_ms":{"p50":8,"p95":21,"p99":34}},
+        "heavy": {
+          "attempts": 128,
+          "validated": 128,
+          "http_status": {"200":128},
+          "success_ms": {"p50":138,"p95":281,"p99":336}
+        },
+        "export": {
+          "attempts": 128,
+          "validated": 128,
+          "http_status": {"200":128},
+          "success_ms": {"p50":139,"p95":278,"p99":333}
+        }
+      }
+    },
+    "forwarded": {
+      "seconds": 20,
+      "clients": {"interactive":1,"heavy":1,"export":1},
+      "identities": 3,
+      "failures": 0,
+      "validated_qps": 39.84,
+      "by_class": {
+        "interactive": {
+          "attempts": 385,
+          "validated": 385,
+          "http_status": {"200":385},
+          "success_ms": {"p50":22,"p95":55,"p99":103}
+        },
+        "heavy": {
+          "attempts": 105,
+          "validated": 105,
+          "http_status": {"200":105},
+          "success_ms": {"p50":174,"p95":302,"p99":350}
+        },
+        "export": {
+          "attempts": 315,
+          "validated": 315,
+          "http_status": {"200":315},
+          "success_ms": {"p50":32,"p95":134,"p99":273}
+        }
+      }
+    }
+  },
+  "stability": {
+    "seconds": 600,
+    "clients": {"interactive":1,"heavy":1,"export":1},
+    "identities": 3,
+    "failures": 0,
+    "validated_qps": 33.27,
+    "by_class": {
+      "interactive": {
+        "attempts": 9338,
+        "validated": 9338,
+        "http_status": {"200":9338},
+        "success_ms": {"p50":40,"p95":124,"p99":196}
+      },
+      "heavy": {
+        "attempts": 2211,
+        "validated": 2211,
+        "http_status": {"200":2211},
+        "success_ms": {"p50":266,"p95":461,"p99":584}
+      },
+      "export": {
+        "attempts": 8416,
+        "validated": 8416,
+        "http_status": {"200":8416},
+        "success_ms": {"p50":50,"p95":152,"p99":245}
+      }
+    }
+  },
+  "bursts": {
+    "burst-first": {
+      "seconds": 30,
+      "clients": {"interactive":20,"heavy":3,"export":2},
+      "identities": 25,
+      "failures": 50,
+      "validated_qps": 58.73,
+      "by_class": {
+        "interactive": {
+          "attempts": 1575,
+          "validated": 1525,
+          "http_status": {"200":1525,"503":50},
+          "success_ms": {"p50":340,"p95":589,"p99":713}
+        },
+        "heavy": {
+          "attempts": 145,
+          "validated": 145,
+          "http_status": {"200":145},
+          "success_ms": {"p50":621,"p95":938,"p99":1107}
+        },
+        "export": {
+          "attempts": 120,
+          "validated": 120,
+          "http_status": {"200":120},
+          "success_ms": {"p50":456,"p95":843,"p99":1011}
+        }
+      }
+    },
+    "service-contended": {
+      "seconds": 30,
+      "clients": {"interactive":20,"heavy":3,"export":2},
+      "identities": 25,
+      "failures": 0,
+      "validated_qps": 39.09,
+      "by_class": {
+        "interactive": {
+          "attempts": 1042,
+          "validated": 1042,
+          "http_status": {"200":1042},
+          "success_ms": {"p50":502,"p95":1077,"p99":1484}
+        },
+        "heavy": {
+          "attempts": 97,
+          "validated": 97,
+          "http_status": {"200":97},
+          "success_ms": {"p50":839,"p95":1615,"p99":1886}
+        },
+        "export": {
+          "attempts": 54,
+          "validated": 54,
+          "http_status": {"200":54},
+          "success_ms": {"p50":1059,"p95":2078,"p99":2926}
+        }
+      }
+    },
+    "burst": {
+      "seconds": 30,
+      "clients": {"interactive":20,"heavy":3,"export":2},
+      "identities": 25,
+      "failures": 8,
+      "validated_qps": 97.93,
+      "by_class": {
+        "interactive": {
+          "attempts": 2376,
+          "validated": 2368,
+          "http_status": {"200":2368,"503":8},
+          "success_ms": {"p50":47,"p95":98,"p99":121}
+        },
+        "heavy": {
+          "attempts": 349,
+          "validated": 349,
+          "http_status": {"200":349},
+          "success_ms": {"p50":182,"p95":307,"p99":334}
+        },
+        "export": {
+          "attempts": 234,
+          "validated": 234,
+          "http_status": {"200":234},
+          "success_ms": {"p50":80,"p95":306,"p99":329}
+        }
+      }
+    },
+    "service": {
+      "seconds": 30,
+      "clients": {"interactive":20,"heavy":3,"export":2},
+      "identities": 25,
+      "failures": 0,
+      "validated_qps": 98.97,
+      "by_class": {
+        "interactive": {
+          "attempts": 2395,
+          "validated": 2395,
+          "http_status": {"200":2395},
+          "success_ms": {"p50":23,"p95":132,"p99":200}
+        },
+        "heavy": {
+          "attempts": 343,
+          "validated": 343,
+          "http_status": {"200":343},
+          "success_ms": {"p50":163,"p95":337,"p99":520}
+        },
+        "export": {
+          "attempts": 234,
+          "validated": 234,
+          "http_status": {"200":234},
+          "success_ms": {"p50":31,"p95":223,"p99":505}
+        }
+      }
+    }
+  }
+}

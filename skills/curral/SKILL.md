@@ -63,6 +63,18 @@ credentials file each, `CURRAL_CONFIG=~/.config/curral/prod` for one
 command and `.../staging` for another. The user runs `login` once per file
 (`CURRAL_CONFIG=... curral.sh login`).
 
+Include `https://` or `http://` in the URL for both scripts. HTTPS and
+loopback HTTP work without an opt-in. For remote HTTP, set
+`CURRAL_ALLOW_HTTP=1` in the environment or add that line to the
+credentials file. An environment value overrides the file, and only
+`1` enables remote HTTP. Both scripts warn before sending credentials
+over remote HTTP. Login applies the same rule and preserves an opt-in
+already in the credentials file. Redirects are errors.
+
+Both scripts ignore `.curlrc`. Set proxies with curl's environment
+variables, such as `http_proxy`, `https_proxy` and `NO_PROXY`. Set a custom
+CA with `CURRAL_CA`.
+
 **Which script:** `scripts/curral.sh` where there is `sh` (Linux, macOS,
 Git Bash, WSL). In PowerShell on Windows, use `scripts\curral.ps1` with the
 same commands, output and exit codes, run as:
@@ -163,10 +175,9 @@ What to look for in the response:
 - **`"docs": N` on a table:** how many semantic documents describe it (omitted when 0). Use this to skip listing `/v1/docs` for tables that have none.
 - **Missing table:** you have no access, or it does not exist; the
   listing (and `schema table=name`, which then returns `"tables": []`)
-  does not tell which. `dry-run "SELECT 1 FROM name"` does: `deny` with
-  `resolved: true` and the table in `tables` means it exists and you may
-  not read it; a 400 means no such table. Do not try to reach a denied
-  table another way.
+  does not tell which. A denied dry run can repeat the name from your SQL
+  without confirming that it exists. Do not try to reach a denied table
+  another way.
 
 `DESCRIBE table` (and `SHOW table`) through `/v1/query` gives the same
 columns, also for tables with row filters or masks; `SUMMARIZE table`
@@ -251,7 +262,7 @@ schema wins: the document may be outdated; mention it to the user.
 `{"sql": "...", "dry_run": true}` runs the inspection and applies the policy
 **without executing**. The response includes:
 - `decision` (`allow`/`deny`);
-- the tables the statement reads;
+- visible sources for an allowed statement, or names from your SQL for a denied statement;
 - on `allow`, the `limits` of your role (`max_rows`, `timeout`,
   `max_concurrency`) and, at the top level, **`max_rows`: the effective row
   limit** for this request, the smallest of the server's, your role's and

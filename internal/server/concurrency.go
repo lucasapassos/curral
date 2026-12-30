@@ -1,6 +1,52 @@
 package server
 
-import "sync"
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/lucasapassos/curral/internal/auth"
+	"github.com/lucasapassos/curral/internal/policy"
+)
+
+func userGroup(p *auth.Principal) string {
+	if p.Actor != "" {
+		// An asserted subject is local to the actor that asserted it.
+		return fmt.Sprintf("delegated:%q:%s", p.Actor, p.IdentityKey())
+	}
+	return "user:" + p.IdentityKey()
+}
+
+func policyGroup(name string) string { return "policy:" + name }
+
+func (s *Server) concurrencyLimit(p *auth.Principal, limits policy.Limits) int64 {
+	max := limits.MaxConcurrency
+	if max == 0 {
+		max = s.MaxConcurrencyPerUser
+	}
+	if p.Actor == "" {
+		max = minLimit(max, p.ActorMaxConcurrency)
+	}
+	return max
+}
+
+// admissionLimits supplies only principal information for query admission.
+// Statement-dependent limits are evaluated again after inspection.
+func admissionLimits(ctx context.Context, pol *policy.Policy, p *auth.Principal, listing bool) (policy.Limits, error) {
+	if pol == nil {
+		return policy.Limits{}, nil
+	}
+	in := map[string]any{
+		"user": p.Name, "roles": p.Roles,
+		"tables": []string{}, "targets": []string{}, "functions": []string{},
+		"databases": []string{}, "resolved": true,
+	}
+	if listing {
+		in["statement_type"] = "SELECT"
+	}
+	queryPolicyIdentity(in, p)
+	return pol.Limits(ctx, in)
+}
 
 // groupSlots counts running queries per concurrency group (a user, or a
 // group named by the policy) so one caller cannot occupy every engine slot.

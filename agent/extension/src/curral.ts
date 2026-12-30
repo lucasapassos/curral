@@ -36,6 +36,8 @@ export interface QueryResult {
 }
 
 const MAX_ERROR_TEXT = 500;
+const MAX_ERROR_BYTES = 64 * 1024;
+const MAX_QUERY_BYTES = 32 * 1024 * 1024;
 export const MAX_CAPTION_BYTES = 1024;
 
 /** redact removes the token from text that may reach the model. */
@@ -60,7 +62,7 @@ function reason(err: unknown): string {
 }
 
 async function errorText(res: Response): Promise<string> {
-  const body = await res.text().catch(() => "");
+  const body = await readText(res, MAX_ERROR_BYTES, "the error response was too large").catch(() => "");
   try {
     const j = JSON.parse(body);
     if (j && typeof j.error === "string") return j.error;
@@ -68,6 +70,28 @@ async function errorText(res: Response): Promise<string> {
     // not JSON
   }
   return body || res.statusText;
+}
+
+async function readText(res: Response, maxBytes: number, limitMessage: string): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new CurralError(limitMessage);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 function statusHint(status: number): string {
@@ -114,8 +138,9 @@ export async function query(conn: Conn, req: QueryRequest, signal?: AbortSignal)
   }
   let text: string;
   try {
-    text = await res.text();
+    text = await readText(res, MAX_QUERY_BYTES, "the query result exceeded 32 MiB; return fewer columns or aggregate in SQL");
   } catch (err) {
+    if (err instanceof CurralError) throw err;
     // curral aborts the response when a query fails after the first rows.
     throw new CurralError(`the query failed while streaming its result (${cut(reason(err), 120)}); try again or simplify the SQL`);
   }

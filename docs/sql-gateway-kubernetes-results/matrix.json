@@ -1,0 +1,58 @@
+{
+  "max_per_class": 2,
+  "repetitions": 2,
+  "currency": "LAB",
+  "driver_host": "local",
+  "steps": [
+    {
+      "interactive": 4,
+      "batch": 1
+    },
+    {
+      "interactive": 12,
+      "batch": 6
+    }
+  ],
+  "stages": [
+    {
+      "per_class": 1,
+      "namespace": "matrix-1",
+      "workers": {
+        "batch": {
+          "curral-0-batch-0": "curral-rozz5-worker"
+        },
+        "interactive": {
+          "curral-0-interactive-0": "curral-rozz5-worker2"
+        }
+      },
+      "nodes": {
+        "curral-rozz5-worker": "local",
+        "curral-rozz5-worker2": "local"
+      },
+      "load": "load-1.jsonl",
+      "recovery": "recovery-1.jsonl",
+      "recovery_elapsed_seconds": 3.329934722998587
+    },
+    {
+      "per_class": 2,
+      "namespace": "matrix-2",
+      "workers": {
+        "batch": {
+          "curral-0-batch-0": "curral-rozz5-worker2",
+          "curral-0-batch-1": "curral-rozz5-worker"
+        },
+        "interactive": {
+          "curral-0-interactive-0": "curral-rozz5-worker",
+          "curral-0-interactive-1": "curral-rozz5-worker2"
+        }
+      },
+      "nodes": {
+        "curral-rozz5-worker2": "local",
+        "curral-rozz5-worker": "local"
+      },
+      "load": "load-2.jsonl",
+      "recovery": "recovery-2.jsonl",
+      "recovery_elapsed_seconds": 3.335287239002355
+    }
+  ]
+}

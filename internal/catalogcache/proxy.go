@@ -4,11 +4,12 @@
 // and nothing in DuckDB caches it across transactions; against a remote
 // catalog that round trip is most of a query's latency. The proxy caches
 // successful GET responses for a TTL, collapses concurrent identical requests,
-// and drops the whole cache on any write (commits go through untouched).
+// and bypasses the cache while a write is in flight.
 package catalogcache
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,12 +24,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 // maxBody bounds what is kept in memory per cached response.
 const maxBody = 16 << 20
+
+const requestTimeout = 60 * time.Second
 
 // maxCacheBytes caps the total cached response bytes held by one proxy.
 const maxCacheBytes = 128 << 20
@@ -41,6 +42,19 @@ type entry struct {
 	header  http.Header
 	body    []byte
 	expires time.Time
+}
+
+type fetchCall struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	resp    *response
+	err     error
+}
+
+type fetchKey struct {
+	key string
+	gen uint64
 }
 
 type Proxy struct {
@@ -57,7 +71,8 @@ type Proxy struct {
 	entries map[string]entry
 	bytes   int64
 	gen     uint64 // bumped on invalidation so in-flight fills are discarded
-	group   singleflight.Group
+	writes  int
+	calls   map[fetchKey]*fetchCall
 
 	Hits, Misses, Passthrough atomic.Int64
 }
@@ -77,7 +92,7 @@ func Start(upstream string, ttl time.Duration, log *slog.Logger) (*Proxy, error)
 		upstream: u,
 		ttl:      ttl,
 		client: &http.Client{
-			Timeout:   60 * time.Second,
+			Timeout:   requestTimeout,
 			Transport: &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second, ForceAttemptHTTP2: true},
 			// Hand redirects back to DuckDB instead of following them with
 			// forwarded credentials.
@@ -87,6 +102,7 @@ func Start(upstream string, ttl time.Duration, log *slog.Logger) (*Proxy, error)
 		log:     log,
 		stop:    make(chan struct{}),
 		entries: map[string]entry{},
+		calls:   map[fetchKey]*fetchCall{},
 	}
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
 	go p.srv.Serve(ln)
@@ -144,10 +160,14 @@ func (p *Proxy) Close() error {
 // Invalidate drops every cached response.
 func (p *Proxy) Invalidate() {
 	p.mu.Lock()
+	p.invalidateLocked()
+	p.mu.Unlock()
+}
+
+func (p *Proxy) invalidateLocked() {
 	p.entries = map[string]entry{}
 	p.bytes = 0
 	p.gen++
-	p.mu.Unlock()
 }
 
 var hopHeaders = []string{
@@ -161,70 +181,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodGet {
-		// Writes change catalog state: forget everything, then forward.
-		p.Invalidate()
 		p.Passthrough.Add(1)
 		p.forward(w, r)
 		return
 	}
 
-	key := cacheKey(r)
-	p.mu.RLock()
-	e, ok := p.entries[key]
-	p.mu.RUnlock()
-	if ok && time.Now().Before(e.expires) {
-		p.Hits.Add(1)
-		writeEntry(w, e)
+	resp, err := p.get(r)
+	if r.Context().Err() != nil {
 		return
 	}
-
-	p.Misses.Add(1)
-	v, err, _ := p.group.Do(key, func() (any, error) {
-		p.mu.RLock()
-		startGen := p.gen
-		p.mu.RUnlock()
-		start := time.Now()
-		resp, err := p.do(r)
-		p.log.Debug("catalog cache miss", "path", r.URL.Path, "duration", time.Since(start), "err", err)
-		if err != nil {
-			return nil, err
-		}
-		if resp.status == http.StatusOK && len(resp.body) <= maxBody {
-			expires := time.Now().Add(p.ttl)
-			if credExp, ok := credentialExpiry(resp.body); ok && credExp.Add(-credentialMargin).Before(expires) {
-				expires = credExp.Add(-credentialMargin)
-			}
-			p.mu.Lock()
-			now := time.Now()
-			if p.gen == startGen && now.Before(expires) {
-				if prev, exists := p.entries[key]; exists {
-					p.bytes -= int64(len(prev.body))
-					delete(p.entries, key)
-				}
-				if p.bytes+int64(len(resp.body)) > maxCacheBytes {
-					p.sweepLocked(now)
-				}
-				for k, e := range p.entries {
-					if p.bytes+int64(len(resp.body)) <= maxCacheBytes {
-						break
-					}
-					p.bytes -= int64(len(e.body))
-					delete(p.entries, k)
-				}
-				if p.bytes+int64(len(resp.body)) <= maxCacheBytes {
-					p.entries[key] = entry{header: resp.header, body: resp.body, expires: expires}
-					p.bytes += int64(len(resp.body))
-				}
-			}
-			p.mu.Unlock()
-		}
-		return resp, nil
-	})
 	if err != nil {
 		http.Error(w, "catalog cache: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	resp := v.(*response)
 	if resp.status == http.StatusOK {
 		writeEntry(w, entry{header: resp.header, body: resp.body})
 		return
@@ -232,6 +201,95 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeader(w.Header(), resp.header)
 	w.WriteHeader(resp.status)
 	w.Write(resp.body)
+}
+
+func (p *Proxy) get(r *http.Request) (*response, error) {
+	key := cacheKey(r)
+	p.mu.Lock()
+	if p.writes != 0 {
+		p.mu.Unlock()
+		p.Misses.Add(1)
+		return p.do(r)
+	}
+	if e, ok := p.entries[key]; ok && time.Now().Before(e.expires) {
+		p.mu.Unlock()
+		p.Hits.Add(1)
+		return &response{status: http.StatusOK, header: e.header, body: e.body}, nil
+	}
+
+	p.Misses.Add(1)
+	id := fetchKey{key: key, gen: p.gen}
+	call := p.calls[id]
+	if call == nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestTimeout)
+		call = &fetchCall{done: make(chan struct{}), cancel: cancel}
+		p.calls[id] = call
+		go p.fetch(r.Clone(ctx), id, call)
+	}
+	call.waiters++
+	p.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.resp, call.err
+	case <-r.Context().Done():
+		p.mu.Lock()
+		if p.calls[id] == call {
+			call.waiters--
+			if call.waiters == 0 {
+				delete(p.calls, id)
+				call.cancel()
+			}
+		}
+		p.mu.Unlock()
+		return nil, r.Context().Err()
+	}
+}
+
+func (p *Proxy) fetch(r *http.Request, id fetchKey, call *fetchCall) {
+	defer call.cancel()
+	start := time.Now()
+	resp, err := p.do(r)
+	p.log.Debug("catalog cache miss", "path", r.URL.Path, "duration", time.Since(start), "err", err)
+	var expires time.Time
+	if err == nil && resp.status == http.StatusOK && len(resp.body) <= maxBody {
+		expires = time.Now().Add(p.ttl)
+		if credExp, ok := credentialExpiry(resp.body); ok && credExp.Add(-credentialMargin).Before(expires) {
+			expires = credExp.Add(-credentialMargin)
+		}
+	}
+
+	p.mu.Lock()
+	now := time.Now()
+	if p.gen == id.gen && p.writes == 0 && r.Context().Err() == nil && now.Before(expires) {
+		p.storeLocked(id.key, entry{header: resp.header, body: resp.body, expires: expires}, now)
+	}
+	if p.calls[id] == call {
+		delete(p.calls, id)
+	}
+	call.resp, call.err = resp, err
+	close(call.done)
+	p.mu.Unlock()
+}
+
+func (p *Proxy) storeLocked(key string, next entry, now time.Time) {
+	if prev, exists := p.entries[key]; exists {
+		p.bytes -= int64(len(prev.body))
+		delete(p.entries, key)
+	}
+	size := int64(len(next.body))
+	if p.bytes+size > maxCacheBytes {
+		p.sweepLocked(now)
+	}
+	for k, e := range p.entries {
+		if p.bytes+size <= maxCacheBytes {
+			break
+		}
+		p.bytes -= int64(len(e.body))
+		delete(p.entries, k)
+	}
+	p.entries[key] = next // maxBody is smaller than maxCacheBytes
+	p.bytes += size
 }
 
 type response struct {
@@ -262,19 +320,22 @@ func (p *Proxy) do(r *http.Request) (*response, error) {
 }
 
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
+	p.mu.Lock()
+	p.writes++
+	p.invalidateLocked()
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.writes--
+		p.mu.Unlock()
+	}()
+
+	res, status, err := p.forwardRequest(r)
+	// Start a fresh generation before sending any response, including an
+	// error. Keep bypassing the cache until the response has been copied.
+	p.Invalidate()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	req, err := p.outgoing(r, body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	res, err := p.client.Do(req)
-	if err != nil {
-		http.Error(w, "catalog cache: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, err.Error(), status)
 		return
 	}
 	defer res.Body.Close()
@@ -284,6 +345,22 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(res.StatusCode)
 	io.Copy(w, res.Body)
+}
+
+func (p *Proxy) forwardRequest(r *http.Request) (*http.Response, int, error) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+	req, err := p.outgoing(r, body)
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	res, err := p.client.Do(req)
+	if err != nil {
+		return nil, http.StatusBadGateway, fmt.Errorf("catalog cache: %w", err)
+	}
+	return res, res.StatusCode, nil
 }
 
 func (p *Proxy) outgoing(r *http.Request, body []byte) (*http.Request, error) {

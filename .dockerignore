@@ -5,3 +5,5 @@ data/
 *.duckdb
 *.duckdb.wal
 **/node_modules
+**/.credentials
+**/*.key

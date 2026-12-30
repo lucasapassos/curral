@@ -2,7 +2,7 @@
 
 For a local JSONL audit trail, keep using `--audit-log`. To add live events,
 exports or SQL history, pass `--logging examples/logging.yaml` (or set
-`CURRAL_LOGGING`). All three features are opt-in and independent of the
+`CURRAL_LOGGING`). You can also set `logging.file` in [curral.yaml](settings.md). All three features are opt-in and independent of the
 operational logger on stderr. See the [sample configuration](../examples/logging.yaml).
 
 ## Try it with Docker Compose
@@ -141,7 +141,7 @@ Use the SSE `event` field to distinguish `query.received`, `query.queued`
 `query.completed`, `query.failed`, `query.denied`, `query.cancelled` and
 `query.timeout`. Correlate JSON payloads using `request_id`. Dry runs and
 prepares do not execute. Filter by `agent`, `run_id`, `event` or your own
-`user`. Streams match the effective user, actor and authentication method. Shared keys with caller-only metadata cannot subscribe and those queries stay out of SSE. Auth and policy reloads close existing streams and clear replay. Streams omit raw
+`user`. Streams match the effective user, actor, authentication method and OIDC issuer. Shared keys with caller-only metadata cannot subscribe and those queries stay out of SSE. Auth and policy reloads close existing streams and clear replay. Streams omit raw
 errors and restrict SQL text to redacted statements up to 4096 bytes.
 Hash mode omits the text.
 

@@ -1,0 +1,1831 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "addons": {
+          "additionalProperties": false,
+          "properties": {
+            "agent": {
+              "additionalProperties": false,
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              },
+              "properties": {
+                "config": {
+                  "description": "Path to agent.yaml. Requires a build with the agent tag.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "enabled": {
+                  "description": "Load this add-on at startup. When false, its configuration file is ignored.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "enabled"
+              ],
+              "then": {
+                "required": [
+                  "config"
+                ]
+              },
+              "type": "object"
+            },
+            "documents": {
+              "additionalProperties": false,
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              },
+              "properties": {
+                "config": {
+                  "description": "Path to documents.yaml for the semantic document store and search.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "enabled": {
+                  "description": "Load this add-on at startup. When false, its configuration file is ignored.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "enabled"
+              ],
+              "then": {
+                "required": [
+                  "config"
+                ]
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "audit": {
+          "additionalProperties": false,
+          "properties": {
+            "destination": {
+              "description": "audit log file (JSON lines), '-' for stdout; empty disables local auditing. Queries are refused while it cannot be written; SIGHUP reopens it. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "queue": {
+              "description": "audit events buffered in memory",
+              "type": "integer"
+            },
+            "sql": {
+              "description": "SQL text in audit events: redacted (literals become ?), full or hash",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "auth": {
+          "additionalProperties": false,
+          "properties": {
+            "auditBurst": {
+              "description": "maximum burst of rejected authentication audit events",
+              "type": "integer"
+            },
+            "auditInterval": {
+              "description": "time between new anonymous authentication audit samples after the burst",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "cacheTTL": {
+              "description": "cache successful password checks for this long (0 = off)",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "failureWindow": {
+              "description": "window in which failed logins are counted",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "ipMaxFailures": {
+              "description": "failed logins from one client IP within the window before it is locked out (0 = off)",
+              "type": "integer"
+            },
+            "lockout": {
+              "description": "how long a lockout lasts",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "maxPending": {
+              "description": "maximum concurrent credential checks including queued logins",
+              "type": "integer"
+            },
+            "oidc": {
+              "additionalProperties": false,
+              "properties": {
+                "audience": {
+                  "description": "required audience (aud) of JWTs",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "hostedDomains": {
+                  "description": "only accept Google tokens whose hd claim is this Workspace domain (repeatable)",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "issuer": {
+                  "description": "accept bearer JWTs from this OIDC issuer (discovery + JWKS); empty disables",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxTokenBytes": {
+                  "description": "maximum JWT size in bytes before OIDC parsing (0 = no limit)",
+                  "type": "integer"
+                },
+                "providers": {
+                  "description": "YAML file listing multiple OIDC providers (mutually exclusive with --oidc-issuer). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "requireEmailVerified": {
+                  "description": "with --oidc-user-claim email, reject tokens without email_verified=true (disable for providers that never send it, e.g. Entra ID)",
+                  "type": "boolean"
+                },
+                "rolesClaim": {
+                  "description": "JWT claim with the roles; dotted paths allowed (realm_access.roles)",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "skew": {
+                  "description": "clock skew tolerated when validating JWT times",
+                  "examples": [
+                    "5s",
+                    "2m"
+                  ],
+                  "type": "string"
+                },
+                "userClaim": {
+                  "description": "JWT claim used as the user name (e.g. email, preferred_username)",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "userMaxFailures": {
+              "description": "failed logins for one user name within the window before it is locked out (0 = off)",
+              "type": "integer"
+            },
+            "users": {
+              "description": "users file with bcrypt password hashes and roles (required). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "authorization": {
+          "additionalProperties": false,
+          "properties": {
+            "limitsQuery": {
+              "description": "optional Rego rule with per-request limits {timeout, max_rows}, e.g. data.curral.limits",
+              "minLength": 1,
+              "type": "string"
+            },
+            "maskSaltFile": {
+              "description": "read the hash mask salt from this file (one final newline is ignored). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "masksQuery": {
+              "description": "optional Rego rule with column masks per table, e.g. data.curral.masks",
+              "minLength": 1,
+              "type": "string"
+            },
+            "policies": {
+              "description": "Rego policy file, or JSON/YAML data file exposed as data.* (repeatable, required). Relative paths resolve beside this YAML file.",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "query": {
+              "description": "Rego decision that must evaluate to true",
+              "minLength": 1,
+              "type": "string"
+            },
+            "rowFilters": {
+              "description": "row-level security file (per table, which rows matching users see); reloaded on SIGHUP. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "rowFiltersMissing": {
+              "description": "what to do when a table in --row-filters does not exist yet: strict (abort boot) or warn (log and keep rules for missing tables); reload denies access if validation fails",
+              "minLength": 1,
+              "type": "string"
+            },
+            "rowFiltersQuery": {
+              "description": "Rego table-to-SQL row predicates, ANDed with file-based RLS",
+              "minLength": 1,
+              "type": "string"
+            },
+            "tests": {
+              "description": "YAML file of declarative policy test cases to run in curral check. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "catalog": {
+          "description": "catalog file: extensions, secrets, databases to ATTACH (required). Relative paths resolve beside this YAML file.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "engine": {
+          "additionalProperties": false,
+          "properties": {
+            "allowedPaths": {
+              "description": "path or URL prefix still reachable with external access off (repeatable)",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "extensionDir": {
+              "description": "DuckDB extension_directory (for offline/preinstalled extensions). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "externalAccess": {
+              "description": "keep enable_external_access on (lets queries read files/URLs)",
+              "type": "boolean"
+            },
+            "maxTempSize": {
+              "description": "DuckDB max_temp_directory_size, e.g. 20GB",
+              "minLength": 1,
+              "type": "string"
+            },
+            "memoryLimit": {
+              "description": "DuckDB memory_limit, e.g. 8GB",
+              "minLength": 1,
+              "type": "string"
+            },
+            "schemaCacheTtl": {
+              "description": "reuse the /v1/schema listing for this long, then reload it in the background; DDL through curral reloads it at once (0 = load on every request)",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "tempDir": {
+              "description": "DuckDB temp_directory for spilling. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "threads": {
+              "description": "DuckDB threads (0 = DuckDB default)",
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "flight": {
+          "additionalProperties": false,
+          "properties": {
+            "listen": {
+              "description": "serve Arrow Flight SQL (JDBC/ADBC clients such as DBeaver and DataGrip) on this address, e.g. :31337, with the same users, policy, TLS and audit as HTTP; empty disables",
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxMessageBytes": {
+              "description": "maximum bytes in an incoming Flight SQL message",
+              "type": "integer"
+            },
+            "maxParameterBytes": {
+              "description": "maximum bytes per Flight SQL parameter stream, also applied separately to decoded parameters",
+              "type": "integer"
+            },
+            "maxParameterSets": {
+              "description": "maximum parameter sets in a Flight SQL prepared update",
+              "type": "integer"
+            },
+            "maxPatternBytes": {
+              "description": "maximum bytes in a Flight SQL metadata filter pattern",
+              "type": "integer"
+            },
+            "maxStreams": {
+              "description": "maximum concurrent streams per Flight SQL connection",
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "limits": {
+          "additionalProperties": false,
+          "properties": {
+            "maxBody": {
+              "description": "maximum request body size in bytes",
+              "type": "integer"
+            },
+            "maxConcurrency": {
+              "description": "queries executing at the same time",
+              "type": "integer"
+            },
+            "maxConcurrencyPerActor": {
+              "description": "concurrent queries one delegating API key (actor) may run at once across all its identities (0 = no limit)",
+              "type": "integer"
+            },
+            "maxConcurrencyPerUser": {
+              "description": "queries one user may run at once when the policy sets no max_concurrency (0 = no limit)",
+              "type": "integer"
+            },
+            "maxRows": {
+              "description": "maximum rows returned per query (0 = unlimited)",
+              "type": "integer"
+            },
+            "queryTimeout": {
+              "description": "maximum query duration (0 = none)",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "queueTimeout": {
+              "description": "how long a query waits for a free slot before 503",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "logging": {
+          "additionalProperties": false,
+          "properties": {
+            "file": {
+              "description": "optional logging YAML file (audit, exports, live events and query history). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "format": {
+              "description": "text or json",
+              "enum": [
+                "text",
+                "json"
+              ],
+              "minLength": 1,
+              "type": "string"
+            },
+            "level": {
+              "description": "debug, info, warn or error",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "mode": {
+          "const": "serve"
+        },
+        "server": {
+          "additionalProperties": false,
+          "properties": {
+            "httpIdleTimeout": {
+              "description": "public HTTP keep-alive idle timeout",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "httpProgressTimeout": {
+              "description": "public HTTP timeout for a blocked body read, write or flush",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "listen": {
+              "description": "HTTP listen address",
+              "minLength": 1,
+              "type": "string"
+            },
+            "mcp": {
+              "description": "enable the Streamable HTTP MCP endpoint at POST /mcp",
+              "type": "boolean"
+            },
+            "metrics": {
+              "description": "serve Prometheus /metrics on this separate address (e.g. 127.0.0.1:9090); empty disables",
+              "minLength": 1,
+              "type": "string"
+            },
+            "serveSkill": {
+              "description": "how much of the agent skill to serve, unauthenticated, at GET / and GET /skill/...: docs (SKILL.md and the API reference; the scripts come from the repository at this version), all (also the scripts, over TLS or to loopback only) or off",
+              "minLength": 1,
+              "type": "string"
+            },
+            "shutdownDrainTimeout": {
+              "description": "additional time to drain canceled requests and close the audit log",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "shutdownTimeout": {
+              "description": "time to allow listeners to shut down gracefully",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "tls": {
+              "additionalProperties": false,
+              "properties": {
+                "cert": {
+                  "description": "serve HTTPS with this certificate (PEM, full chain); reloaded on SIGHUP. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "key": {
+                  "description": "private key for --tls-cert (PEM). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "trustedProxies": {
+              "description": "CIDR or IP of a reverse proxy allowed to set X-Forwarded-For (repeatable)",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "audit": {
+          "additionalProperties": false,
+          "properties": {
+            "destination": {
+              "description": "audit destination (required). Use a JSON Lines file or '-' for stdout. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "queue": {
+              "description": "audit events buffered in memory",
+              "type": "integer"
+            },
+            "sql": {
+              "description": "SQL audit format (must be hash)",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "auth": {
+          "additionalProperties": false,
+          "properties": {
+            "auditBurst": {
+              "description": "maximum burst of rejected authentication audit events",
+              "type": "integer"
+            },
+            "auditInterval": {
+              "description": "time between new anonymous authentication audit samples after the burst",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "cacheTTL": {
+              "description": "cache successful password checks for this long (0 = off)",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "failureWindow": {
+              "description": "window in which failed logins are counted",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "ipMaxFailures": {
+              "description": "failed logins from one client IP within the window before it is locked out (0 = off)",
+              "type": "integer"
+            },
+            "lockout": {
+              "description": "how long a lockout lasts",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "maxPending": {
+              "description": "maximum concurrent credential checks including queued logins",
+              "type": "integer"
+            },
+            "oidc": {
+              "additionalProperties": false,
+              "properties": {
+                "audience": {
+                  "description": "required audience (aud) of JWTs",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "hostedDomains": {
+                  "description": "only accept Google tokens whose hd claim is this Workspace domain (repeatable)",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "issuer": {
+                  "description": "OIDC issuer for gateway bearer JWT authentication via discovery and JWKS. Empty disables single-issuer authentication",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxTokenBytes": {
+                  "description": "maximum JWT size in bytes before OIDC parsing (0 = no limit)",
+                  "type": "integer"
+                },
+                "providers": {
+                  "description": "YAML file listing multiple OIDC providers (mutually exclusive with --oidc-issuer). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "requireEmailVerified": {
+                  "description": "with --oidc-user-claim email, reject tokens without email_verified=true (disable for providers that never send it, e.g. Entra ID)",
+                  "type": "boolean"
+                },
+                "rolesClaim": {
+                  "description": "JWT claim with the roles; dotted paths allowed (realm_access.roles)",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "skew": {
+                  "description": "clock skew tolerated when validating JWT times",
+                  "examples": [
+                    "5s",
+                    "2m"
+                  ],
+                  "type": "string"
+                },
+                "userClaim": {
+                  "description": "JWT claim used as the user name (e.g. email, preferred_username)",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "userMaxFailures": {
+              "description": "failed logins for one user name within the window before it is locked out (0 = off)",
+              "type": "integer"
+            },
+            "users": {
+              "description": "users file with bcrypt password hashes and roles (required). API key concurrency limits require isolated pools. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "authorization": {
+          "additionalProperties": false,
+          "properties": {
+            "limitsQuery": {
+              "description": "per-request limits decision, e.g. data.curral.limits (requires isolated pools)",
+              "minLength": 1,
+              "type": "string"
+            },
+            "maskSaltFile": {
+              "description": "read the hash mask salt from this file (one final newline is ignored). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "maskSaltSha256": {
+              "description": "SHA-256 version of the effective mask salt (required with a salt)",
+              "minLength": 1,
+              "type": "string"
+            },
+            "masksQuery": {
+              "description": "optional Rego rule with column masks per table, e.g. data.curral.masks",
+              "minLength": 1,
+              "type": "string"
+            },
+            "policies": {
+              "description": "Rego policy file, or JSON/YAML data file exposed as data.* (repeatable, required). Relative paths resolve beside this YAML file.",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "query": {
+              "description": "Rego decision that must evaluate to true",
+              "minLength": 1,
+              "type": "string"
+            },
+            "rowFilters": {
+              "description": "row-level security file loaded at startup. Changes require a restart. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "rowFiltersMissing": {
+              "description": "must be strict. Missing tables abort worker startup",
+              "minLength": 1,
+              "type": "string"
+            },
+            "rowFiltersQuery": {
+              "description": "Rego table-to-SQL row predicates, ANDed with file-based RLS",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "catalog": {
+          "description": "catalog file for immutable DuckDB snapshots with READ_ONLY: true (required). Relative paths resolve beside this YAML file.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "cluster": {
+          "additionalProperties": false,
+          "properties": {
+            "quota": {
+              "additionalProperties": false,
+              "properties": {
+                "coordinator": {
+                  "description": "shared quota service HTTPS origin for dedicated pools",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "epoch": {
+                  "description": "pinned 32-character coordinator boot ID",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "tls": {
+              "additionalProperties": false,
+              "properties": {
+                "ca": {
+                  "description": "cluster CA bundle (required). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "cert": {
+                  "description": "cluster certificate chain (required). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "key": {
+                  "description": "cluster private key (required). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "engine": {
+          "additionalProperties": false,
+          "properties": {
+            "maxTempSize": {
+              "description": "DuckDB max_temp_directory_size, e.g. 20GB",
+              "minLength": 1,
+              "type": "string"
+            },
+            "memoryLimit": {
+              "description": "DuckDB memory_limit, e.g. 8GB",
+              "minLength": 1,
+              "type": "string"
+            },
+            "schemaCacheTtl": {
+              "description": "how long workers reuse the /v1/schema listing before a background refresh (0 = load on every request)",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "spillHttpfs": {
+              "description": "absolute path to a local httpfs.duckdb_extension for encrypted spill. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "spillHttpfsSha256": {
+              "description": "lowercase SHA-256 digest of the local spill extension",
+              "minLength": 1,
+              "type": "string"
+            },
+            "threads": {
+              "description": "DuckDB threads (0 = DuckDB default)",
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "gateway": {
+          "additionalProperties": false,
+          "properties": {
+            "discovery": {
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "description": "path to a versioned JSON worker inventory (exclusive with --worker). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": {
+                  "description": "Use file with a versioned inventory path or static with a list of workers.",
+                  "enum": [
+                    "file",
+                    "static"
+                  ],
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "workers": {
+                  "description": "worker ID=https://HOST:PORT (repeatable, required without --worker-file)",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "flight": {
+              "additionalProperties": false,
+              "properties": {
+                "listen": {
+                  "description": "experimental public read-only Flight SQL address (empty disables). Uses the gateway public TLS certificate, required outside loopback",
+                  "type": "string"
+                },
+                "maxMessageBytes": {
+                  "description": "maximum bytes in an incoming Flight SQL message",
+                  "type": "integer"
+                },
+                "maxParameterBytes": {
+                  "description": "maximum bytes per Flight SQL parameter stream, also applied separately to decoded parameters",
+                  "type": "integer"
+                },
+                "maxParameterSets": {
+                  "description": "maximum Flight SQL parameter sets (gateway prepared queries accept one set and updates are disabled)",
+                  "type": "integer"
+                },
+                "maxPatternBytes": {
+                  "description": "maximum bytes in a Flight SQL metadata filter pattern",
+                  "type": "integer"
+                },
+                "maxStreams": {
+                  "description": "maximum concurrent streams per Flight SQL connection",
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "journal": {
+              "description": "private persistent Linux directory for recovering coordinated quota leases. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "listen": {
+              "description": "TCP listen address in host:port form (required)",
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxActivePerIdentity": {
+              "description": "maximum active requests per authenticated identity (0 disables the cap)",
+              "type": "integer"
+            },
+            "mcp": {
+              "description": "enable the Streamable HTTP MCP endpoint at POST /mcp",
+              "type": "boolean"
+            },
+            "partitionJobs": {
+              "description": "local JSON file defining experimental batch jobs (requires dedicated pools). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "peer": {
+              "additionalProperties": false,
+              "properties": {
+                "cert": {
+                  "description": "peer server certificate chain signed by the cluster CA. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "clientName": {
+                  "description": "exact gateway client certificate DNS SAN for peers",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "gateway": {
+                  "description": "static peer gateway HTTPS DNS origin for coordinated dedicated pools",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "key": {
+                  "description": "peer server private key. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "listen": {
+                  "description": "private mTLS peer gateway listen address",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "pools": {
+              "additionalProperties": false,
+              "properties": {
+                "batch": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "workers": {
+                      "description": "Worker IDs for this dedicated pool. Supply the same bindings on every gateway and worker.",
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                },
+                "interactive": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "workers": {
+                      "description": "Worker IDs for this dedicated pool. Supply the same bindings on every gateway and worker.",
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                },
+                "resources": {
+                  "description": "ID=THREADS:MEMORY_MIB:TEMP_MIB for every pool worker on every node (repeatable, replaces --threads, --memory-limit and --max-temp-size)",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "queue": {
+              "additionalProperties": false,
+              "properties": {
+                "perClass": {
+                  "description": "maximum waiting requests per class (0 disables queueing)",
+                  "type": "integer"
+                },
+                "perIdentity": {
+                  "description": "maximum waiting requests per authenticated identity",
+                  "type": "integer"
+                },
+                "timeout": {
+                  "description": "maximum wait for gateway admission, measured from request arrival",
+                  "examples": [
+                    "5s",
+                    "2m"
+                  ],
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "reservations": {
+              "additionalProperties": false,
+              "properties": {
+                "batchSlots": {
+                  "description": "slots reserved for the batch class",
+                  "type": "integer"
+                },
+                "interactivePrincipals": {
+                  "description": "authenticated basic:NAME or api_key:NAME assigned to the interactive class (repeatable)",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "interactiveSlots": {
+                  "description": "slots reserved for the interactive class",
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "routing": {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "description": "dedicated pool query routing experiment (off, shadow, affinity, capacity-shadow, capacity, adaptive-shadow, adaptive)",
+                  "enum": [
+                    "off",
+                    "shadow",
+                    "affinity",
+                    "capacity-shadow",
+                    "capacity",
+                    "adaptive-shadow",
+                    "adaptive"
+                  ],
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "policy": {
+                  "description": "Rego decision returning interactive or batch (required with --pool-worker)",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "snapshotManifest": {
+              "description": "signed snapshot inventory for comparison with full local verification. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "snapshotPublicKey": {
+              "description": "trusted Ed25519 public key for the snapshot manifest (PEM). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "workloads": {
+              "additionalProperties": false,
+              "properties": {
+                "agents": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "principals": {
+                      "description": "authenticated basic:NAME or api_key:NAME assigned to the agent class (repeatable)",
+                      "items": {
+                        "pattern": "^(basic|api_key):.+",
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "slots": {
+                      "description": "shared gateway slots reserved for the agent class",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "dashboards": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "principals": {
+                      "description": "authenticated basic:NAME or api_key:NAME assigned to the dashboard class (repeatable)",
+                      "items": {
+                        "pattern": "^(basic|api_key):.+",
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "slots": {
+                      "description": "shared gateway slots reserved for the dashboard class",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "etl": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "principals": {
+                      "description": "authenticated basic:NAME or api_key:NAME assigned to the etl class (repeatable)",
+                      "items": {
+                        "pattern": "^(basic|api_key):.+",
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "slots": {
+                      "description": "shared gateway slots reserved for the etl class",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "limits": {
+          "additionalProperties": false,
+          "properties": {
+            "maxBody": {
+              "description": "maximum request body size in bytes",
+              "type": "integer"
+            },
+            "maxConcurrencyPerActor": {
+              "description": "per-actor concurrency limit (requires isolated pools when positive)",
+              "type": "integer"
+            },
+            "maxConcurrencyPerUser": {
+              "description": "per-user concurrency limit (requires isolated pools when positive)",
+              "type": "integer"
+            },
+            "maxRows": {
+              "description": "maximum rows returned per query (0 = unlimited)",
+              "type": "integer"
+            },
+            "queryTimeout": {
+              "description": "maximum query duration (must be positive)",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "logging": {
+          "additionalProperties": false,
+          "properties": {
+            "format": {
+              "description": "text or json",
+              "enum": [
+                "text",
+                "json"
+              ],
+              "minLength": 1,
+              "type": "string"
+            },
+            "level": {
+              "description": "debug, info, warn or error",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "mode": {
+          "const": "gateway"
+        },
+        "server": {
+          "additionalProperties": false,
+          "properties": {
+            "httpIdleTimeout": {
+              "description": "HTTP keep-alive idle timeout",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "httpProgressTimeout": {
+              "description": "HTTP timeout for a blocked body read, write or flush",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "metrics": {
+              "description": "separate Prometheus listener at a literal loopback IP and TCP port (empty disables)",
+              "minLength": 1,
+              "type": "string"
+            },
+            "shutdownDrainTimeout": {
+              "description": "additional time to drain canceled requests and close the audit log",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "shutdownTimeout": {
+              "description": "time to allow listeners to shut down gracefully",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "tls": {
+              "additionalProperties": false,
+              "properties": {
+                "cert": {
+                  "description": "public gateway TLS certificate (PEM, full chain). Required outside loopback. Changes require a restart. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "key": {
+                  "description": "private key for --tls-cert (PEM). Changes require a restart. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "trustedProxies": {
+              "description": "CIDR or IP of a reverse proxy allowed to set X-Forwarded-For (repeatable)",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "version",
+        "mode"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "audit": {
+          "additionalProperties": false,
+          "properties": {
+            "destination": {
+              "description": "audit destination (required). Use a JSON Lines file or '-' for stdout. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "queue": {
+              "description": "audit events buffered in memory",
+              "type": "integer"
+            },
+            "sql": {
+              "description": "SQL audit format (must be hash)",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "auth": {
+          "additionalProperties": false,
+          "properties": {
+            "auditBurst": {
+              "description": "maximum burst of rejected authentication audit events",
+              "type": "integer"
+            },
+            "auditInterval": {
+              "description": "time between new anonymous authentication audit samples after the burst",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "cacheTTL": {
+              "description": "cache successful password checks for this long (0 = off)",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "failureWindow": {
+              "description": "window in which failed logins are counted",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "ipMaxFailures": {
+              "description": "failed logins from one client IP within the window before it is locked out (0 = off)",
+              "type": "integer"
+            },
+            "lockout": {
+              "description": "how long a lockout lasts",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "maxPending": {
+              "description": "maximum concurrent credential checks including queued logins",
+              "type": "integer"
+            },
+            "oidc": {
+              "additionalProperties": false,
+              "properties": {
+                "audience": {
+                  "description": "required audience (aud) of JWTs",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "hostedDomains": {
+                  "description": "only accept Google tokens whose hd claim is this Workspace domain (repeatable)",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "issuer": {
+                  "description": "OIDC issuer for gateway bearer JWT authentication via discovery and JWKS. Empty disables single-issuer authentication",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxTokenBytes": {
+                  "description": "maximum JWT size in bytes before OIDC parsing (0 = no limit)",
+                  "type": "integer"
+                },
+                "providers": {
+                  "description": "YAML file listing multiple OIDC providers (mutually exclusive with --oidc-issuer). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "requireEmailVerified": {
+                  "description": "with --oidc-user-claim email, reject tokens without email_verified=true (disable for providers that never send it, e.g. Entra ID)",
+                  "type": "boolean"
+                },
+                "rolesClaim": {
+                  "description": "JWT claim with the roles; dotted paths allowed (realm_access.roles)",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "skew": {
+                  "description": "clock skew tolerated when validating JWT times",
+                  "examples": [
+                    "5s",
+                    "2m"
+                  ],
+                  "type": "string"
+                },
+                "userClaim": {
+                  "description": "JWT claim used as the user name (e.g. email, preferred_username)",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "userMaxFailures": {
+              "description": "failed logins for one user name within the window before it is locked out (0 = off)",
+              "type": "integer"
+            },
+            "users": {
+              "description": "users file with bcrypt password hashes and roles (required). API key concurrency limits require isolated pools. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "authorization": {
+          "additionalProperties": false,
+          "properties": {
+            "limitsQuery": {
+              "description": "per-request limits decision, e.g. data.curral.limits (requires isolated pools)",
+              "minLength": 1,
+              "type": "string"
+            },
+            "maskSaltFile": {
+              "description": "read the hash mask salt from this file (one final newline is ignored). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "maskSaltSha256": {
+              "description": "SHA-256 version of the effective mask salt (required with a salt)",
+              "minLength": 1,
+              "type": "string"
+            },
+            "masksQuery": {
+              "description": "optional Rego rule with column masks per table, e.g. data.curral.masks",
+              "minLength": 1,
+              "type": "string"
+            },
+            "policies": {
+              "description": "Rego policy file, or JSON/YAML data file exposed as data.* (repeatable, required). Relative paths resolve beside this YAML file.",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "query": {
+              "description": "Rego decision that must evaluate to true",
+              "minLength": 1,
+              "type": "string"
+            },
+            "rowFilters": {
+              "description": "row-level security file loaded at startup. Changes require a restart. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "rowFiltersMissing": {
+              "description": "must be strict. Missing tables abort worker startup",
+              "minLength": 1,
+              "type": "string"
+            },
+            "rowFiltersQuery": {
+              "description": "Rego table-to-SQL row predicates, ANDed with file-based RLS",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "catalog": {
+          "description": "catalog file for immutable DuckDB snapshots with READ_ONLY: true (required). Relative paths resolve beside this YAML file.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "cluster": {
+          "additionalProperties": false,
+          "properties": {
+            "quota": {
+              "additionalProperties": false,
+              "properties": {
+                "coordinator": {
+                  "description": "shared quota service HTTPS origin for dedicated pools",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "epoch": {
+                  "description": "pinned 32-character coordinator boot ID",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "tls": {
+              "additionalProperties": false,
+              "properties": {
+                "ca": {
+                  "description": "cluster CA bundle (required). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "cert": {
+                  "description": "cluster certificate chain (required). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "key": {
+                  "description": "cluster private key (required). Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "engine": {
+          "additionalProperties": false,
+          "properties": {
+            "maxTempSize": {
+              "description": "DuckDB max_temp_directory_size, e.g. 20GB",
+              "minLength": 1,
+              "type": "string"
+            },
+            "memoryLimit": {
+              "description": "DuckDB memory_limit, e.g. 8GB",
+              "minLength": 1,
+              "type": "string"
+            },
+            "schemaCacheTtl": {
+              "description": "how long workers reuse the /v1/schema listing before a background refresh (0 = load on every request)",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "spillHttpfs": {
+              "description": "absolute path to a local httpfs.duckdb_extension for encrypted spill. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "spillHttpfsSha256": {
+              "description": "lowercase SHA-256 digest of the local spill extension",
+              "minLength": 1,
+              "type": "string"
+            },
+            "tempDir": {
+              "description": "DuckDB temp_directory for spilling. Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "threads": {
+              "description": "DuckDB threads (0 = DuckDB default)",
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "gateway": {
+          "additionalProperties": false,
+          "properties": {
+            "pools": {
+              "additionalProperties": false,
+              "properties": {
+                "batch": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "workers": {
+                      "description": "Worker IDs for this dedicated pool. Supply the same bindings on every gateway and worker.",
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                },
+                "interactive": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "workers": {
+                      "description": "Worker IDs for this dedicated pool. Supply the same bindings on every gateway and worker.",
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                },
+                "resources": {
+                  "description": "ID=THREADS:MEMORY_MIB:TEMP_MIB for every pool worker on every node (repeatable, replaces --threads, --memory-limit and --max-temp-size)",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "routing": {
+              "additionalProperties": false,
+              "properties": {
+                "policy": {
+                  "description": "Rego decision returning interactive or batch (required with --pool-worker)",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "limits": {
+          "additionalProperties": false,
+          "properties": {
+            "maxBody": {
+              "description": "maximum request body size in bytes",
+              "type": "integer"
+            },
+            "maxConcurrency": {
+              "description": "worker capacity for concurrent requests (required, must be positive)",
+              "type": "integer"
+            },
+            "maxConcurrencyPerActor": {
+              "description": "per-actor concurrency limit (requires isolated pools when positive)",
+              "type": "integer"
+            },
+            "maxConcurrencyPerUser": {
+              "description": "per-user concurrency limit (requires isolated pools when positive)",
+              "type": "integer"
+            },
+            "maxRows": {
+              "description": "maximum rows returned per query (0 = unlimited)",
+              "type": "integer"
+            },
+            "queryTimeout": {
+              "description": "maximum query duration (must be positive)",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "logging": {
+          "additionalProperties": false,
+          "properties": {
+            "format": {
+              "description": "text or json",
+              "enum": [
+                "text",
+                "json"
+              ],
+              "minLength": 1,
+              "type": "string"
+            },
+            "level": {
+              "description": "debug, info, warn or error",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "mode": {
+          "const": "worker"
+        },
+        "server": {
+          "additionalProperties": false,
+          "properties": {
+            "httpIdleTimeout": {
+              "description": "HTTP keep-alive idle timeout",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "httpProgressTimeout": {
+              "description": "HTTP timeout for a blocked body read, write or flush",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "shutdownDrainTimeout": {
+              "description": "additional time to drain canceled requests and close the audit log",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "shutdownTimeout": {
+              "description": "time to allow listeners to shut down gracefully",
+              "examples": [
+                "5s",
+                "2m"
+              ],
+              "type": "string"
+            },
+            "trustedProxies": {
+              "description": "CIDR or IP of a reverse proxy allowed to set X-Forwarded-For (repeatable)",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "version": {
+          "const": 1
+        },
+        "worker": {
+          "additionalProperties": false,
+          "properties": {
+            "fenceFile": {
+              "description": "absolute path on durable private local storage for worker restart recovery (Linux). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "gatewayName": {
+              "description": "exact gateway client certificate DNS SAN (required)",
+              "minLength": 1,
+              "type": "string"
+            },
+            "id": {
+              "description": "unique worker identifier (required)",
+              "minLength": 1,
+              "type": "string"
+            },
+            "listen": {
+              "description": "TCP listen address in host:port form (required)",
+              "minLength": 1,
+              "type": "string"
+            },
+            "telemetry": {
+              "description": "collect worker resource telemetry (requires --worker-resources)",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "version",
+        "mode"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "cluster": {
+          "additionalProperties": false,
+          "properties": {
+            "tls": {
+              "additionalProperties": false,
+              "properties": {
+                "ca": {
+                  "description": "private cluster CA file. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "cert": {
+                  "description": "coordinator server certificate. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "key": {
+                  "description": "coordinator private key. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "mode": {
+          "const": "quota-coordinator"
+        },
+        "quota": {
+          "additionalProperties": false,
+          "properties": {
+            "epochFile": {
+              "description": "epoch publication (never overwritten, same etcd epoch reusable). Relative paths resolve beside this YAML file.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "etcd": {
+              "additionalProperties": false,
+              "properties": {
+                "ca": {
+                  "description": "etcd server CA file. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "cert": {
+                  "description": "etcd client certificate file. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "endpoints": {
+                  "description": "comma-separated HTTPS origins of one etcd v3 cluster",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "key": {
+                  "description": "absolute etcd quota ledger key",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "keyFile": {
+                  "description": "etcd client private key file. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "readinessListen": {
+                  "description": "optional private HTTP GET /readyz address (host:port)",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "tokenFile": {
+                  "description": "optional etcd v3 authorization token file. Relative paths resolve beside this YAML file.",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "gatewayName": {
+              "description": "exact gateway client DNS SAN",
+              "minLength": 1,
+              "type": "string"
+            },
+            "listen": {
+              "description": "private TCP listen address (host:port)",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "version",
+        "mode"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "Curral service settings"
+}

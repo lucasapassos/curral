@@ -100,9 +100,11 @@ func (e *Events) currentGeneration() uint64 {
 	return e.generation
 }
 
-type eventOwner struct{ user, actor, method string }
+type eventOwner struct{ user, actor, method, issuer string }
 
-func ownerOf(ev audit.Event) eventOwner { return eventOwner{ev.User, ev.Actor, ev.AuthMethod} }
+func ownerOf(ev audit.Event) eventOwner {
+	return eventOwner{ev.User, ev.Actor, ev.AuthMethod, ev.Issuer}
+}
 
 type streamEvent struct {
 	id string
@@ -232,7 +234,7 @@ func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, p *auth.Pr
 		return
 	}
 	e := s.Events
-	owner := eventOwner{p.Name, p.Actor, p.Method}
+	owner := eventOwner{p.Name, p.Actor, p.Method, p.Issuer}
 	filter := eventFilter{agent: params.Get("agent"), runID: params.Get("run_id"), phase: params.Get("event")}
 	replay, sub := e.subscribe(owner, filter, r.Header.Get("Last-Event-ID"), generation)
 	if sub == nil {
@@ -315,7 +317,7 @@ func (s *Server) queryLifecycle(ev *audit.Event, sql string, verifiedOwner bool)
 	l := &queryLifecycle{
 		hub: s.Events,
 		base: audit.Event{
-			RequestID: ev.RequestID, User: ev.User, Actor: ev.Actor, AuthMethod: ev.AuthMethod,
+			RequestID: ev.RequestID, User: ev.User, Issuer: ev.Issuer, Actor: ev.Actor, AuthMethod: ev.AuthMethod,
 			Agent: ev.Agent, RunID: ev.RunID, ParentRunID: ev.ParentRunID, Version: ev.Version,
 			PolicySHA256: ev.PolicySHA256, SQLSHA256: ev.SQLSHA256, ParamsCount: ev.ParamsCount,
 			Database: ev.Database,

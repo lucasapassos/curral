@@ -49,6 +49,11 @@ class TruncatedResultWarning(UserWarning):
     """The result has exactly the server's row limit, so it may have been cut."""
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class Doc(dict):
     """A semantic document; etag is its version, for if_match= on later writes."""
 
@@ -83,14 +88,17 @@ class Client:
             self._auth = "Basic " + cred
         else:
             raise ValueError("pass token=... or user=/password=")
-        self._ssl = ssl.create_default_context(cafile=cafile) if cafile else None
+        context = ssl.create_default_context(cafile=cafile) if cafile else None
+        self._opener = urllib.request.build_opener(
+            _NoRedirect(), urllib.request.HTTPSHandler(context=context)
+        )
 
     def with_identity(self, subject: str, **fields: Any) -> Client:
         """Return a copy of this client acting on behalf of a delegated identity."""
         c = Client.__new__(Client)
         c.base, c.url = self.base, self.url
         c.database, c.timeout = self.database, self.timeout
-        c._auth, c._ssl = self._auth, self._ssl
+        c._auth, c._opener = self._auth, self._opener
         c._execution_context = {"subject": subject, **fields}
         c._caller_context = None
         return c
@@ -293,9 +301,12 @@ class Client:
             method=method,
         )
         try:
-            resp = urllib.request.urlopen(req, timeout=self.timeout, context=self._ssl)
+            resp = self._opener.open(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
-            raw = e.read()
+            with e:
+                if 300 <= e.code < 400:
+                    raise CurralError(e.code, "redirect refused", e.headers.get("X-Request-Id")) from None
+                raw = e.read()
             try:
                 msg = json.loads(raw).get("error", raw.decode())
             except ValueError:

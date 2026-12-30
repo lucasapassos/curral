@@ -53,6 +53,32 @@ login | status | capabilities | schema | query | dry-run | docs | search | doc |
 esac
 self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 config=${CURRAL_CONFIG:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/curral/credentials}
+nl='
+'
+
+check_url() {
+	case $1 in
+	[Hh][Tt][Tt][Pp][Ss]://*) ;;
+	[Hh][Tt][Tt][Pp]://*)
+		authority=${1#*://}
+		authority=${authority%%[/?#]*}
+		host_and_port=${authority##*@}
+		octet='(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])'
+		ipv6_loopback='((0{1,4}:){7}|((0{1,4}:)*0{1,4})?::(0{1,4}:)*)0{0,3}1'
+		case $host_and_port in
+		*"$nl"*) ;;
+		*)
+			if printf '%s\n' "$host_and_port" | LC_ALL=C grep -Eixq "(localhost\.?|\[$ipv6_loopback\]|127(\.$octet){3})(:[0-9]+)?"; then
+				return
+			fi
+			;;
+		esac
+		[ "$2" = 1 ] || die 'remote HTTP is disabled. Use HTTPS or set CURRAL_ALLOW_HTTP=1.'
+		echo 'curral: warning: remote HTTP sends credentials in cleartext. Use HTTPS.' >&2
+		;;
+	*) die 'CURRAL_URL must start with https:// or http://' ;;
+	esac
+}
 
 # login: asks for the connection in the user's terminal (the password is not
 # echoed) and writes it to $config, so it never passes through an agent's
@@ -65,6 +91,11 @@ if [ "$cmd" = login ]; then
 	read -r new_url
 	new_url=${new_url:-${CURRAL_URL:-}}
 	[ -n "$new_url" ] || die "a URL is required"
+	f_allow_http=''
+	if [ -f "$config" ]; then
+		f_allow_http=$(sed -n 's/^CURRAL_ALLOW_HTTP=//p' "$config" | tail -n 1)
+	fi
+	check_url "$new_url" "${CURRAL_ALLOW_HTTP-$f_allow_http}"
 	printf 'User (empty to use an API key or token): ' >&2
 	read -r new_user
 	stty -echo
@@ -76,6 +107,7 @@ if [ "$cmd" = login ]; then
 	mkdir -p "$(dirname "$config")"
 	{
 		printf 'CURRAL_URL=%s\n' "$new_url"
+		[ "$f_allow_http" != 1 ] || printf 'CURRAL_ALLOW_HTTP=1\n'
 		if [ -n "$new_user" ]; then
 			printf 'CURRAL_USER=%s\nCURRAL_PASSWORD=%s\n' "$new_user" "$secret"
 		else
@@ -94,6 +126,7 @@ fi
 # Fill what the environment does not set from $config. Parsed, not sourced:
 # values are literal, without quotes.
 from=environment
+f_allow_http=''
 if [ -f "$config" ]; then
 	case $(ls -lLd -- "$config") in
 	-???------*) ;;
@@ -107,6 +140,7 @@ if [ -f "$config" ]; then
 		CURRAL_USER=*) f_user=${line#*=} ;;
 		CURRAL_PASSWORD=*) f_password=${line#*=} ;;
 		CURRAL_CA=*) f_ca=${line#*=} ;;
+		CURRAL_ALLOW_HTTP=*) f_allow_http=${line#*=} ;;
 		esac
 	done <"$config"
 	CURRAL_URL=${CURRAL_URL:-$f_url}
@@ -123,6 +157,7 @@ unconfigured() {
 	exit 5
 }
 [ -n "${CURRAL_URL:-}" ] || unconfigured "no CURRAL_URL"
+check_url "$CURRAL_URL" "${CURRAL_ALLOW_HTTP-$f_allow_http}"
 
 # Credentials go in a curl config file, not on the command line (ps).
 cfg_quote() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
@@ -140,33 +175,39 @@ if [ -n "${CURRAL_CA:-}" ]; then
 	printf 'cacert = "%s"\n' "$(cfg_quote "$CURRAL_CA")" >>"$tmp/auth"
 fi
 
-# json_string: stdin -> escaped JSON string.
+# json_string: one argument -> escaped JSON string.
 json_string() {
-	awk 'BEGIN { ORS = ""; print "\"" }
-	{
-		if (NR > 1) print "\\n"
-		gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r")
-		print
+	printf '%s\n' "$1" | LC_ALL=C awk 'BEGIN {
+		for (i = 1; i < 32; i++) escapes[sprintf("%c", i)] = sprintf("\\u%04x", i)
+		escapes["\t"] = "\\t"; escapes["\r"] = "\\r"
+		escapes["\\"] = "\\\\"; escapes["\""] = "\\\""
+		printf "\""
 	}
-	END { print "\"" }'
+	{
+		if (NR > 1) printf "\\n"
+		for (i = 1; i <= length($0); i++) {
+			c = substr($0, i, 1)
+			printf "%s", (c in escapes ? escapes[c] : c)
+		}
+	}
+	END { printf "\"" }'
 }
 
 json_param() {
 	case $1 in
-	true | false | null) printf '%s' "$1" ;;
-	\"*\") printf '%s' "$1" ;;
-	*)
-		if printf '%s' "$1" | grep -Eq '^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$'; then
-			printf '%s' "$1"
-		else
-			printf '%s' "$1" | json_string
-		fi
-		;;
+	true | false | null) printf '%s' "$1"; return ;;
+	*"$nl"*) json_string "$1"; return ;;
 	esac
+	# grep sees a single line here. A JSON string may contain only valid
+	# escapes and bytes outside the ASCII control range.
+	controls=$(printf '\001-\037')
+	if printf '%s\n' "$1" | LC_ALL=C grep -Exq '(-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?|"([^"\\'"$controls"']|\\(["\\/bfnrt]|u[0-9a-fA-F]{4}))*")'; then
+		printf '%s' "$1"
+	else
+		json_string "$1"
+	fi
 }
 
-nl='
-'
 cr=$(printf '\r')
 
 check_id() {
@@ -179,7 +220,7 @@ check_id() {
 request() {
 	out=${OUT:--}
 	set +e
-	status=$(curl -sS -K "$tmp/auth" -D "$tmp/headers" -o "$tmp/body" -w '%{http_code}' "$@")
+	status=$(curl -q --proto '=http,https' --globoff -sS -K "$tmp/auth" -D "$tmp/headers" -o "$tmp/body" -w '%{http_code}' "$@")
 	rc=$?
 	set -e
 	if [ "$rc" -ne 0 ]; then
@@ -190,6 +231,10 @@ request() {
 	fi
 	hdr() { tr -d '\r' <"$tmp/headers" | awk -v k="$1" 'BEGIN{IGNORECASE=1} tolower($0) ~ "^" tolower(k) ":" {sub(/^[^:]*: */, ""); v=$0} END{print v}'; }
 	reqid=$(hdr X-Request-Id)
+	if [ "$status" -ge 300 ] && [ "$status" -lt 400 ]; then
+		echo "curral: HTTP $status: server URL redirects (request $reqid). Set CURRAL_URL to the final server URL." >&2
+		exit 1
+	fi
 	if [ "$status" -ge 400 ]; then
 		echo "curral: HTTP $status (request $reqid)" >&2
 		retry=$(hdr Retry-After)
@@ -270,11 +315,11 @@ query | dry-run)
 	done
 	shift $((OPTIND - 1))
 	[ $# -eq 1 ] || die "pass the SQL as a single argument, after the options"
-	sql=$(printf '%s' "$1" | json_string)
+	sql=$(json_string "$1")
 	{
-		printf '{"sql":%s,"format":"%s"' "$sql" "$format"
+		printf '{"sql":%s,"format":%s' "$sql" "$(json_string "$format")"
 		[ -n "$params" ] && printf ',"params":[%s]' "$params"
-		[ -n "$database" ] && printf ',"database":%s' "$(printf '%s' "$database" | json_string)"
+		[ -n "$database" ] && printf ',"database":%s' "$(json_string "$database")"
 		[ -n "$maxrows" ] && printf ',"max_rows":%s' "$maxrows"
 		[ "$cmd" = dry-run ] && printf ',"dry_run":true'
 		printf '}'
@@ -303,14 +348,14 @@ search)
 	while [ $# -gt 1 ]; do
 		case $1 in
 		table=* | schema=* | fields=*)
-			body="$body,\"${1%%=*}\":$(printf '%s' "${1#*=}" | json_string)" ;;
+			body="$body,\"${1%%=*}\":$(json_string "${1#*=}")" ;;
 		tables=* | schemas=*)
 			key=${1%%=*}
 			arr=""
 			oldifs=$IFS
 			IFS=,
 			for item in ${1#*=}; do
-				[ -n "$item" ] && arr="${arr:+$arr,}$(printf '%s' "$item" | json_string)"
+				[ -n "$item" ] && arr="${arr:+$arr,}$(json_string "$item")"
 			done
 			IFS=$oldifs
 			body="$body,\"$key\":[$arr]" ;;
@@ -323,7 +368,7 @@ search)
 		esac
 		shift
 	done
-	printf '{"q":%s%s}' "$(printf '%s' "$1" | json_string)" "$body" >"$tmp/req"
+	printf '{"q":%s%s}' "$(json_string "$1")" "$body" >"$tmp/req"
 	OUT=- request -H 'Content-Type: application/json' --data-binary "@$tmp/req" "$url/v1/docs/search"
 	;;
 doc)

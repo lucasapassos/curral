@@ -225,9 +225,42 @@ func TestHistoryBoundToSubject(t *testing.T) {
 		}
 	}
 	key := conversationKey(agentapi.ChannelSlack, dm(slackAna, to.Chat, ""))
-	if convID(key, "ana@example.com") == convID(key, "other@example.com") {
+	if convID(key, "ana@example.com", "access") == convID(key, "other@example.com", "access") {
 		t.Fatal("convID ignores the subject")
 	}
+}
+
+func TestHistoryBoundToAuthorization(t *testing.T) {
+	cfg := testConfig(t)
+	b := newFakeBackend("ana@example.com")
+	m := newTestManager(t, cfg, b)
+	ch := newFakeChannel(agentapi.ChannelSlack)
+	target := agentapi.Target{Chat: "D-ana"}
+	m.OnMessage(bg, ch, dm(slackAna, target.Chat, "first"))
+	eventually(t, "answer", func() bool { return ch.has("send", target, "echo: first") })
+
+	m.Reload(cfg)
+	m.OnMessage(bg, ch, dm(slackAna, target.Chat, "history?"))
+	eventually(t, "history preserved on unchanged reload", func() bool { return ch.has("send", target, "history=1") })
+
+	b.mu.Lock()
+	b.authorization = map[string]string{"ana@example.com": "reduced-access"}
+	b.mu.Unlock()
+	m.Reload(cfg)
+	if m.liveSessions() != 0 {
+		t.Fatal("reload kept the session started under the previous permissions")
+	}
+	m.OnMessage(bg, ch, dm(slackAna, target.Chat, "history? again"))
+	eventually(t, "fresh history", func() bool { return ch.has("send", target, "history=0") })
+
+	b.mu.Lock()
+	delete(b.authorization, "ana@example.com")
+	b.mu.Unlock()
+	m.Reload(cfg)
+	m.OnMessage(bg, ch, dm(slackAna, target.Chat, "history? after access restored"))
+	eventually(t, "the former live transcript was set aside", func() bool {
+		return ch.count("send", target, "history=0") == 2
+	})
 }
 
 // A conversation stopped while its process is slow to exit (stubborn) and

@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -233,6 +234,146 @@ func TestMaxSessionsEviction(t *testing.T) {
 	}
 }
 
+func TestPerUserLimitAcrossChannels(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.MaxSessionsPerUser = 1
+	cfg.Telegram = &TelegramConfig{Users: map[string]string{"42": "ana@example.com"}}
+	m := newTestManager(t, cfg, newFakeBackend("ana@example.com", "bruno@example.com"))
+	slack, telegram := newFakeChannel(agentapi.ChannelSlack), newFakeChannel(agentapi.ChannelTelegram)
+	bruno := dm(slackBruno, "D-bruno", "hello")
+	m.OnMessage(bg, slack, bruno)
+	eventually(t, "Bruno's answer", func() bool { return slack.has("send", bruno.Reply, "echo: hello") })
+	ana := dm(slackAna, "D-ana", "hang")
+	m.OnMessage(bg, slack, ana)
+	eventually(t, "Ana's prompt", func() bool { return countKind(fakeLogs(t, cfg), "prompt") == 2 })
+	other := agentapi.Incoming{UserID: "42", Direct: true, Text: "other question", Reply: agentapi.Target{Chat: "42"}}
+	for range 4 {
+		m.OnMessage(bg, telegram, other)
+	}
+	eventually(t, "personal capacity notice", func() bool { return telegram.has("send", other.Reply, msgUserFull) })
+	ana.Text = "continue"
+	m.OnMessage(bg, slack, ana)
+	eventually(t, "existing conversation continued", func() bool { return countKind(fakeLogs(t, cfg), "follow_up") == 1 })
+	if m.sessionFor(conversationKey(slack.Name(), bruno)) == nil || m.liveSessions() != 2 {
+		t.Fatal("a blocked account evicted another subject or opened its own session")
+	}
+	m.Close()
+	if n := telegram.count("send", other.Reply, msgUserFull); n != 1 {
+		t.Fatalf("sent %d capacity notices, want 1", n)
+	}
+}
+
+func TestPerUserLimitEvictsOnlyOwnLongestIdle(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.MaxSessionsPerUser, cfg.MaxSessions = 2, 3
+	m := newTestManager(t, cfg, newFakeBackend("ana@example.com", "bruno@example.com"))
+	ch := newFakeChannel(agentapi.ChannelSlack)
+	bruno := dm(slackBruno, "bruno", "hello")
+	first, second := dm(slackAna, "first", "hello"), dm(slackAna, "second", "hello")
+	for _, msg := range []agentapi.Incoming{bruno, first, second} {
+		m.OnMessage(bg, ch, msg)
+		s := m.sessionFor(conversationKey(ch.Name(), msg))
+		eventually(t, msg.Reply.Chat+" idle", func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return !s.busy
+		})
+	}
+	newChat := dm(slackAna, "third", "hello")
+	m.OnMessage(bg, ch, newChat)
+	if m.sessionFor(conversationKey(ch.Name(), first)) != nil || m.liveSessions() != 3 {
+		t.Fatal("Ana's oldest session was not replaced")
+	}
+	for _, msg := range []agentapi.Incoming{bruno, second, newChat} {
+		if m.sessionFor(conversationKey(ch.Name(), msg)) == nil {
+			t.Fatalf("missing session for %s", msg.Reply.Chat)
+		}
+	}
+}
+
+func TestReloadLowerPerUserLimit(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.MaxSessionsPerUser = 0
+	m := newTestManager(t, cfg, newFakeBackend("ana@example.com"))
+	ch := newFakeChannel(agentapi.ChannelSlack)
+	idle := dm(slackAna, "idle", "hello")
+	m.OnMessage(bg, ch, idle)
+	s := m.sessionFor(conversationKey(ch.Name(), idle))
+	eventually(t, "idle session", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return !s.busy
+	})
+	first, second := dm(slackAna, "busy-1", "hang"), dm(slackAna, "busy-2", "hang")
+	m.OnMessage(bg, ch, first)
+	m.OnMessage(bg, ch, second)
+	eventually(t, "all prompts reached Pi", func() bool { return countKind(fakeLogs(t, cfg), "prompt") == 3 })
+	next := *cfg
+	next.MaxSessionsPerUser = 1
+	m.Reload(&next)
+	if m.liveSessions() != 2 || m.sessionFor(conversationKey(ch.Name(), idle)) != nil {
+		t.Fatal("reload should evict the idle session and keep both running turns")
+	}
+	for _, msg := range []agentapi.Incoming{first, second} {
+		msg.Text = "continue"
+		m.OnMessage(bg, ch, msg)
+	}
+	eventually(t, "both conversations continued", func() bool { return countKind(fakeLogs(t, cfg), "follow_up") == 2 })
+	blocked := dm(slackAna, "blocked", "hello")
+	m.OnMessage(bg, ch, blocked)
+	eventually(t, "reload takes effect on new sessions", func() bool { return ch.has("send", blocked.Reply, msgUserFull) })
+}
+
+func TestPerUserLimitDisabledOrAboveGlobal(t *testing.T) {
+	for _, limit := range []int{0, 5} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			cfg := testConfig(t)
+			cfg.MaxSessions, cfg.MaxSessionsPerUser = 4, limit
+			m := newTestManager(t, cfg, newFakeBackend("ana@example.com"))
+			ch := newFakeChannel(agentapi.ChannelSlack)
+			for i := range cfg.MaxSessions {
+				m.OnMessage(bg, ch, dm(slackAna, fmt.Sprint(i), "hang"))
+			}
+			if got := m.liveSessions(); got != cfg.MaxSessions {
+				t.Fatalf("got %d sessions, want %d", got, cfg.MaxSessions)
+			}
+			blocked := dm(slackAna, "blocked", "hello")
+			m.OnMessage(bg, ch, blocked)
+			eventually(t, "global capacity notice", func() bool { return ch.has("send", blocked.Reply, msgFull) })
+		})
+	}
+}
+
+func TestConversationQueueBoundIncludesPiFollowUps(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.TurnTimeout = 3 * time.Second
+	m := newTestManager(t, cfg, newFakeBackend("ana@example.com"))
+	ch := newFakeChannel(agentapi.ChannelSlack)
+	msg := dm(slackAna, "D-ana", "hang")
+	m.OnMessage(bg, ch, msg)
+	eventually(t, "first prompt", func() bool { return countKind(fakeLogs(t, cfg), "prompt") == 1 })
+	for i := range maxWaitingMessages {
+		msg.Text = fmt.Sprintf("queued-%02d", i)
+		m.OnMessage(bg, ch, msg)
+		eventually(t, msg.Text+" sent to Pi", func() bool { return countKind(fakeLogs(t, cfg), "follow_up") == i+1 })
+	}
+	msg.Text = "overflow"
+	for range 4 {
+		m.OnMessage(bg, ch, msg)
+	}
+	eventually(t, "queue capacity notice", func() bool { return ch.has("send", msg.Reply, msgQueueFull) })
+	eventually(t, "accepted messages processed after timeout", func() bool {
+		return ch.has("send", msg.Reply, "queued-19")
+	})
+	m.Close()
+	if ch.count("send", msg.Reply, msgQueueFull) != 1 || ch.has("send", msg.Reply, "overflow") {
+		t.Fatal("overflow was processed or generated more than one notice")
+	}
+	if got := countKind(fakeLogs(t, cfg), "follow_up"); got != maxWaitingMessages {
+		t.Fatalf("Pi got %d follow-ups, want %d", got, maxWaitingMessages)
+	}
+}
+
 func TestTurnTimeout(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.TurnTimeout = 300 * time.Millisecond
@@ -447,6 +588,38 @@ func TestProcessEnvironmentAndTokenFiles(t *testing.T) {
 	}
 	if len(b.live()) != 0 {
 		t.Fatal("token not revoked at close")
+	}
+}
+
+type blockedLookupBackend struct {
+	*fakeBackend
+	entered, release chan struct{}
+}
+
+func (b *blockedLookupBackend) Known(subject string) bool {
+	close(b.entered)
+	<-b.release
+	return b.fakeBackend.Known(subject)
+}
+
+func TestReloadDuringMessageLookup(t *testing.T) {
+	cfg := testConfig(t)
+	b := &blockedLookupBackend{newFakeBackend("ana@example.com"), make(chan struct{}), make(chan struct{})}
+	m := newTestManager(t, cfg, b)
+	ch := newFakeChannel(agentapi.ChannelSlack)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.OnMessage(bg, ch, dm(slackAna, "D-ana", "question"))
+	}()
+	<-b.entered
+	next := *cfg
+	next.Slack = &SlackConfig{AppToken: cfg.Slack.AppToken, BotToken: cfg.Slack.BotToken}
+	m.Reload(&next)
+	close(b.release)
+	<-done
+	if m.liveSessions() != 0 {
+		t.Fatal("the old mapping was used after reload")
 	}
 }
 

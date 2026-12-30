@@ -58,6 +58,30 @@ func TestRunningQueries(t *testing.T) {
 	}
 }
 
+func TestAuditExecutionScope(t *testing.T) {
+	calls := 0
+	e := newEngine(t, Options{Running: func() []audit.Event {
+		calls++
+		return []audit.Event{{RequestID: "one"}}
+	}})
+	const query = "SELECT request_id FROM curral.system.running_queries WHERE request_id = ?"
+	for _, sql := range []string{query + "; SELECT 1", "SELECT 1; " + query} {
+		if _, _, err := run(e, Request{SQL: sql, Params: []any{"one"}}, allowAll); err == nil || calls != 0 {
+			t.Fatalf("multi-statement request: calls=%d err=%v", calls, err)
+		}
+	}
+	req := Request{SQL: query, Params: []any{"one"}}
+	stop := errors.New("stop emitting")
+	err := e.Query(context.Background(), req, allowAll, func([]Column, Rows) error { return stop })
+	if !errors.Is(err, stop) || calls != 1 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+	e.auditScopes.Range(func(_, _ any) bool { t.Error("audit scope survived emitter failure"); return false })
+	if _, _, err := run(e, req, func(context.Context, Inspection) error { return ErrDryRun }); !errors.Is(err, ErrDryRun) || calls != 1 {
+		t.Fatalf("dry run: calls=%d err=%v", calls, err)
+	}
+}
+
 func TestQueryHistory(t *testing.T) {
 	dir := t.TempDir()
 	e := newEngine(t, Options{AuditHistory: &audit.SinkConfig{Type: "parquet", Path: dir}})

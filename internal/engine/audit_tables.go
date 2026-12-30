@@ -51,16 +51,13 @@ func (e *Engine) bootAuditTables(ctx context.Context, conn *sql.Conn) error {
 		// Require the internal view's argument even for dynamically built SQL.
 		key := rand.Text()
 		f := duckdb.RowTableFunction{
-			Config: duckdb.TableFunctionConfig{Arguments: []duckdb.TypeInfo{colType}},
-			BindArgumentsContext: func(ctx context.Context, _ map[string]any, args ...any) (duckdb.RowTableSource, error) {
+			Config: duckdb.TableFunctionConfig{Arguments: []duckdb.TypeInfo{colType, colType}},
+			BindArguments: func(_ map[string]any, args ...any) (duckdb.RowTableSource, error) {
 				if args[0] != key {
 					return nil, ErrForbidden
 				}
-				scope, _ := ctx.Value(auditExecutionKey{}).(*auditExecution)
-				if scope != nil && !scope.tables[table] {
-					scope = nil
-				}
-				return &auditTableSource{engine: e, table: table, column: column, scope: scope}, nil
+				id, _ := args[1].(string)
+				return &auditTableSource{engine: e, table: table, column: column, auditID: id}, nil
 			},
 		}
 		if err := duckdb.RegisterTableUDF(conn, name, f); err != nil {
@@ -71,7 +68,7 @@ func (e *Engine) bootAuditTables(ctx context.Context, conn *sql.Conn) error {
 			duration = "greatest(0, date_diff('millisecond', ts, current_timestamp))"
 		}
 		_, err := conn.ExecContext(ctx, "CREATE VIEW "+table+" AS SELECT records.*, "+duration+" AS duration_ms"+
-			" FROM (SELECT unnest(json_transform(record_json, "+quoteString(string(schema))+")) FROM "+name+"("+quoteString(key)+")) records")
+			" FROM (SELECT unnest(json_transform(record_json, "+quoteString(string(schema))+")) FROM "+name+"("+quoteString(key)+", getvariable('curral_audit_id'))) records")
 		return err
 	}
 
@@ -107,9 +104,7 @@ func internalAuditTable(function string) string {
 	}
 }
 
-type auditExecutionKey struct{}
-
-// auditExecution is attached only to an authorized request's execution context.
+// auditExecution holds the authorized tables for one request.
 // Cursors are also closed on early exit (LIMIT, cancellation or an emitter error).
 type auditExecution struct {
 	ctx    context.Context
@@ -178,10 +173,11 @@ func auditCatalogWrite(query, database string, insp Inspection) bool {
 }
 
 type auditTableSource struct {
-	engine *Engine
-	table  string
-	column []duckdb.ColumnInfo
-	scope  *auditExecution
+	engine  *Engine
+	table   string
+	column  []duckdb.ColumnInfo
+	auditID string
+	scope   *auditExecution
 
 	running []audit.Event
 	rows    *sql.Rows
@@ -194,10 +190,12 @@ func (s *auditTableSource) Cardinality() *duckdb.CardinalityInfo { return nil }
 func (s *auditTableSource) Init()                                {}
 
 func (s *auditTableSource) FillRow(row duckdb.Row) (bool, error) {
-	if s.scope == nil {
-		return false, nil
-	}
 	if !s.started {
+		v, ok := s.engine.auditScopes.Load(s.auditID)
+		if !ok || !v.(*auditExecution).tables[s.table] {
+			return false, nil
+		}
+		s.scope = v.(*auditExecution)
 		s.started = true
 		if s.table == runningTable {
 			s.scope.runningOnce.Do(func() { s.scope.running = s.engine.opts.Running() })

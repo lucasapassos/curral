@@ -30,14 +30,16 @@ var builtinPrompt string
 // Messages the people talking to the agent may see. They say what happened
 // and what to do, and nothing about the configuration behind it.
 const (
-	msgRefused  = "Sorry, I can't help you here. If you think you should have access, ask the person who runs this data server."
-	msgFull     = "I'm handling as many conversations as I can right now. Please try again in a minute."
-	msgNoStart  = "Sorry, I couldn't start working on that. Please try again in a few minutes."
-	msgCrashed  = "Sorry, something went wrong on my side and I lost track of this conversation. Send your question again and I'll start over."
-	msgTimeout  = "This was taking too long, so I stopped. Try asking for something narrower, or split the question into smaller steps."
-	msgModelErr = "Sorry, I couldn't reach the language model just now. Please try again in a moment."
-	msgNoAnswer = "I finished without an answer to show. Could you rephrase the question?"
-	msgFlooded  = "Sorry, the agent produced more output than I can handle, so I stopped and set this conversation aside. Send your question again, narrower if you can."
+	msgRefused   = "Sorry, I can't help you here. If you think you should have access, ask the person who runs this data server."
+	msgFull      = "I'm handling as many conversations as I can right now. Please try again in a minute."
+	msgUserFull  = "You have too many questions running. Please wait for one to finish."
+	msgQueueFull = "Too many messages are waiting in this conversation. Please wait for an answer."
+	msgNoStart   = "Sorry, I couldn't start working on that. Please try again in a few minutes."
+	msgCrashed   = "Sorry, something went wrong on my side and I lost track of this conversation. Send your question again and I'll start over."
+	msgTimeout   = "This was taking too long, so I stopped. Try asking for something narrower, or split the question into smaller steps."
+	msgModelErr  = "Sorry, I couldn't reach the language model just now. Please try again in a moment."
+	msgNoAnswer  = "I finished without an answer to show. Could you rephrase the question?"
+	msgFlooded   = "Sorry, the agent produced more output than I can handle, so I stopped and set this conversation aside. Send your question again, narrower if you can."
 )
 
 // Timings that are not configurable; variables so tests can shorten them.
@@ -55,15 +57,17 @@ var (
 // Bounds on what is kept of a turn's events, so a model (or a Pi) that
 // floods its output cannot grow memory or the chat without limit.
 const (
-	maxAnswerBytes = 64 << 10 // one answer posted to the chat; past it, cut with a note
-	maxModelError  = 2000     // a model error message kept for the log
+	maxAnswerBytes     = 64 << 10 // one answer posted to the chat; past it, cut with a note
+	answerTooLong      = "(The rest of this answer was too long to show.)"
+	maxModelError      = 2000 // a model error message kept for the log
+	maxWaitingMessages = 20   // inbox and follow-ups already handed to Pi
 )
 
 // Manager runs the conversations. It implements agentapi.Handler (for the
 // channels) and agentapi.Hooks (for the server).
 type Manager struct {
 	log     *slog.Logger
-	backend agentapi.Backend
+	backend authorizationBackend
 	piPath  string
 	runRoot string // per-process private directories, under session_dir
 
@@ -74,7 +78,7 @@ type Manager struct {
 	proposals map[string]*proposal
 	decided   map[string]decision // settled proposals, by id, for late presses
 	notes     map[string][]note   // by conversation id (convID), for the next prompt
-	refused   map[string]bool     // channel/user already refused once
+	refused   map[string]time.Time
 	// inUse counts, by conversation id (its directory under session_dir),
 	// the session goroutines that may still touch the directory: from the
 	// session's creation until its process is reaped. session_retention
@@ -102,9 +106,16 @@ type note struct {
 	at   time.Time
 }
 
+type authorizationBackend interface {
+	agentapi.Backend
+	// AuthorizationFingerprint returns an empty string for a subject
+	// without roles, or a stable identifier for their current access.
+	AuthorizationFingerprint(subject string) string
+}
+
 // New checks that Pi can be run and prepares the session directory. No
 // process starts until someone writes.
-func New(cfg *Config, backend agentapi.Backend, log *slog.Logger) (*Manager, error) {
+func New(cfg *Config, backend authorizationBackend, log *slog.Logger) (*Manager, error) {
 	if cfg == nil || backend == nil {
 		return nil, fmt.Errorf("agent: config and backend are required")
 	}
@@ -145,7 +156,7 @@ func New(cfg *Config, backend agentapi.Backend, log *slog.Logger) (*Manager, err
 		proposals: map[string]*proposal{},
 		decided:   map[string]decision{},
 		notes:     map[string][]note{},
-		refused:   map[string]bool{},
+		refused:   map[string]time.Time{},
 		inUse:     map[string]int{},
 		reaped:    map[string]chan struct{}{},
 		ctx:       ctx,
@@ -158,8 +169,8 @@ func New(cfg *Config, backend agentapi.Backend, log *slog.Logger) (*Manager, err
 
 // Reload applies a new configuration (SIGHUP): user mappings, limits and
 // timeouts at once; model, prompt and extension for processes started from
-// now on. Conversations of people no longer mapped to the same subject are
-// stopped. Channel tokens are not reloaded: the channels hold them.
+// now on. Conversations whose subject or access changes are stopped.
+// Channel tokens are not reloaded: the channels hold them.
 func (m *Manager) Reload(cfg *Config) {
 	if cfg == nil {
 		return
@@ -176,21 +187,31 @@ func (m *Manager) Reload(cfg *Config) {
 		return
 	}
 	m.cfg = cfg
-	m.refused = map[string]bool{}
+	m.refused = map[string]time.Time{}
 	for _, s := range m.sessions {
-		if cfg.Subject(s.api.Channel, s.userID) != s.api.Subject {
-			m.log.Info("agent: stopping conversation of a person whose mapping changed", "channel", s.api.Channel, "user", s.userID)
+		if changed := !s.authorizationCurrent(); changed || cfg.Subject(s.api.Channel, s.userID) != s.api.Subject {
+			s.discardOnExit.Store(changed)
+			m.log.Info("agent: stopping conversation whose mapping or access changed", "channel", s.api.Channel, "user", s.userID)
 			m.removeLocked(s)
 		}
 	}
+	if limit := m.perUserLimitLocked(); limit > 0 {
+		counts := map[string]int{}
+		for _, s := range m.sessions {
+			counts[s.api.Subject]++
+		}
+		for subject, count := range counts {
+			m.trimIdleLocked(subject, count, limit)
+		}
+	}
 	for len(m.sessions) > cfg.MaxSessions {
-		victim := m.longestIdleLocked()
+		victim := m.longestIdleLocked("")
 		if victim == nil {
 			break
 		}
 		m.removeLocked(victim)
 	}
-	m.log.Info("agent: configuration reloaded", "max_sessions", cfg.MaxSessions, "idle_timeout", cfg.IdleTimeout,
+	m.log.Info("agent: configuration reloaded", "max_sessions", cfg.MaxSessions, "max_sessions_per_user", cfg.MaxSessionsPerUser, "idle_timeout", cfg.IdleTimeout,
 		"docs_write", cfg.DocsWrite, "session_retention", cfg.SessionRetention)
 }
 
@@ -212,6 +233,14 @@ func (m *Manager) Close() {
 	m.cancel()
 	m.wg.Wait()
 	_ = os.RemoveAll(m.runRoot)
+}
+
+// AllowNotice checks whether a channel may send a private help notice.
+func (m *Manager) AllowNotice(channel, userID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	subject := m.cfg.Subject(channel, userID)
+	return !m.closed && subject != "" && m.backend.Known(subject)
 }
 
 // OnMessage implements agentapi.Handler.
@@ -236,26 +265,45 @@ func (m *Manager) OnMessage(_ context.Context, ch agentapi.Channel, msg agentapi
 	key := conversationKey(channel, msg)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed {
+	if m.closed || m.cfg.Subject(channel, msg.UserID) != subject {
 		return
 	}
 	s := m.sessions[key]
-	if s != nil && s.api.Subject != subject {
+	authorization := m.backend.AuthorizationFingerprint(subject)
+	if s != nil && (s.api.Subject != subject || s.authorization != authorization) {
+		if s.api.Subject == subject {
+			s.discardOnExit.Store(true)
+		}
 		m.removeLocked(s)
 		s = nil
 	}
+	if authorization == "" {
+		return
+	}
 	if s == nil {
-		if len(m.sessions) >= m.cfg.MaxSessions {
-			victim := m.longestIdleLocked()
+		var victim *session
+		if limit := m.perUserLimitLocked(); limit > 0 && m.subjectSessionsLocked(subject) >= limit {
+			victim = m.longestIdleLocked(subject)
 			if victim == nil {
-				m.log.Warn("agent: every conversation is busy; asked to retry", "max_sessions", m.cfg.MaxSessions, "channel", channel)
-				m.goSendLocked(ch, msg.Reply, ch.Markup().Escape(msgFull))
+				m.capacityRefusalLocked(ch, msg.Reply, subject, msgUserFull)
 				return
 			}
+		} else if len(m.sessions) >= m.cfg.MaxSessions {
+			victim = m.longestIdleLocked("")
+			if victim == nil {
+				m.capacityRefusalLocked(ch, msg.Reply, subject, msgFull)
+				return
+			}
+		}
+		if victim != nil {
 			m.log.Info("agent: stopping the longest idle conversation to make room", "channel", victim.api.Channel, "user", victim.userID)
 			m.removeLocked(victim)
 		}
-		s = m.newSessionLocked(key, subject, msg.UserID, msg.Direct, ch, msg.Reply)
+		s = m.newSessionLocked(key, subject, authorization, msg.UserID, msg.Direct, ch, msg.Reply)
+	}
+	if len(s.inbox)+s.pendingFollowUps >= maxWaitingMessages {
+		m.capacityRefusalLocked(ch, msg.Reply, subject, msgQueueFull)
+		return
 	}
 	s.inbox = append(s.inbox, text)
 	s.busy = true
@@ -291,18 +339,33 @@ func (m *Manager) refuse(ch agentapi.Channel, msg agentapi.Incoming, subject str
 	}
 	k := ch.Name() + "\x00" + msg.UserID
 	m.mu.Lock()
-	first := !m.refused[k]
-	if first {
-		if len(m.refused) >= refusedCap {
-			m.refused = map[string]bool{}
-		}
-		m.refused[k] = true
-	}
+	first := m.recordRefusalLocked(k, 0)
 	m.mu.Unlock()
 	m.log.Warn("agent: refused a message", "channel", ch.Name(), "user", msg.UserID, "subject", subject, "reason", reason, "answered", first)
 	if first {
 		m.goSend(ch, msg.Reply, ch.Markup().Escape(msgRefused))
 	}
+}
+
+// Capacity notices use the once-per-sender refusal pattern with a retry
+// interval, shared by all chat accounts mapped to the same subject.
+func (m *Manager) capacityRefusalLocked(ch agentapi.Channel, t agentapi.Target, subject, text string) {
+	if m.recordRefusalLocked("capacity\x00"+text+"\x00"+subject, time.Minute) {
+		m.log.Warn("agent: conversation capacity reached", "subject", subject, "channel", ch.Name(), "notice", text)
+		m.goSendLocked(ch, t, ch.Markup().Escape(text))
+	}
+}
+
+func (m *Manager) recordRefusalLocked(key string, interval time.Duration) bool {
+	now := time.Now()
+	if last, seen := m.refused[key]; seen && (interval == 0 || now.Sub(last) < interval) {
+		return false
+	}
+	if len(m.refused) >= refusedCap {
+		m.refused = map[string]time.Time{}
+	}
+	m.refused[key] = now
+	return true
 }
 
 // goSend posts text without holding up the caller.
@@ -330,12 +393,12 @@ func (m *Manager) goSendLocked(ch agentapi.Channel, t agentapi.Target, text stri
 	}()
 }
 
-// longestIdleLocked returns the idle conversation unused the longest, or
-// nil when every one is busy.
-func (m *Manager) longestIdleLocked() *session {
+// longestIdleLocked finds the least recently used idle conversation for
+// subject. An empty subject searches across all conversations.
+func (m *Manager) longestIdleLocked(subject string) *session {
 	var victim *session
 	for _, s := range m.sessions {
-		if s.busy {
+		if s.busy || (subject != "" && s.api.Subject != subject) {
 			continue
 		}
 		if victim == nil || s.lastUsed.Before(victim.lastUsed) {
@@ -343,6 +406,34 @@ func (m *Manager) longestIdleLocked() *session {
 		}
 	}
 	return victim
+}
+
+func (m *Manager) perUserLimitLocked() int {
+	if m.cfg.MaxSessionsPerUser > m.cfg.MaxSessions {
+		return 0
+	}
+	return m.cfg.MaxSessionsPerUser
+}
+
+func (m *Manager) subjectSessionsLocked(subject string) int {
+	count := 0
+	for _, s := range m.sessions {
+		if s.api.Subject == subject {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Manager) trimIdleLocked(subject string, count, limit int) {
+	for count > limit {
+		victim := m.longestIdleLocked(subject)
+		if victim == nil {
+			return
+		}
+		m.removeLocked(victim)
+		count--
+	}
 }
 
 // removeLocked forgets a conversation and tells its goroutine to stop the
@@ -359,7 +450,7 @@ func (m *Manager) removeLocked(s *session) {
 		delete(m.byID, s.api.ID)
 	}
 	s.stopOnce.Do(func() {
-		close(s.quit)
+		s.cancel()
 		if p := s.live.Load(); p != nil {
 			p.closeStdin()
 		}
@@ -525,12 +616,10 @@ func randomID(n int) string {
 
 // convID names a conversation's history on disk and in Pi (its session
 // id): stable, so the next process resumes it, and opaque, so ids of people
-// and chats do not show up in file names. It covers the subject as well as
-// the conversation: a direct chat's key does not name the person, and once
-// the operator maps them to another subject, the next message must not
-// resume a transcript holding what was fetched under the old one.
-func convID(key, subject string) string {
-	sum := sha256.Sum256([]byte(key + "\x00" + subject))
+// and chats do not show up in file names. Bind the transcript to the
+// subject and the access under which the model retrieved its data.
+func convID(key, subject, authorization string) string {
+	sum := sha256.Sum256([]byte(key + "\x00" + subject + "\x00" + authorization))
 	return "c" + hex.EncodeToString(sum[:12])
 }
 
@@ -546,22 +635,28 @@ func systemPrompt(cfg *Config) string {
 // ---- one conversation ----
 
 type session struct {
-	m      *Manager
-	key    string
-	convID string
-	api    agentapi.Session
-	userID string
-	ch     agentapi.Channel
-	target agentapi.Target
+	m             *Manager
+	key           string
+	convID        string
+	api           agentapi.Session
+	userID        string
+	ch            agentapi.Channel
+	target        agentapi.Target
+	authorization string
 
 	// Guarded by m.mu.
-	inbox    []string
-	busy     bool
-	lastUsed time.Time
+	inbox            []string
+	pendingFollowUps int // handed to Pi and awaiting consumption
+	busy             bool
+	lastUsed         time.Time
 
-	wake     chan struct{} // buffered: something is in the inbox
-	quit     chan struct{} // closed by removeLocked
+	wake     chan struct{}   // buffered: something is in the inbox
+	ctx      context.Context // canceled by removeLocked
+	cancel   context.CancelFunc
 	stopOnce sync.Once
+	// Requests already in flight at reload can straddle authorization
+	// changes. Set aside that live transcript before its ID can be reused.
+	discardOnExit atomic.Bool
 	// prev is closed once the previous session of the same conversation
 	// has its process reaped (nil if there is none); done is this one's.
 	prev, done chan struct{}
@@ -569,16 +664,19 @@ type session struct {
 	live atomic.Pointer[piProcess]
 
 	// Owned by the session goroutine.
-	proc  *piProcess
-	token string
-	seq   int
+	proc    *piProcess
+	token   string
+	workDir string
+	seq     int
 }
 
-func (m *Manager) newSessionLocked(key, subject, userID string, direct bool, ch agentapi.Channel, t agentapi.Target) *session {
+func (m *Manager) newSessionLocked(key, subject, authorization, userID string, direct bool, ch agentapi.Channel, t agentapi.Target) *session {
+	ctx, cancel := context.WithCancel(m.ctx)
 	s := &session{
-		m:      m,
-		key:    key,
-		convID: convID(key, subject),
+		m:             m,
+		key:           key,
+		convID:        convID(key, subject, authorization),
+		authorization: authorization,
 		// Direct is part of the key (conversationKey), so it is fixed for
 		// the session's life, as the identity the policy sees must be.
 		api:    agentapi.Session{ID: randomID(16), Subject: subject, Channel: ch.Name(), Direct: direct, UserID: userID},
@@ -586,7 +684,8 @@ func (m *Manager) newSessionLocked(key, subject, userID string, direct bool, ch 
 		ch:     ch,
 		target: t,
 		wake:   make(chan struct{}, 1),
-		quit:   make(chan struct{}),
+		ctx:    ctx,
+		cancel: cancel,
 		done:   make(chan struct{}),
 	}
 	s.prev = m.reaped[s.convID]
@@ -610,6 +709,10 @@ func (s *session) log() *slog.Logger {
 	return s.m.log.With("channel", s.api.Channel, "user", s.userID, "conversation", s.convID)
 }
 
+func (s *session) authorizationCurrent() bool {
+	return s.authorization == s.m.backend.AuthorizationFingerprint(s.api.Subject)
+}
+
 // run owns the process: it starts it, runs turns as messages arrive and
 // stops it when told to or when it dies.
 func (s *session) run() {
@@ -626,7 +729,12 @@ func (s *session) run() {
 		m.mu.Unlock()
 		close(s.done)
 	}()
-	defer s.cleanup()
+	defer func() {
+		s.cleanup()
+		if s.proc != nil && (s.discardOnExit.Load() || !s.authorizationCurrent()) {
+			s.discard()
+		}
+	}()
 	// A conversation stopped a moment ago (evicted, idle, or its person
 	// remapped) may still have its process exiting: wait until it is
 	// reaped, without holding m.mu, so two processes never write one
@@ -634,9 +742,13 @@ func (s *session) run() {
 	if s.prev != nil {
 		select {
 		case <-s.prev:
-		case <-s.quit:
+		case <-s.ctx.Done():
 			return
 		}
+	}
+	if s.ctx.Err() != nil || !s.authorizationCurrent() {
+		s.forget()
+		return
 	}
 	if err := s.start(); err != nil {
 		s.log().Error("agent: starting pi", "err", err)
@@ -646,7 +758,7 @@ func (s *session) run() {
 	}
 	for {
 		select {
-		case <-s.quit:
+		case <-s.ctx.Done():
 			return
 		case <-s.wake:
 			if !s.turns() {
@@ -671,13 +783,14 @@ func (s *session) start() error {
 	ext, _ := cfg.ChartExtensionPath()
 	base := m.backend.InternalURL()
 	s.token = m.backend.IssueToken(s.api)
+	s.workDir = filepath.Join(cfg.SessionDir, s.convID)
 	spec := procSpec{
 		Bin:          m.piPath,
 		Model:        cfg.Model,
 		Provider:     cfg.Provider,
 		SystemPrompt: systemPrompt(cfg),
 		Extension:    ext,
-		WorkDir:      filepath.Join(cfg.SessionDir, s.convID),
+		WorkDir:      s.workDir,
 		SessionID:    s.convID,
 		RunDir:       filepath.Join(m.runRoot, randomID(8)),
 		MCPURL:       base + "/mcp",
@@ -697,7 +810,7 @@ func (s *session) start() error {
 	s.live.Store(p)
 	// Stopped while starting: removeLocked found no process to close.
 	select {
-	case <-s.quit:
+	case <-s.ctx.Done():
 		p.closeStdin()
 	default:
 	}
@@ -725,12 +838,12 @@ func (s *session) forget() {
 
 // say posts a plain message to the conversation.
 func (s *session) say(text string) {
-	s.post(s.ch.Markup().Escape(text))
+	s.post(s.ctx, s.ch.Markup().Escape(text))
 }
 
 // post sends already formatted text.
-func (s *session) post(text string) (ref string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.m.ctx), sendTimeout)
+func (s *session) post(ctx context.Context, text string) (ref string) {
+	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	ref, err := s.ch.Send(ctx, s.target, text)
 	if err != nil {
@@ -740,9 +853,17 @@ func (s *session) post(text string) (ref string) {
 }
 
 // postAnswer formats a model answer for the channel and sends it.
-func (s *session) postAnswer(md string) {
+func (s *session) postAnswer(ctx context.Context, md string) {
 	for _, part := range Format(md, s.ch.Markup()) {
-		s.post(part)
+		if ctx.Err() != nil {
+			return
+		}
+		if !s.authorizationCurrent() {
+			s.discardOnExit.Store(true)
+			s.forget()
+			return
+		}
+		s.post(ctx, part)
 	}
 }
 
@@ -761,6 +882,9 @@ func (s *session) turns() bool {
 		} else {
 			s.busy = false
 			s.lastUsed = time.Now()
+			if limit := m.perUserLimitLocked(); limit > 0 {
+				m.trimIdleLocked(s.api.Subject, m.subjectSessionsLocked(s.api.Subject), limit)
+			}
 		}
 		cfg := m.cfg
 		m.mu.Unlock()
@@ -807,8 +931,15 @@ func (s *session) nextID(kind string) string {
 
 // turn sends one prompt and relays the run until Pi settles.
 func (s *session) turn(prompt string, timeout time.Duration) bool {
+	if !s.authorizationCurrent() {
+		s.discardOnExit.Store(true)
+		s.forget()
+		return false
+	}
 	log := s.log()
-	st := newStatus(s)
+	turnCtx, cancel := context.WithTimeout(s.ctx, timeout)
+	defer cancel()
+	st := newStatus(s, turnCtx)
 	defer st.finish()
 
 	promptID := s.nextID("prompt")
@@ -816,13 +947,13 @@ func (s *session) turn(prompt string, timeout time.Duration) bool {
 		return s.crashedWrite(fmt.Errorf("writing prompt: %w", err))
 	}
 	accepted := false
-	followUps := 0
+	var followUps []string
+	promptSeen := false
 	answered := false
 	modelErr := ""
 	timedOut := false
 
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	deadline := turnCtx.Done()
 	var abortDeadline <-chan time.Time
 	tick := time.NewTicker(statusInterval)
 	defer tick.Stop()
@@ -830,7 +961,7 @@ func (s *session) turn(prompt string, timeout time.Duration) bool {
 
 	for {
 		select {
-		case <-s.quit:
+		case <-s.ctx.Done():
 			return false
 
 		case <-wake:
@@ -843,16 +974,21 @@ func (s *session) turn(prompt string, timeout time.Duration) bool {
 				continue
 			}
 			for _, text := range s.takeInbox() {
-				if err := s.proc.send(map[string]any{"id": s.nextID("follow"), "type": "follow_up", "message": followUpText(text)}); err != nil {
+				message := followUpText(text)
+				if err := s.proc.send(map[string]any{"id": s.nextID("follow"), "type": "follow_up", "message": message}); err != nil {
 					return s.crashedWrite(fmt.Errorf("writing follow-up: %w", err))
 				}
-				followUps++
+				followUps = append(followUps, message)
 			}
 
 		case <-tick.C:
 			st.flush(false)
 
-		case <-deadline.C:
+		case <-deadline:
+			if s.ctx.Err() != nil {
+				return false
+			}
+			deadline = nil
 			timedOut = true
 			log.Warn("agent: turn timed out; aborting", "timeout", timeout)
 			s.say(msgTimeout)
@@ -914,18 +1050,30 @@ func (s *session) turn(prompt string, timeout time.Duration) bool {
 				st.retrying()
 			case "message_end":
 				msg, ok := ev.message()
+				if ok && msg.Role == "user" {
+					// The first user event is the prompt. Only a
+					// confirmed follow-up frees a slot before settle.
+					if promptSeen && len(followUps) > 0 && msg.text() == followUps[0] {
+						followUps[0] = ""
+						followUps = followUps[1:]
+						s.m.mu.Lock()
+						s.pendingFollowUps--
+						s.m.mu.Unlock()
+					}
+					promptSeen = true
+				}
 				if !ok || msg.Role != "assistant" {
 					continue
 				}
 				text := strings.TrimSpace(msg.text())
 				if len(text) > maxAnswerBytes {
-					text = truncate(text, maxAnswerBytes) + "\n\n(The rest of this answer was too long to show.)"
+					text = truncate(text, maxAnswerBytes) + "\n\n" + answerTooLong
 				}
 				switch msg.StopReason {
 				case "stop", "length":
 					if text != "" && !timedOut {
 						st.flush(true)
-						s.postAnswer(text)
+						s.postAnswer(turnCtx, text)
 						answered = true
 					}
 				case "toolUse":
@@ -944,8 +1092,8 @@ func (s *session) turn(prompt string, timeout time.Duration) bool {
 						s.say(msgNoAnswer)
 					}
 				}
-				if followUps > 0 {
-					s.recoverQueue()
+				if len(followUps) > 0 && !s.recoverQueue() {
+					return false
 				}
 				return true
 			}
@@ -953,33 +1101,34 @@ func (s *session) turn(prompt string, timeout time.Duration) bool {
 	}
 }
 
-// takeInbox empties the inbox.
+// takeInbox moves queued messages into Pi's portion of the waiting budget.
 func (s *session) takeInbox() []string {
 	s.m.mu.Lock()
 	defer s.m.mu.Unlock()
 	msgs := s.inbox
 	s.inbox = nil
+	s.pendingFollowUps += len(msgs)
 	return msgs
 }
 
 // recoverQueue takes back follow-ups Pi queued after its run settled (a
 // message that arrived in the last instant): Pi keeps them for the next
 // prompt instead of answering, so they go back to the inbox for a new turn.
-func (s *session) recoverQueue() {
+func (s *session) recoverQueue() bool {
 	id := s.nextID("clear")
 	if err := s.proc.send(map[string]any{"id": id, "type": "clear_queue"}); err != nil {
-		return
+		return false
 	}
 	timeout := time.After(5 * time.Second)
 	for {
 		select {
-		case <-s.quit:
-			return
+		case <-s.ctx.Done():
+			return false
 		case <-timeout:
-			return
+			return s.crashed(fmt.Errorf("timed out clearing Pi's follow-up queue"))
 		case ev, ok := <-s.proc.events:
 			if !ok {
-				return
+				return false
 			}
 			if ev.Type != "response" || ev.ID != id {
 				continue
@@ -988,16 +1137,15 @@ func (s *session) recoverQueue() {
 				Steering []string `json:"steering"`
 				FollowUp []string `json:"followUp"`
 			}
-			_ = json.Unmarshal(ev.Data, &data)
-			back := append(data.Steering, data.FollowUp...)
-			if len(back) > 0 {
-				s.m.mu.Lock()
-				s.inbox = append(back, s.inbox...)
-				s.busy = true
-				s.m.mu.Unlock()
-				s.signal()
+			if (ev.Success != nil && !*ev.Success) || json.Unmarshal(ev.Data, &data) != nil {
+				return s.crashed(fmt.Errorf("could not clear Pi's follow-up queue"))
 			}
-			return
+			back := append(data.Steering, data.FollowUp...)
+			s.m.mu.Lock()
+			s.inbox = append(back[:min(len(back), s.pendingFollowUps)], s.inbox...)
+			s.pendingFollowUps = 0
+			s.m.mu.Unlock()
+			return true
 		}
 	}
 }
@@ -1017,7 +1165,7 @@ func (s *session) crashed(err error) bool {
 // needs no message, or Pi stopped reading or exited, which is a crash.
 func (s *session) crashedWrite(err error) bool {
 	select {
-	case <-s.quit:
+	case <-s.ctx.Done():
 		return false
 	default:
 	}
@@ -1036,10 +1184,7 @@ func (s *session) flooded() bool {
 
 // discard sets the conversation's history aside.
 func (s *session) discard() {
-	s.m.mu.Lock()
-	dir := filepath.Join(s.m.cfg.SessionDir, s.convID)
-	s.m.mu.Unlock()
-	discardHistory(dir)
+	discardHistory(s.workDir)
 }
 
 // discardHistory moves a conversation's Pi session files aside.
@@ -1093,6 +1238,7 @@ func stepOf(tool string) (doing, done string) {
 // at most once per statusInterval, and left as a one-line summary.
 type status struct {
 	s       *session
+	ctx     context.Context
 	started time.Time
 	ref     string
 	failed  bool   // Send or Edit failed: give up on the status
@@ -1107,8 +1253,8 @@ type status struct {
 	edited time.Time
 }
 
-func newStatus(s *session) *status {
-	return &status{s: s, started: time.Now(), doing: "Thinking", counts: map[string]int{}}
+func newStatus(s *session, ctx context.Context) *status {
+	return &status{s: s, ctx: ctx, started: time.Now(), doing: "Thinking", counts: map[string]int{}}
 }
 
 func (st *status) step(tool string) {
@@ -1137,7 +1283,7 @@ func (st *status) text() string {
 // flush shows the current step if it changed. Before an answer is posted
 // (final) the status is brought up to date regardless of the interval.
 func (st *status) flush(final bool) {
-	if st.failed {
+	if st.failed || !st.s.authorizationCurrent() {
 		return
 	}
 	if st.ref == "" {
@@ -1145,7 +1291,7 @@ func (st *status) flush(final bool) {
 			return
 		}
 		t := st.text()
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(st.s.m.ctx), sendTimeout)
+		ctx, cancel := context.WithTimeout(st.ctx, sendTimeout)
 		ref, err := st.s.ch.Send(ctx, st.s.target, t)
 		cancel()
 		if err != nil || ref == "" {
@@ -1166,7 +1312,7 @@ func (st *status) flush(final bool) {
 }
 
 func (st *status) edit(t string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(st.s.m.ctx), sendTimeout)
+	ctx, cancel := context.WithTimeout(st.ctx, sendTimeout)
 	defer cancel()
 	if err := st.s.ch.Edit(ctx, st.s.target, st.ref, t); err != nil {
 		st.s.log().Debug("agent: editing the status message", "err", err)

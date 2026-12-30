@@ -260,6 +260,34 @@ func TestProposalBudgetFitsRealChannels(t *testing.T) {
 	}
 }
 
+func TestReviewWrapsLongLinesAndContainsTitleMarkup(t *testing.T) {
+	for name, mk := range hostileMarkups(t) {
+		t.Run(name, func(t *testing.T) {
+			title := "Revenue ``` *strike* _literal_"
+			desc := strings.Repeat("x", 3200) + "- literal tail"
+			next, err := json.Marshal(map[string]any{"header": map[string]any{"title": title, "description": desc}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, err := renderProposal(agentapi.DocProposal{Action: "create", Body: next}, mk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(text, "Title: "+mk.Bold(mk.Escape(title))) || !strings.Contains(text, reviewTitle(mk, "Title:", title)) {
+				t.Fatalf("title is not contained in preformatted text: %.150s", text)
+			}
+			if !strings.Contains(text, "\n  | (continued) ") || !strings.Contains(text, "- literal tail") {
+				t.Fatal("long value lacks a continuation marker or lost its tail")
+			}
+			for _, line := range strings.Split(text, "\n") {
+				if len(line) > 2800 {
+					t.Fatalf("review line still requires channel splitting: %d bytes", len(line))
+				}
+			}
+		})
+	}
+}
+
 const storedLong = `{"id":"d1","header":{"author":"ana@example.com","title":"Revenue","description":"Revenue per month","used_for":["finance"]},
 "context":{"tables":["sales.main.revenue"],"body":"l01\nl02\nl03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nl13\nl14\nl15",
 "sqls":[{"sql":"SELECT 1","description":"one"}]}}`
@@ -345,6 +373,26 @@ func TestProposalDeleteIdentifiesDocument(t *testing.T) {
 	for _, want := range []string{"delete a semantic document", "`d1`", "Title: *Revenue*", "tables: sales.main.revenue", "author: ana@example.com"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("delete proposal lacks %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestAuthorNamespaceIsExcludedFromProposalReview(t *testing.T) {
+	old := docs.Doc{Header: docs.Header{Title: "Old", AuthorNamespace: docs.AuthorNamespace{
+		Method: "stored-method", Issuer: "stored-issuer", Actor: "stored-actor",
+	}}}
+	next := docs.Doc{Header: docs.Header{Title: "New", AuthorNamespace: docs.AuthorNamespace{
+		Method: "submitted-method", Issuer: "submitted-issuer", Actor: "submitted-actor",
+	}}}
+	diff, ok := diffView(old, next)
+	if !ok || !strings.Contains(diff, "+ header.title: New") {
+		t.Fatalf("missing title change: %q", diff)
+	}
+	for _, review := range []string{documentView(next), diff} {
+		for _, field := range []string{"author_namespace", "stored-", "submitted-"} {
+			if strings.Contains(review, field) {
+				t.Errorf("authorship field shown in review: %q", review)
+			}
 		}
 	}
 }

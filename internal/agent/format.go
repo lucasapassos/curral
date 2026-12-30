@@ -52,8 +52,16 @@ func Format(md string, mk agentapi.Markup) []string {
 	mk = withDefaults(mk)
 	blocks := parseBlocks(md)
 	var rendered []string
+	note := mk.Escape(answerTooLong)
+	left := maxAnswerBytes - len(note) - 2
 	for _, b := range blocks {
-		rendered = append(rendered, renderBlock(b, mk)...)
+		for _, piece := range renderBlock(b, mk) {
+			if len(piece)+2 > left {
+				return pack(append(rendered, note), mk.MaxLen)
+			}
+			left -= len(piece) + 2
+			rendered = append(rendered, piece)
+		}
 	}
 	return pack(rendered, mk.MaxLen)
 }
@@ -167,18 +175,14 @@ func renderTable(rows [][]string) string {
 	}
 	var b strings.Builder
 	for i, r := range rows {
-		for j := 0; j < ncol; j++ {
-			c := ""
-			if j < len(r) {
-				c = r[j]
-			}
+		for j, c := range r {
 			pad := strings.Repeat(" ", width[j]-utf8.RuneCountInString(c))
 			if j > 0 {
 				b.WriteString("  ")
 			}
 			if numeric[j] && i > 0 {
 				b.WriteString(pad + c)
-			} else if j == ncol-1 {
+			} else if j == len(r)-1 {
 				b.WriteString(c)
 			} else {
 				b.WriteString(c + pad)
@@ -186,7 +190,7 @@ func renderTable(rows [][]string) string {
 		}
 		b.WriteString("\n")
 		if i == 0 {
-			for j := 0; j < ncol; j++ {
+			for j := range r {
 				if j > 0 {
 					b.WriteString("  ")
 				}

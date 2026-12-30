@@ -1,5 +1,6 @@
 bin/
 *.duckdb
+.credentials/
 *.duckdb.wal
 data/
 .env*

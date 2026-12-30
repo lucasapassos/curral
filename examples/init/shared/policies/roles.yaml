@@ -1,0 +1,3 @@
+roles:
+  reader:
+    tables: [sales.main.orders]

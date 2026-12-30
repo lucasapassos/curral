@@ -1,0 +1,741 @@
+{
+  "date": "2026-12-27",
+  "base": "c035bdb",
+  "environment": "one Linux host, synthetic data, loopback and rootless kind",
+  "resilience": {
+    "quorum": {
+      "status": "ok",
+      "etcd": "etcd-v3.6.5-linux-amd64",
+      "members": 3,
+      "coordinators": 2,
+      "initial": {
+        "leader": "kv3",
+        "term": 2
+      },
+      "reelection": {
+        "leader": "kv2",
+        "term": 3
+      },
+      "quorum_loss": {
+        "live_members": 1,
+        "ready": [
+          503,
+          503
+        ],
+        "acquire": [
+          503,
+          503
+        ]
+      },
+      "recovered": {
+        "leader": "kv1",
+        "term": 4
+      },
+      "restored": {
+        "leader": "kv1",
+        "term": 4
+      },
+      "epoch_preserved": true,
+      "lease_preserved": true,
+      "coordinator_restarted": true,
+      "stale_release": 409,
+      "reacquired": true
+    },
+    "duckdb_limits": {
+      "memory_limit_errors": 1,
+      "temp_disk_limit_errors": 1,
+      "recovered_queries": 2
+    },
+    "node_loss_default": {
+      "detection_s": 47.657,
+      "withdrawal_s": 47.69,
+      "recovery_s": 13.126,
+      "surviving_endpoints": 0,
+      "survivor_queries": 0,
+      "audit_preserved": true,
+      "ready_endpoints": [
+        "curral-0-gateway-0",
+        "curral-1-gateway-0"
+      ],
+      "verified_queries": 4
+    },
+    "node_loss_isolated": {
+      "detection_s": 52.195,
+      "withdrawal_s": 52.326,
+      "recovery_s": 13.311,
+      "surviving_endpoints": 1,
+      "survivor_queries": 2,
+      "audit_preserved": true,
+      "ready_endpoints": [
+        "curral-0-gateway-0",
+        "curral-1-gateway-0"
+      ],
+      "verified_queries": 4
+    },
+    "partition": {
+      "new_tcp_blocked": true,
+      "initial_status": 200,
+      "initial_withdrawal": false,
+      "fresh_gateway_status": 503,
+      "healthy_gateway_status": 200,
+      "ready_endpoints": [
+        "curral-0-gateway-0",
+        "curral-1-gateway-0"
+      ],
+      "verified_queries": 4
+    },
+    "simultaneous_worker_loss": {
+      "automatic_releases": 2,
+      "workers": [
+        "curral-0-batch-1",
+        "curral-1-batch-1"
+      ],
+      "partial_lines": [
+        2629295,
+        3724314
+      ],
+      "old_containers_stopped": true,
+      "client_read_timeouts": 0,
+      "concurrent_status": [
+        429,
+        429
+      ],
+      "post_fault_status": [
+        200,
+        200
+      ]
+    },
+    "gateway_restart": {
+      "restarted_gateway": "curral-0-gateway-0",
+      "survivor_interactive_status": 200,
+      "before_worker_cleanup": 429,
+      "workers": [
+        "curral-0-batch-1"
+      ],
+      "partial_lines": [
+        2430705
+      ],
+      "old_containers_stopped": true,
+      "client_read_timeouts": 1,
+      "concurrent_status": [
+        429
+      ],
+      "post_fault_status": [
+        429
+      ]
+    },
+    "quota_retained": true,
+    "coordinated_reinstall": true,
+    "restored_memory": {
+      "retained_claims": 9,
+      "ready_endpoints": [
+        "curral-0-gateway-0",
+        "curral-1-gateway-0"
+      ],
+      "verified_queries": 4,
+      "audit_prefix_preserved": true
+    },
+    "audit_prefix_preserved": true
+  },
+  "smoke": {
+    "events": [
+      {
+        "event": "grew",
+        "seconds": 3.66,
+        "cross_gateway_status": 429,
+        "generation": 2.0
+      },
+      {
+        "event": "withdrawn",
+        "seconds": 32.747,
+        "generation": 3.0
+      }
+    ],
+    "replicas": 1
+  },
+  "peer": {
+    "remote_queries": 1,
+    "overflow_s": 0.013,
+    "local_batch_active": true,
+    "concurrent_quota": 429,
+    "interactive_status": 200
+  },
+  "rates": {
+    "interactive": 20,
+    "batch": 3
+  },
+  "seconds_per_round": 5,
+  "rounds": 3,
+  "batch_join_rows": 512,
+  "objectives": {
+    "interactive": {
+      "fraction": 0.99,
+      "ms": 250
+    },
+    "batch": {
+      "fraction": 0.95,
+      "ms": 3000
+    }
+  },
+  "loopback": {
+    "standalone": {
+      "met_all_rounds": true,
+      "load_seconds": 15.001,
+      "valid_per_second": 22.998,
+      "cpu_seconds": 5.82,
+      "cpu_seconds_per_1000_valid": 16.87,
+      "peak_rss_mib": 101.6,
+      "queries_by_executor": {
+        "standalone": 345
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 5.26,
+          "p95": 8.82,
+          "p99": 10.51
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 97.29,
+          "p95": 123.64,
+          "p99": 123.64
+        }
+      }
+    },
+    "shared-1": {
+      "met_all_rounds": true,
+      "load_seconds": 15.002,
+      "valid_per_second": 22.997,
+      "cpu_seconds": 6.52,
+      "cpu_seconds_per_1000_valid": 18.9,
+      "peak_rss_mib": 156.7,
+      "queries_by_executor": {
+        "w1": 345
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 7.52,
+          "p95": 131.02,
+          "p99": 135.24
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 140.69,
+          "p95": 163.09,
+          "p99": 163.09
+        }
+      }
+    },
+    "shared-2": {
+      "met_all_rounds": true,
+      "load_seconds": 15.002,
+      "valid_per_second": 22.998,
+      "cpu_seconds": 6.21,
+      "cpu_seconds_per_1000_valid": 18.0,
+      "peak_rss_mib": 251.4,
+      "queries_by_executor": {
+        "w1": 172,
+        "w2": 173
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 6.22,
+          "p95": 9.1,
+          "p99": 10.26
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 103.21,
+          "p95": 108.64,
+          "p99": 108.64
+        }
+      }
+    },
+    "shared-4": {
+      "met_all_rounds": true,
+      "load_seconds": 15.001,
+      "valid_per_second": 22.998,
+      "cpu_seconds": 6.24,
+      "cpu_seconds_per_1000_valid": 18.09,
+      "peak_rss_mib": 443.5,
+      "queries_by_executor": {
+        "w1": 87,
+        "w2": 87,
+        "w3": 87,
+        "w4": 84
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 6.56,
+          "p95": 10.53,
+          "p99": 15.45
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 105.73,
+          "p95": 119.8,
+          "p99": 119.8
+        }
+      }
+    }
+  },
+  "kubernetes": {
+    "single": {
+      "met_all_rounds": true,
+      "load_seconds": 15.001,
+      "valid_per_second": 22.998,
+      "cpu_seconds": 6.765,
+      "cpu_seconds_per_1000_valid": 19.61,
+      "peak_working_set_mib": 115.8,
+      "queries_by_executor": {
+        "curral-0-batch-0": 37,
+        "curral-0-batch-1": 8,
+        "curral-0-interactive-0": 300
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 11.82,
+          "p95": 25.93,
+          "p99": 30.93
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 154.68,
+          "p95": 301.05,
+          "p99": 301.05
+        }
+      },
+      "gateways": 1,
+      "min_workers": 2,
+      "max_workers": 4,
+      "peak_workers": 3,
+      "observation_s": 25.623,
+      "load_samples": 28,
+      "idle_sample_fraction": 0.7576,
+      "peak_queue": 0,
+      "scale_in_wait_s": 33.116,
+      "accepted_overflow": 0,
+      "local_full": 0,
+      "sampled_pods": 5,
+      "resource_samples": 13,
+      "operator_events": [
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "decision",
+          "pool": "batch",
+          "action": "grow",
+          "reason": "demand",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "scale",
+          "pool": "batch",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "ready",
+          "pool": "batch",
+          "seconds": 1.026
+        },
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "decision",
+          "pool": "batch",
+          "action": "shrink",
+          "reason": "quiet",
+          "replicas": 1
+        }
+      ]
+    },
+    "fixed": {
+      "met_all_rounds": true,
+      "load_seconds": 15.002,
+      "valid_per_second": 22.998,
+      "cpu_seconds": 6.494,
+      "cpu_seconds_per_1000_valid": 18.82,
+      "peak_working_set_mib": 173.3,
+      "queries_by_executor": {
+        "curral-0-batch-0": 22,
+        "curral-0-interactive-0": 146,
+        "curral-1-batch-0": 23,
+        "curral-1-interactive-0": 154
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 9.59,
+          "p95": 12.83,
+          "p99": 14.52
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 107.2,
+          "p95": 150.82,
+          "p99": 150.82
+        }
+      },
+      "gateways": 2,
+      "min_workers": 4,
+      "max_workers": 4,
+      "peak_workers": 4,
+      "observation_s": 25.071,
+      "load_samples": 29,
+      "idle_sample_fraction": 0.9052,
+      "peak_queue": 0,
+      "scale_in_wait_s": null,
+      "accepted_overflow": 0,
+      "local_full": 0,
+      "sampled_pods": 7,
+      "resource_samples": 13,
+      "operator_events": []
+    },
+    "overflow": {
+      "met_all_rounds": true,
+      "load_seconds": 15.001,
+      "valid_per_second": 22.998,
+      "cpu_seconds": 6.371,
+      "cpu_seconds_per_1000_valid": 18.47,
+      "peak_working_set_mib": 170.4,
+      "queries_by_executor": {
+        "curral-0-batch-0": 21,
+        "curral-0-interactive-0": 138,
+        "curral-1-batch-0": 24,
+        "curral-1-interactive-0": 162
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 12.46,
+          "p95": 21.86,
+          "p99": 27.77
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 175.92,
+          "p95": 205.63,
+          "p99": 205.63
+        }
+      },
+      "gateways": 2,
+      "min_workers": 4,
+      "max_workers": 4,
+      "peak_workers": 4,
+      "observation_s": 27.57,
+      "load_samples": 28,
+      "idle_sample_fraction": 0.8929,
+      "peak_queue": 0,
+      "scale_in_wait_s": null,
+      "accepted_overflow": 0,
+      "local_full": 0,
+      "sampled_pods": 7,
+      "resource_samples": 14,
+      "operator_events": []
+    },
+    "reactive": {
+      "met_all_rounds": true,
+      "load_seconds": 15.002,
+      "valid_per_second": 22.997,
+      "cpu_seconds": 7.408,
+      "cpu_seconds_per_1000_valid": 21.47,
+      "peak_working_set_mib": 175.2,
+      "queries_by_executor": {
+        "curral-0-batch-0": 20,
+        "curral-0-batch-1": 1,
+        "curral-0-interactive-0": 150,
+        "curral-1-batch-0": 24,
+        "curral-1-interactive-0": 150
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 10.38,
+          "p95": 12.97,
+          "p99": 19.88
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 137.75,
+          "p95": 164.72,
+          "p99": 164.72
+        }
+      },
+      "gateways": 2,
+      "min_workers": 4,
+      "max_workers": 8,
+      "peak_workers": 5,
+      "observation_s": 27.328,
+      "load_samples": 29,
+      "idle_sample_fraction": 0.9068,
+      "peak_queue": 0,
+      "scale_in_wait_s": 37.306,
+      "accepted_overflow": 0,
+      "local_full": 0,
+      "sampled_pods": 7,
+      "resource_samples": 14,
+      "operator_events": [
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "decision",
+          "pool": "batch",
+          "action": "grow",
+          "reason": "demand",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "scale",
+          "pool": "batch",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "ready",
+          "pool": "batch",
+          "seconds": 2.066
+        },
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "decision",
+          "pool": "batch",
+          "action": "shrink",
+          "reason": "quiet",
+          "replicas": 1
+        }
+      ]
+    },
+    "warm": {
+      "met_all_rounds": true,
+      "load_seconds": 15.002,
+      "valid_per_second": 22.996,
+      "cpu_seconds": 5.622,
+      "cpu_seconds_per_1000_valid": 16.3,
+      "peak_working_set_mib": 257.2,
+      "queries_by_executor": {
+        "curral-0-batch-0": 12,
+        "curral-0-batch-1": 13,
+        "curral-0-interactive-0": 75,
+        "curral-0-interactive-1": 75,
+        "curral-1-batch-0": 10,
+        "curral-1-batch-1": 10,
+        "curral-1-interactive-0": 75,
+        "curral-1-interactive-1": 75
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 10.07,
+          "p95": 13.3,
+          "p99": 14.12
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 108.83,
+          "p95": 118.21,
+          "p99": 118.21
+        }
+      },
+      "gateways": 2,
+      "min_workers": 8,
+      "max_workers": 8,
+      "peak_workers": 8,
+      "observation_s": 27.196,
+      "load_samples": 30,
+      "idle_sample_fraction": 0.9583,
+      "peak_queue": 0,
+      "scale_in_wait_s": null,
+      "accepted_overflow": 0,
+      "local_full": 0,
+      "sampled_pods": 11,
+      "resource_samples": 14,
+      "operator_events": [
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "scale",
+          "pool": "interactive",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "scale",
+          "pool": "batch",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "ready",
+          "pool": "batch",
+          "seconds": 2.033
+        },
+        {
+          "gateway": "curral-0-gateway-0",
+          "event": "ready",
+          "pool": "interactive",
+          "seconds": 5.105
+        },
+        {
+          "gateway": "curral-1-gateway-0",
+          "event": "scale",
+          "pool": "interactive",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-1-gateway-0",
+          "event": "scale",
+          "pool": "batch",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-1-gateway-0",
+          "event": "ready",
+          "pool": "batch",
+          "seconds": 1.016
+        },
+        {
+          "gateway": "curral-1-gateway-0",
+          "event": "ready",
+          "pool": "interactive",
+          "seconds": 4.129
+        }
+      ]
+    },
+    "predictive": {
+      "met_all_rounds": true,
+      "load_seconds": 15.001,
+      "valid_per_second": 22.998,
+      "cpu_seconds": 6.441,
+      "cpu_seconds_per_1000_valid": 18.67,
+      "peak_working_set_mib": 170.5,
+      "queries_by_executor": {
+        "curral-0-batch-0": 22,
+        "curral-0-interactive-0": 145,
+        "curral-1-batch-0": 21,
+        "curral-1-batch-1": 2,
+        "curral-1-interactive-0": 155
+      },
+      "interactive": {
+        "scheduled": 300,
+        "valid": 300,
+        "valid_in_deadline": 300,
+        "max_round_ms": {
+          "p50": 9.79,
+          "p95": 13.98,
+          "p99": 19.14
+        }
+      },
+      "batch": {
+        "scheduled": 45,
+        "valid": 45,
+        "valid_in_deadline": 45,
+        "max_round_ms": {
+          "p50": 105.56,
+          "p95": 117.36,
+          "p99": 117.36
+        }
+      },
+      "gateways": 2,
+      "min_workers": 4,
+      "max_workers": 8,
+      "peak_workers": 5,
+      "observation_s": 27.253,
+      "load_samples": 29,
+      "idle_sample_fraction": 0.9076,
+      "peak_queue": 0,
+      "scale_in_wait_s": 37.218,
+      "accepted_overflow": 0,
+      "local_full": 0,
+      "sampled_pods": 7,
+      "resource_samples": 14,
+      "operator_events": [
+        {
+          "gateway": "curral-1-gateway-0",
+          "event": "decision",
+          "pool": "batch",
+          "action": "grow",
+          "reason": "demand",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-1-gateway-0",
+          "event": "scale",
+          "pool": "batch",
+          "replicas": 2
+        },
+        {
+          "gateway": "curral-1-gateway-0",
+          "event": "ready",
+          "pool": "batch",
+          "seconds": 2.061
+        },
+        {
+          "gateway": "curral-1-gateway-0",
+          "event": "decision",
+          "pool": "batch",
+          "action": "shrink",
+          "reason": "quiet",
+          "replicas": 1
+        }
+      ]
+    }
+  }
+}

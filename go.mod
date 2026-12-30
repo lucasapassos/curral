@@ -1,6 +1,6 @@
 module github.com/lucasapassos/curral
 
-go 1.27.1
+go 1.27.5
 
 require (
 	github.com/apache/arrow-go/v18 v18.9.0
